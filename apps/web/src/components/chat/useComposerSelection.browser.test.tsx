@@ -10,6 +10,7 @@ import {
 } from "@egresscode/contracts";
 import { DEFAULT_UNIFIED_SETTINGS } from "@egresscode/contracts/settings";
 import { createModelSelection } from "@egresscode/shared/model";
+import { EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID } from "@egresscode/shared/usageLimits";
 import * as Cause from "effect/Cause";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
@@ -205,4 +206,135 @@ it("saves a pick of a seeded model the started thread does not show", async () =
       }),
     ),
   );
+});
+
+it("blocks placeholder and hidden native OpenAI picks and stamps environmentId on valid sticky picks", async () => {
+  setup();
+  const workOpenAi = ProviderInstanceId.make("work-openai");
+  const openAiProviders: ReadonlyArray<ServerProvider> = [
+    ...providers,
+    {
+      instanceId: workOpenAi,
+      driver: ProviderDriverKind.make("openai"),
+      displayName: "Work OpenAI",
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-01-01T00:00:00.000Z",
+      models: [
+        { slug: "gpt-6-hidden", name: "GPT-6 Hidden", isCustom: false, capabilities: {} },
+        { slug: "gpt-6-visible", name: "GPT-6 Visible", isCustom: false, capabilities: {} },
+      ],
+      slashCommands: [],
+      skills: [],
+    },
+  ];
+  const openAiSettings = {
+    ...DEFAULT_UNIFIED_SETTINGS,
+    providerInstances: {
+      ...DEFAULT_UNIFIED_SETTINGS.providerInstances,
+      [workOpenAi]: {
+        driver: ProviderDriverKind.make("openai"),
+        enabled: true,
+        config: {},
+      },
+    },
+    providerModelPreferences: {
+      [workOpenAi]: { hiddenModels: ["gpt-6-hidden"], modelOrder: [] },
+    },
+  };
+  const thread = {
+    environmentId,
+    id: ThreadId.make("thread-openai-selection"),
+    modelSelection: createModelSelection(EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID, "gpt-5.4"),
+  } as EnvironmentThreadShell;
+
+  function OpenAiPicker() {
+    const selection = useComposerSelection({
+      environmentId,
+      composerDraftTarget: scopeThreadRef(environmentId, thread.id),
+      draftThread: null,
+      activeThread: thread,
+      activeRuntime: null,
+      activeProjectSettings: { settings: { newWorktreesStartFromOrigin: false } },
+      settings: openAiSettings,
+      providerStatuses: openAiProviders,
+      lockedProvider: null,
+      supportsProviderSwitchingViaHandoff: true,
+      multipleModelSelections: null,
+      runtimeMode: "full-access",
+      isLocalDraftThread: true,
+      canOverrideServerThreadEnvMode: false,
+      setPendingServerThreadEnvModeEntry: () => {},
+      setPendingServerThreadStartFromOriginByThreadId: () => {},
+      scheduleComposerFocus: () => {},
+    });
+    return (
+      <>
+        <output data-testid="placeholder-reason">
+          {selection.getModelDisabledReason(
+            EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID,
+            "gpt-5.4",
+          ) ?? ""}
+        </output>
+        <output data-testid="hidden-reason">
+          {selection.getModelDisabledReason(workOpenAi, "gpt-6-hidden") ?? ""}
+        </output>
+        <output data-testid="visible-reason">
+          {selection.getModelDisabledReason(workOpenAi, "gpt-6-visible") ?? ""}
+        </output>
+        <button
+          type="button"
+          onClick={() =>
+            selection.onProviderModelSelectStable(
+              EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID,
+              "gpt-5.4",
+            )
+          }
+        >
+          Pick placeholder
+        </button>
+        <button
+          type="button"
+          onClick={() => selection.onProviderModelSelectStable(workOpenAi, "gpt-6-hidden")}
+        >
+          Pick hidden
+        </button>
+        <button
+          type="button"
+          onClick={() => selection.onProviderModelSelectStable(workOpenAi, "gpt-6-visible")}
+        >
+          Pick visible
+        </button>
+      </>
+    );
+  }
+
+  await using _screen = await render(<OpenAiPicker />);
+  await expect
+    .element(page.getByTestId("placeholder-reason"))
+    .toHaveTextContent("Choose an account and model");
+  await expect
+    .element(page.getByTestId("hidden-reason"))
+    .toHaveTextContent("This model is unavailable on this environment.");
+  await expect.element(page.getByTestId("visible-reason")).toHaveTextContent("");
+
+  await page.getByRole("button", { name: "Pick placeholder" }).click();
+  await page.getByRole("button", { name: "Pick hidden" }).click();
+  expect(
+    useComposerDraftStore.getState().getComposerDraft(scopeThreadRef(environmentId, thread.id)),
+  ).toBeNull();
+
+  await page.getByRole("button", { name: "Pick visible" }).click();
+  await vi.waitFor(() => {
+    const store = useComposerDraftStore.getState();
+    const draft = store.getComposerDraft(scopeThreadRef(environmentId, thread.id));
+    expect(draft?.activeProvider).toBe(workOpenAi);
+    expect(draft?.modelSelectionByProvider[workOpenAi]?.model).toBe("gpt-6-visible");
+    expect(store.stickyActiveProvider).toBe(workOpenAi);
+    expect(store.stickyActiveProviderEnvironmentId).toBe(environmentId);
+    expect(store.stickyModelSelectionEnvironmentByProvider[workOpenAi]).toBe(environmentId);
+  });
 });

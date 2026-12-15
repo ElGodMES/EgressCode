@@ -1,5 +1,4 @@
 import {
-  type ExecutionTelemetrySnapshot,
   type OrchestrationV2AppThread,
   OrchestrationV2ContextHandoff,
   type OrchestrationV2ThreadScratchpad,
@@ -449,9 +448,8 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         teamThreadId = scratchpad.teamThreadId;
       }
 
-      let telemetrySnapshot: ExecutionTelemetrySnapshot | undefined;
       if (telemetryMonitor !== undefined) {
-        telemetrySnapshot = yield* telemetryMonitor.recordRecovery({
+        yield* telemetryMonitor.recordRecovery({
           scopeKey: String(teamThreadId),
           reason: `context_handoff:${input.strategy}`,
         });
@@ -488,6 +486,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         checklist: scratchpad.checklist,
         entries,
       });
+      // Omit raw monitor telemetry here; accepted adaptive commits own persisted counter totals.
       yield* recordAdaptiveStateToScratchpadStore(scope, {
         checkpoint: {
           note,
@@ -497,7 +496,6 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
           tags: ["checkpoint", "pre-handoff", input.strategy],
           idempotencyKey: input.idempotencyKey,
         },
-        ...(telemetrySnapshot !== undefined ? { telemetry: telemetrySnapshot } : {}),
       }).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),

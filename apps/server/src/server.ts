@@ -93,6 +93,9 @@ import * as TextGeneration from "./textGeneration/TextGeneration.ts";
 import * as SecretCheck from "./secrets/SecretCheck.ts";
 import * as SecretResolver from "./secrets/SecretResolver.ts";
 import * as ProviderInstanceRegistryHydration from "./provider/ProviderInstanceRegistryHydration.ts";
+import * as OpenAICommandHostLive from "./provider/OpenAICommandHostLive.ts";
+import * as OpenAIHistoryLive from "./provider/OpenAIHistoryLive.ts";
+import * as OpenAIProviderHostLive from "./provider/OpenAIProviderHostLive.ts";
 import * as ProjectSettingsOverrideSweep from "./provider/ProjectSettingsOverrideSweep.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import * as McpHttpServer from "./mcp/McpHttpServer.ts";
@@ -229,6 +232,7 @@ import * as CursorUsageAccounts from "@egresscode/provider-cursor/server/CursorU
 import * as UsageService from "./usage/UsageService.ts";
 import * as CodexUsageHistory from "./usage/CodexUsageHistory.ts";
 import * as DevinOrchestrationUsage from "./usage/DevinOrchestrationUsage.ts";
+import * as OpenAIAccounting from "./usage/OpenAIAccounting.ts";
 import * as RuntimeLayer from "./orchestration-v2/runtimeLayer.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
@@ -326,6 +330,15 @@ const layerBackground = BackgroundPolicy.layer.pipe(
   Layer.provideMerge(layerServerSettings),
 );
 
+const layerOpenAIAccounting = OpenAIAccounting.layer.pipe(Layer.provide(layerServerSettings));
+const layerOpenAIHistory = OpenAIHistoryLive.layer;
+const layerOpenAIProviderHost = OpenAIProviderHostLive.layer.pipe(
+  Layer.provide(Layer.mergeAll(ProjectionStoreV2.layer, ProjectStore.layer)),
+);
+const layerOpenAICommandHost = OpenAICommandHostLive.layer.pipe(
+  Layer.provide(Layer.mergeAll(ProjectionStoreV2.layer, ProjectStore.layer)),
+);
+
 const layerUsage = UsageService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
@@ -333,6 +346,7 @@ const layerUsage = UsageService.layer.pipe(
       MuseUsageHome.layer,
       CodexUsageHistory.layer,
       DevinOrchestrationUsage.layer,
+      layerOpenAIAccounting,
       CursorUsageAccounts.layer.pipe(Layer.provide(CursorAccountReader.layer)),
     ).pipe(Layer.provide(ProviderHostLive.layer.pipe(Layer.provide(ServerSecretStore.layer)))),
   ),
@@ -806,7 +820,16 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
     ),
   ),
   Layer.provideMerge(
-    ProviderInstanceRegistryHydration.layer.pipe(Layer.provide(SqlitePersistence.layerConfig)),
+    Layer.mergeAll(
+      ProviderInstanceRegistryHydration.layer.pipe(
+        Layer.provide(layerOpenAIAccounting),
+        Layer.provide(layerOpenAIHistory),
+        Layer.provide(layerOpenAIProviderHost),
+        Layer.provide(layerOpenAICommandHost),
+        Layer.provide(SqlitePersistence.layerConfig),
+      ),
+      layerOpenAIAccounting,
+    ),
   ),
   // One gate for the server, below hydration so the Claude adapter sees it: layers memoize by
   // reference, so the runtime layer shares it.

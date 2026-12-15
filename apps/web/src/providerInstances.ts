@@ -17,6 +17,10 @@ import {
   resolveProviderInstanceDisplayName,
   shouldShowInstanceBadge,
 } from "@egresscode/client-runtime/state/provider-instance-display";
+import {
+  canAutomaticallySelectProvider,
+  type ProviderBillingMetadataSources,
+} from "@egresscode/shared/usageLimits";
 
 export { normalizeProviderAccentColor, shouldShowInstanceBadge };
 
@@ -219,32 +223,54 @@ const isSelectableProviderInstanceEntry = (entry: ProviderInstanceEntry): boolea
 export function resolveSelectableProviderInstanceEntry(
   entries: ReadonlyArray<ProviderInstanceEntry>,
   instanceId: ProviderInstanceId | undefined,
+  billingSources?: ProviderBillingMetadataSources,
 ): ProviderInstanceEntry | undefined {
+  const sources: ProviderBillingMetadataSources = {
+    ...billingSources,
+    providers: billingSources?.providers ? [...billingSources.providers, ...entries] : entries,
+  };
   if (instanceId !== undefined) {
     const requested = entries.find((entry) => entry.instanceId === instanceId);
     if (requested && isSelectableProviderInstanceEntry(requested)) {
       return requested;
     }
+    if (!canAutomaticallySelectProvider(instanceId, sources)) {
+      return undefined;
+    }
   }
+  const automaticEntries = entries.filter((entry) =>
+    canAutomaticallySelectProvider(entry, sources),
+  );
   return (
-    entries.find(isProviderInstancePickerReady) ??
-    entries.find((entry) => isSelectableProviderInstanceEntry(entry) && entry.status !== "error")
+    automaticEntries.find(isProviderInstancePickerReady) ??
+    automaticEntries.find(
+      (entry) => isSelectableProviderInstanceEntry(entry) && entry.status !== "error",
+    )
   );
 }
 
 export function resolveSelectableProviderInstance(
   providers: ReadonlyArray<ServerProvider>,
   instanceId: ProviderInstanceId | undefined,
+  billingSources?: ProviderBillingMetadataSources,
 ): ProviderInstanceId | undefined {
   const entries = deriveProviderInstanceEntries(providers);
-  return resolveSelectableProviderInstanceEntry(entries, instanceId)?.instanceId;
+  return resolveSelectableProviderInstanceEntry(entries, instanceId, {
+    ...billingSources,
+    providers,
+  })?.instanceId;
 }
 
 export function resolveDefaultProviderModelSelection(
   providers: ReadonlyArray<ServerProvider>,
   selection: ModelSelection | null | undefined,
+  billingSources?: ProviderBillingMetadataSources,
 ): ModelSelection | null {
-  const instanceId = resolveSelectableProviderInstance(providers, selection?.instanceId);
+  const instanceId = resolveSelectableProviderInstance(
+    providers,
+    selection?.instanceId,
+    billingSources,
+  );
   if (instanceId === undefined) return null;
   if (selection?.instanceId === instanceId) return selection;
   const model = getDefaultProviderInstanceModel(providers, instanceId);
@@ -257,12 +283,19 @@ export function resolveProjectDefaultProviderModelSelection(
   projectId: ProjectId | null,
 ): ModelSelection | null {
   const entries = providerInstanceEntriesFor(providers, settings, projectId);
-  // Matches resolveComposerProviderSelection: the first driver group wins before any other.
+  const billingSources: ProviderBillingMetadataSources = { providers, settings };
+  const automaticFirstDriver = entries.find((candidate) =>
+    canAutomaticallySelectProvider(candidate, billingSources),
+  )?.driverKind;
+  // Matches resolveComposerProviderSelection: the first automatic driver group wins before any other.
   const entry =
-    resolveSelectableProviderInstanceEntry(
-      entries.filter((candidate) => candidate.driverKind === entries[0]?.driverKind),
-      undefined,
-    ) ?? resolveSelectableProviderInstanceEntry(entries, undefined);
+    (automaticFirstDriver
+      ? resolveSelectableProviderInstanceEntry(
+          entries.filter((candidate) => candidate.driverKind === automaticFirstDriver),
+          undefined,
+          billingSources,
+        )
+      : undefined) ?? resolveSelectableProviderInstanceEntry(entries, undefined, billingSources);
   const model = entry ? getDefaultProviderInstanceModel(providers, entry.instanceId) : undefined;
   return entry && model ? { instanceId: entry.instanceId, model } : null;
 }

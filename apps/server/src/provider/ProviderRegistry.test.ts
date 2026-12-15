@@ -1517,6 +1517,114 @@ it.layer(
       assert.deepStrictEqual(mergedEmptyCatalog.skills, previousProvider.skills);
     });
 
+    it("never retains stale OpenAI authenticated models or usageLimits after logout, failed verification, disablement, or empty priced catalog", () => {
+      const previousOpenAI = {
+        instanceId: ProviderInstanceId.make("openai"),
+        driver: ProviderDriverKind.make("openai"),
+        status: "ready",
+        enabled: true,
+        installed: true,
+        auth: {
+          status: "authenticated",
+          type: "api-key",
+          label: "Default org",
+          canLogout: true,
+        },
+        checkedAt: "2026-12-15T12:00:00.000Z",
+        version: null,
+        models: [
+          {
+            slug: "gpt-6.3-astra",
+            name: "GPT-6.3 Astra",
+            isCustom: false,
+            capabilities: null,
+          },
+          {
+            slug: "gpt-6.2-sol",
+            name: "GPT-6.2 Sol",
+            isCustom: false,
+            capabilities: null,
+          },
+        ],
+        usageLimits: {
+          checkedAt: "2026-12-15T12:00:00.000Z",
+          windows: [],
+          zeroSpendCap: true,
+        },
+        slashCommands: [],
+        skills: [],
+      } satisfies ServerProvider;
+
+      const loggedOut = ProviderRegistry.mergeProviderSnapshot(previousOpenAI, {
+        ...previousOpenAI,
+        status: "warning",
+        auth: { status: "unauthenticated", canLogout: false },
+        checkedAt: "2026-12-15T12:01:00.000Z",
+        models: [],
+        usageLimits: undefined,
+        message: "Add an OpenAI project API key to connect.",
+      });
+      assert.deepStrictEqual(loggedOut.models, []);
+      assert.strictEqual(loggedOut.usageLimits, undefined);
+
+      const rejected = ProviderRegistry.mergeProviderSnapshot(previousOpenAI, {
+        ...previousOpenAI,
+        status: "error",
+        auth: { status: "unauthenticated", canLogout: true },
+        checkedAt: "2026-12-15T12:01:00.000Z",
+        models: [],
+        usageLimits: undefined,
+        message: "OpenAI API rejected the stored API key.",
+      });
+      assert.deepStrictEqual(rejected.models, []);
+      assert.strictEqual(rejected.usageLimits, undefined);
+
+      const unreachable = ProviderRegistry.mergeProviderSnapshot(previousOpenAI, {
+        ...previousOpenAI,
+        status: "error",
+        auth: { status: "unknown", canLogout: true },
+        checkedAt: "2026-12-15T12:01:00.000Z",
+        models: [],
+        usageLimits: undefined,
+        message: "Could not reach OpenAI API.",
+      });
+      assert.deepStrictEqual(unreachable.models, []);
+      assert.strictEqual(unreachable.usageLimits, undefined);
+
+      const disabled = ProviderRegistry.mergeProviderSnapshot(previousOpenAI, {
+        ...previousOpenAI,
+        enabled: false,
+        status: "disabled",
+        auth: { status: "unknown", canLogout: false },
+        checkedAt: "2026-12-15T12:01:00.000Z",
+        models: [],
+        usageLimits: undefined,
+      });
+      assert.deepStrictEqual(disabled.models, []);
+      assert.strictEqual(disabled.usageLimits, undefined);
+
+      const noPricedModels = ProviderRegistry.mergeProviderSnapshot(previousOpenAI, {
+        ...previousOpenAI,
+        status: "warning",
+        checkedAt: "2026-12-15T12:01:00.000Z",
+        models: [],
+        message:
+          "Connected to OpenAI API, but this project has no supported priced Responses models available.",
+      });
+      assert.deepStrictEqual(noPricedModels.models, []);
+
+      const rotatedSubset = ProviderRegistry.mergeProviderSnapshot(previousOpenAI, {
+        ...previousOpenAI,
+        status: "ready",
+        checkedAt: "2026-12-15T12:01:00.000Z",
+        models: [previousOpenAI.models[1]!],
+      });
+      assert.deepStrictEqual(
+        rotatedSubset.models.map((model) => model.slug),
+        ["gpt-6.2-sol"],
+      );
+    });
+
     describe("Pi model inventories", () => {
       const defaultModel = {
         slug: "default",

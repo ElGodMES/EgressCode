@@ -16,6 +16,7 @@ import * as Stream from "effect/Stream";
 import type { OrchestrationV2DomainEvent } from "@egresscode/contracts";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import {
+  canAutomaticallySelectProvider,
   parseUsageLimitResetAtMs,
   usageLimitAlternateSelections,
 } from "@egresscode/shared/usageLimits";
@@ -215,11 +216,20 @@ const makeSweep = Effect.gen(function* () {
           (task) => task.id === taskId && task.childThreadId === thread.id,
         );
       }
+      if (
+        !canAutomaticallySelectProvider(thread.modelSelection, {
+          providers,
+          settings: preferences,
+        })
+      ) {
+        return [];
+      }
+      const roleFallback =
+        recoveryRole(thread, roles, assignments, parentTask?.prompt, parentTask?.assignedRole)
+          ?.fallbackModelSelection ?? null;
       return usageLimitAlternateSelections({
         limitedSelection: thread.modelSelection,
-        roleFallbackSelection:
-          recoveryRole(thread, roles, assignments, parentTask?.prompt, parentTask?.assignedRole)
-            ?.fallbackModelSelection ?? null,
+        roleFallbackSelection: roleFallback,
         fallbackSelection: projectSettings.fallbackModelSelection,
         providers,
         now: nowMs,

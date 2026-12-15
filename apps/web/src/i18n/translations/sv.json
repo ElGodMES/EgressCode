@@ -9985,5 +9985,9 @@
   "b5261596d78624ee": "Observationssammanfattning",
   "4457a2552bb5fbf5": "{count, plural, one {{count} post} other {{count} poster}}",
   "5f4bea355d230d22": "Revision {revision}",
-  "a0cc19e60dd99851": "Öppna användning"
+  "a0cc19e60dd99851": "Öppna användning",
+  "b61061d5e49140ae": "Välj ett konto och en modell",
+  "536a820f2ff726da": "Välj minst en modell.",
+  "0f8c550a6c396668": "Länken begärde {provider} ({model}). Välj ett konto och en modell innan du skickar.",
+  "246e91fb59dc9bd0": "Länken begärde {provider}. Välj ett konto och en modell innan du skickar."
 }

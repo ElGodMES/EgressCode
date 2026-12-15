@@ -13,7 +13,12 @@ import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   type LimitAccount,
+  canAutomaticallySelectProvider,
+  canAutomaticallySubstituteProvider,
+  canCarryProviderSelectionToEnvironment,
+  createExplicitBillingAccountRequiredSelection,
   createUsageLimitCircuitBreaker,
+  EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID,
   DEVIN_RATE_LIMIT_WINDOW_ID,
   displayLimitWindows,
   cursorUsageWindowDetails,
@@ -32,6 +37,8 @@ import {
   parseUsageLimitResetAtMs,
   paceOf,
   paceRemainingPercent,
+  requiresExplicitBillingSelection,
+  resolveProviderBillingDriver,
   usesChatGptSharing,
   resolveDevinUsageLimitVisibility,
   resolveNewThreadModelSelection,
@@ -10288,5 +10295,444 @@ describe("Devin advisory plan windows and usage provider kind", () => {
       collectLimitAccounts(wsPres, evalNow),
     );
     expect(wsIdentities.notices).toEqual(["Projects B: Workspace B 504."]);
+  });
+});
+
+describe("shared OpenAI billing-target policy", () => {
+  const codexId = ProviderInstanceId.make("codex");
+  const claudeId = ProviderInstanceId.make("claudeAgent");
+  const openAiDefaultId = ProviderInstanceId.make("openai");
+  const openAiAccountA = ProviderInstanceId.make("openai-acct-a");
+  const openAiAccountB = ProviderInstanceId.make("openai-acct-b");
+  const unknownNamedId = ProviderInstanceId.make("custom-unregistered");
+  const codexDriver = ProviderDriverKind.make("codex");
+  const claudeDriver = ProviderDriverKind.make("claudeAgent");
+  const openAiDriver = ProviderDriverKind.make("openai");
+
+  const exhausted = {
+    checkedAt: "2026-09-03T11:00:00.000Z",
+    windows: [{ ...window, usedPercent: 100 }],
+  };
+
+  const codexSnap = provider({
+    instanceId: codexId,
+    driver: codexDriver,
+    models: [
+      { slug: "gpt-5.4", name: "GPT-5.4", isCustom: false, isDefault: true, capabilities: null },
+    ],
+    usageLimits: exhausted,
+  });
+  const claudeSnap = provider({
+    instanceId: claudeId,
+    driver: claudeDriver,
+    models: [
+      {
+        slug: "claude-sonnet-4-6",
+        name: "Sonnet 4.6",
+        isCustom: false,
+        isDefault: true,
+        capabilities: null,
+      },
+    ],
+  });
+  const openAiSnapA = provider({
+    instanceId: openAiAccountA,
+    driver: openAiDriver,
+    models: [
+      {
+        slug: "gpt-6.2-sol",
+        name: "GPT-6.2 Sol",
+        isCustom: false,
+        isDefault: true,
+        capabilities: null,
+      },
+    ],
+  });
+  const openAiSnapB = provider({
+    instanceId: openAiAccountB,
+    driver: openAiDriver,
+    models: [
+      {
+        slug: "gpt-6.2-mini",
+        name: "GPT-6.2 Mini",
+        isCustom: false,
+        isDefault: true,
+        capabilities: null,
+      },
+    ],
+  });
+
+  const settingsWithNamed = {
+    ...DEFAULT_SERVER_SETTINGS,
+    providerInstances: {
+      ...DEFAULT_SERVER_SETTINGS.providerInstances,
+      [openAiAccountA]: { driver: openAiDriver, enabled: true, config: {} },
+      [openAiAccountB]: { driver: openAiDriver, enabled: true, config: {} },
+    },
+  };
+
+  it("resolves actual driver metadata from snapshots, providerInstances, and default driver IDs", () => {
+    expect(resolveProviderBillingDriver(openAiAccountA, { providers: [openAiSnapA] })).toBe(
+      openAiDriver,
+    );
+    expect(resolveProviderBillingDriver(openAiAccountA, { settings: settingsWithNamed })).toBe(
+      openAiDriver,
+    );
+    expect(resolveProviderBillingDriver(openAiDefaultId)).toBe(openAiDriver);
+    expect(resolveProviderBillingDriver(unknownNamedId, { providers: [codexSnap] })).toBeNull();
+    expect(
+      resolveProviderBillingDriver(codexId, {
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          providerInstances: {
+            [codexId]: { driver: openAiDriver, enabled: true, config: {} },
+          },
+        },
+      }),
+    ).toBe(openAiDriver);
+    expect(requiresExplicitBillingSelection(openAiAccountA, { settings: settingsWithNamed })).toBe(
+      true,
+    );
+    expect(canAutomaticallySelectProvider(openAiAccountA, { providers: [openAiSnapA] })).toBe(
+      false,
+    );
+    expect(canAutomaticallySelectProvider(unknownNamedId, { providers: [codexSnap] })).toBe(false);
+    expect(canAutomaticallySelectProvider(claudeId, { providers: [claudeSnap] })).toBe(true);
+  });
+
+  it("blocks automatic substitution in both directions, across named OpenAI accounts, and on missing metadata", () => {
+    const sources = {
+      providers: [codexSnap, claudeSnap, openAiSnapA, openAiSnapB],
+      settings: settingsWithNamed,
+    };
+    expect(canAutomaticallySubstituteProvider(codexId, openAiAccountA, sources)).toBe(false);
+    expect(canAutomaticallySubstituteProvider(openAiAccountA, claudeId, sources)).toBe(false);
+    expect(canAutomaticallySubstituteProvider(openAiAccountA, openAiAccountB, sources)).toBe(false);
+    expect(
+      canAutomaticallySubstituteProvider(openAiAccountA, claudeId, { settings: settingsWithNamed }),
+    ).toBe(false);
+    expect(
+      canAutomaticallySubstituteProvider(unknownNamedId, claudeId, { providers: [claudeSnap] }),
+    ).toBe(false);
+    expect(canAutomaticallySubstituteProvider(codexId, claudeId, sources)).toBe(true);
+  });
+
+  it("blocks new-thread fallback into, out of, or between native OpenAI accounts while preserving Codex -> Claude", () => {
+    const codexSel = { instanceId: codexId, model: "gpt-5.4" };
+    const claudeSel = { instanceId: claudeId, model: "claude-sonnet-4-6" };
+    const openAiSelA = { instanceId: openAiAccountA, model: "gpt-6.2-sol" };
+    const openAiSelB = { instanceId: openAiAccountB, model: "gpt-6.2-mini" };
+    const limitedOpenAiA = { ...openAiSnapA, usageLimits: exhausted };
+
+    expect(
+      resolveNewThreadModelSelection({
+        defaultSelection: codexSel,
+        fallbackSelection: openAiSelA,
+        providers: [codexSnap, openAiSnapA],
+        now,
+        settings: settingsWithNamed,
+      }),
+    ).toEqual({ selection: codexSel, fallback: null });
+
+    expect(
+      resolveNewThreadModelSelection({
+        defaultSelection: openAiSelA,
+        fallbackSelection: claudeSel,
+        providers: [limitedOpenAiA, claudeSnap],
+        now,
+        settings: settingsWithNamed,
+      }),
+    ).toEqual({ selection: openAiSelA, fallback: null });
+
+    expect(
+      resolveNewThreadModelSelection({
+        defaultSelection: openAiSelA,
+        fallbackSelection: openAiSelB,
+        providers: [limitedOpenAiA, openAiSnapB],
+        now,
+        settings: settingsWithNamed,
+      }),
+    ).toEqual({ selection: openAiSelA, fallback: null });
+
+    expect(
+      resolveNewThreadModelSelection({
+        defaultSelection: codexSel,
+        fallbackSelection: claudeSel,
+        providers: [codexSnap, claudeSnap],
+        now,
+        settings: settingsWithNamed,
+      }).selection,
+    ).toEqual(claudeSel);
+  });
+
+  it("excludes native OpenAI from usage-limit alternates in both directions even on the same account or when snapshots are missing", () => {
+    const codexSel = { instanceId: codexId, model: "gpt-5.4" };
+    const openAiSelA = { instanceId: openAiAccountA, model: "gpt-6.2-sol" };
+    const openAiSnapAWithSecondModel = {
+      ...openAiSnapA,
+      models: [
+        ...openAiSnapA.models,
+        {
+          slug: "gpt-6.2-mini",
+          name: "GPT-6.2 Mini",
+          isCustom: false,
+          isDefault: false,
+          capabilities: null,
+        },
+      ],
+    };
+
+    expect(
+      usageLimitAlternateSelections({
+        limitedSelection: openAiSelA,
+        roleFallbackSelection: { instanceId: openAiAccountA, model: "gpt-6.2-mini" },
+        fallbackSelection: { instanceId: claudeId, model: "claude-sonnet-4-6" },
+        providers: [openAiSnapAWithSecondModel, claudeSnap, openAiSnapB],
+        now,
+        settings: settingsWithNamed,
+      }),
+    ).toEqual([]);
+
+    expect(
+      usageLimitAlternateSelections({
+        limitedSelection: openAiSelA,
+        fallbackSelection: { instanceId: claudeId, model: "claude-sonnet-4-6" },
+        providers: [claudeSnap, openAiSnapB],
+        now,
+        settings: settingsWithNamed,
+      }),
+    ).toEqual([]);
+
+    const fromCodex = usageLimitAlternateSelections({
+      limitedSelection: codexSel,
+      roleFallbackSelection: openAiSelA,
+      fallbackSelection: { instanceId: openAiAccountB, model: "gpt-6.2-mini" },
+      providers: [codexSnap, openAiSnapA, openAiSnapB, claudeSnap],
+      now,
+      settings: settingsWithNamed,
+    });
+    expect(fromCodex.map((entry) => entry.selection.instanceId)).toEqual([claudeId]);
+  });
+
+  it("blocks automatic selection and substitution when conflicting metadata includes native OpenAI while keeping verified non-native routing", () => {
+    const savedWorkId = ProviderInstanceId.make("saved-work");
+    const staleCodexWithOpenAiSnapshot = {
+      instanceId: savedWorkId,
+      driverKind: codexDriver,
+      snapshot: { driver: openAiDriver },
+    };
+    const staleOpenAiWithCodexSnapshot = {
+      instanceId: savedWorkId,
+      driverKind: openAiDriver,
+      snapshot: { driver: codexDriver },
+    };
+
+    expect(
+      canAutomaticallySubstituteProvider(codexId, staleCodexWithOpenAiSnapshot, {
+        providers: [staleCodexWithOpenAiSnapshot],
+      }),
+    ).toBe(false);
+    expect(
+      canAutomaticallySelectProvider(staleCodexWithOpenAiSnapshot, {
+        providers: [staleCodexWithOpenAiSnapshot],
+      }),
+    ).toBe(false);
+    expect(
+      requiresExplicitBillingSelection(staleCodexWithOpenAiSnapshot, {
+        providers: [staleCodexWithOpenAiSnapshot],
+      }),
+    ).toBe(true);
+    expect(canAutomaticallySelectProvider(staleCodexWithOpenAiSnapshot)).toBe(false);
+
+    expect(
+      canAutomaticallySubstituteProvider(codexId, staleOpenAiWithCodexSnapshot, {
+        providers: [staleOpenAiWithCodexSnapshot],
+      }),
+    ).toBe(false);
+    expect(
+      canAutomaticallySubstituteProvider(staleCodexWithOpenAiSnapshot, claudeId, {
+        providers: [staleCodexWithOpenAiSnapshot, claudeSnap],
+      }),
+    ).toBe(false);
+
+    // Stale inline non-OpenAI driver conflicting with OpenAI config also fails closed.
+    const configOpenAiSources = {
+      providers: [codexSnap],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: {
+          [savedWorkId]: { driver: openAiDriver, enabled: true, config: {} },
+          [codexId]: { driver: openAiDriver, enabled: true, config: {} },
+        },
+      },
+    };
+    expect(
+      canAutomaticallySubstituteProvider(
+        claudeId,
+        { instanceId: savedWorkId, driver: codexDriver },
+        configOpenAiSources,
+      ),
+    ).toBe(false);
+    expect(
+      canAutomaticallySelectProvider(
+        { instanceId: codexId, driverKind: codexDriver },
+        configOpenAiSources,
+      ),
+    ).toBe(false);
+
+    // Verified non-native mismatch (neither side is OpenAI) remains allowed.
+    const nonNativeMismatch = {
+      instanceId: savedWorkId,
+      driverKind: codexDriver,
+      snapshot: { driver: claudeDriver },
+    };
+    expect(
+      resolveProviderBillingDriver(nonNativeMismatch, { providers: [nonNativeMismatch] }),
+    ).toBe(claudeDriver);
+    expect(
+      canAutomaticallySelectProvider(nonNativeMismatch, { providers: [nonNativeMismatch] }),
+    ).toBe(true);
+    expect(
+      canAutomaticallySubstituteProvider(codexId, nonNativeMismatch, {
+        providers: [codexSnap, nonNativeMismatch],
+      }),
+    ).toBe(true);
+  });
+
+  it("treats the explicit-billing-required placeholder as native OpenAI in all directions", () => {
+    const codexId = ProviderInstanceId.make("codex");
+    const placeholder = createExplicitBillingAccountRequiredSelection(null);
+    expect(placeholder).toEqual({
+      instanceId: EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID,
+      model: "select-model",
+    });
+    expect(createExplicitBillingAccountRequiredSelection(" gpt-6-luna ")).toEqual({
+      instanceId: EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID,
+      model: "gpt-6-luna",
+    });
+    expect(resolveProviderBillingDriver(placeholder)).toBe("openai");
+    expect(requiresExplicitBillingSelection(placeholder)).toBe(true);
+    expect(canAutomaticallySelectProvider(placeholder)).toBe(false);
+    expect(canAutomaticallySubstituteProvider(placeholder, codexId)).toBe(false);
+    expect(canAutomaticallySubstituteProvider(codexId, placeholder)).toBe(false);
+  });
+
+  it("governs cross-environment selection carry with strict fail-closed billing metadata checks", () => {
+    const envA = EnvironmentId.make("env-a");
+    const envB = EnvironmentId.make("env-b");
+    const codexId = ProviderInstanceId.make("codex");
+    const workId = ProviderInstanceId.make("work");
+    const codexSelection = { instanceId: codexId, model: "gpt-5.4" };
+    const openAiSelection = { instanceId: workId, model: "gpt-6-luna" };
+    const placeholder = createExplicitBillingAccountRequiredSelection("gpt-6-luna");
+
+    const codexSources = {
+      providers: [provider({ instanceId: codexId, driver: ProviderDriverKind.make("codex") })],
+    };
+    const remappedCodexToOpenAiSources = {
+      providers: [provider({ instanceId: codexId, driver: ProviderDriverKind.make("openai") })],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: {
+          [codexId]: { driver: ProviderDriverKind.make("openai"), enabled: true, config: {} },
+        },
+      },
+    };
+    const conflictingSources = {
+      providers: [provider({ instanceId: codexId, driver: ProviderDriverKind.make("codex") })],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: {
+          [codexId]: { driver: ProviderDriverKind.make("claudeAgent"), enabled: true, config: {} },
+        },
+      },
+    };
+
+    // Same-environment reuse of a scoped selection is permitted (including native OpenAI).
+    expect(
+      canCarryProviderSelectionToEnvironment({
+        selection: openAiSelection,
+        sourceEnvironmentId: envA,
+        destinationEnvironmentId: envA,
+      }),
+    ).toBe(true);
+
+    // Placeholders never transfer automatically, even on the same environment.
+    expect(
+      canCarryProviderSelectionToEnvironment({
+        selection: placeholder,
+        sourceEnvironmentId: envA,
+        destinationEnvironmentId: envA,
+        billingSourcesForEnvironment: () => codexSources,
+      }),
+    ).toBe(false);
+
+    // Unknown origin or unknown destination fails closed.
+    expect(
+      canCarryProviderSelectionToEnvironment({
+        selection: codexSelection,
+        sourceEnvironmentId: null,
+        destinationEnvironmentId: envB,
+        billingSourcesForEnvironment: () => codexSources,
+      }),
+    ).toBe(false);
+    expect(
+      canCarryProviderSelectionToEnvironment({
+        selection: codexSelection,
+        sourceEnvironmentId: envA,
+        destinationEnvironmentId: null,
+        billingSourcesForEnvironment: () => codexSources,
+      }),
+    ).toBe(false);
+
+    // Cross-environment reuse succeeds when both environments verify the same non-billed driver.
+    expect(
+      canCarryProviderSelectionToEnvironment({
+        selection: codexSelection,
+        sourceEnvironmentId: envA,
+        destinationEnvironmentId: envB,
+        billingSourcesForEnvironment: () => codexSources,
+      }),
+    ).toBe(true);
+
+    // Missing config on either environment fails closed.
+    expect(
+      canCarryProviderSelectionToEnvironment({
+        selection: codexSelection,
+        sourceEnvironmentId: envA,
+        destinationEnvironmentId: envB,
+        billingSourcesForEnvironment: (id) => (id === envA ? codexSources : undefined),
+      }),
+    ).toBe(false);
+
+    // Built-in ID remapped to native OpenAI on either source or destination fails closed.
+    expect(
+      canCarryProviderSelectionToEnvironment({
+        selection: codexSelection,
+        sourceEnvironmentId: envA,
+        destinationEnvironmentId: envB,
+        billingSourcesForEnvironment: (id) =>
+          id === envA ? codexSources : remappedCodexToOpenAiSources,
+      }),
+    ).toBe(false);
+    expect(
+      canCarryProviderSelectionToEnvironment({
+        selection: codexSelection,
+        sourceEnvironmentId: envA,
+        destinationEnvironmentId: envB,
+        billingSourcesForEnvironment: (id) =>
+          id === envA ? remappedCodexToOpenAiSources : codexSources,
+      }),
+    ).toBe(false);
+
+    // Conflicting drivers within an environment fail closed.
+    expect(
+      canCarryProviderSelectionToEnvironment({
+        selection: codexSelection,
+        sourceEnvironmentId: envA,
+        destinationEnvironmentId: envB,
+        billingSourcesForEnvironment: (id) => (id === envA ? codexSources : conflictingSources),
+      }),
+    ).toBe(false);
   });
 });

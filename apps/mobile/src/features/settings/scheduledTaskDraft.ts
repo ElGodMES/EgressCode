@@ -24,7 +24,12 @@ import {
   type LegacyProjectSettingsFields,
 } from "@egresscode/shared/projectSettings";
 import {
+  canAutomaticallySelectProvider,
+  canAutomaticallySubstituteProvider,
+} from "@egresscode/shared/usageLimits";
+import {
   buildModelOptions,
+  isModelSelectionUnavailable,
   resolveDefaultableModelSelection,
   resolveNewTaskModelSelection,
 } from "../../lib/modelOptions";
@@ -34,21 +39,38 @@ export function scheduledTaskDefaultModel(
   project: (LegacyProjectSettingsFields & { readonly id: ProjectId }) | null,
 ): ModelSelection | null {
   const settings = config?.settings ?? DEFAULT_SERVER_SETTINGS;
-  const configured = resolveProjectSettings(settings, project?.id ?? null, project).settings
+  const billingSources = { providers: config?.providers, settings };
+  const projectId = project?.id ?? null;
+  const configured = resolveProjectSettings(settings, projectId, project).settings
     .defaultModelSelection;
-  const projectDefaultSelection =
-    resolveDefaultableModelSelection(config, configured, project?.id ?? null) ??
-    resolveDefaultableModelSelection(config, settings.defaultModelSelection, project?.id ?? null);
+  const usableSelection = (selection: ModelSelection | null): ModelSelection | null => {
+    const resolved = resolveDefaultableModelSelection(config, selection, projectId);
+    if (!resolved) return null;
+    return isModelSelectionUnavailable(config, resolved, projectId) ? null : resolved;
+  };
+  if (configured !== null) {
+    const resolvedConfigured = usableSelection(configured);
+    if (resolvedConfigured !== null) return resolvedConfigured;
+    if (!canAutomaticallySelectProvider(configured, billingSources)) return null;
+  }
+  const serverDefault = settings.defaultModelSelection;
+  const resolvedServerDefault = usableSelection(serverDefault);
+  if (
+    resolvedServerDefault !== null &&
+    (configured === null
+      ? canAutomaticallySelectProvider(resolvedServerDefault, billingSources)
+      : canAutomaticallySubstituteProvider(configured, resolvedServerDefault, billingSources))
+  ) {
+    return resolvedServerDefault;
+  }
+  const modelOptions = buildModelOptions(config, null, undefined, projectId).filter((option) =>
+    canAutomaticallySelectProvider(option.selection, billingSources),
+  );
   return resolveNewTaskModelSelection({
     draftSelection: null,
-    projectDefaultSelection,
+    projectDefaultSelection: null,
     stickySelection: null,
-    modelOptions: buildModelOptions(
-      config,
-      projectDefaultSelection,
-      undefined,
-      project?.id ?? null,
-    ),
+    modelOptions,
   });
 }
 

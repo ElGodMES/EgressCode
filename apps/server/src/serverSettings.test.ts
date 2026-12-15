@@ -817,6 +817,134 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
     }).pipe(Effect.provide(layerServerSettings())),
   );
 
+  it.effect(
+    "never switches textGenerationModelSelection out of or into native OpenAI when providers are disabled",
+    () =>
+      Effect.gen(function* () {
+        const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
+        const openAiBilling = ProviderInstanceId.make("openai-billing");
+        const openAiSelection = { instanceId: openAiBilling, model: "gpt-6.2-sol" };
+
+        const keptOpenAi = yield* serverSettings.updateSettings({
+          providerInstances: {
+            [openAiBilling]: {
+              driver: ProviderDriverKind.make("openai"),
+              enabled: false,
+              config: {},
+            },
+            [ProviderInstanceId.make("codex")]: {
+              driver: ProviderDriverKind.make("codex"),
+              enabled: true,
+              config: {},
+            },
+          },
+          textGenerationModelSelection: openAiSelection,
+        });
+        assert.deepEqual(keptOpenAi.textGenerationModelSelection, openAiSelection);
+
+        const codexSelection = {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5.4",
+        };
+        const blockedIntoOpenAi = yield* serverSettings.updateSettings({
+          providerInstances: {
+            [ProviderInstanceId.make("codex")]: {
+              driver: ProviderDriverKind.make("codex"),
+              enabled: false,
+              config: {},
+            },
+            [ProviderInstanceId.make("claudeAgent")]: {
+              driver: ProviderDriverKind.make("openai"),
+              enabled: true,
+              config: {},
+            },
+            [ProviderInstanceId.make("cursor")]: {
+              driver: ProviderDriverKind.make("cursor"),
+              enabled: false,
+              config: {},
+            },
+            [ProviderInstanceId.make("grok")]: {
+              driver: ProviderDriverKind.make("grok"),
+              enabled: false,
+              config: {},
+            },
+            [ProviderInstanceId.make("muse")]: {
+              driver: ProviderDriverKind.make("muse"),
+              enabled: false,
+              config: {},
+            },
+            [ProviderInstanceId.make("pi")]: {
+              driver: ProviderDriverKind.make("pi"),
+              enabled: false,
+              config: {},
+            },
+            [ProviderInstanceId.make("opencode")]: {
+              driver: ProviderDriverKind.make("opencode"),
+              enabled: false,
+              config: {},
+            },
+            [ProviderInstanceId.make("antigravity")]: {
+              driver: ProviderDriverKind.make("antigravity"),
+              enabled: false,
+              config: {},
+            },
+            [openAiBilling]: {
+              driver: ProviderDriverKind.make("openai"),
+              enabled: true,
+              config: {},
+            },
+          },
+          defaultModelSelection: openAiSelection,
+          textGenerationModelSelection: codexSelection,
+        });
+        assert.deepEqual(blockedIntoOpenAi.textGenerationModelSelection, codexSelection);
+
+        const removedUnknownSelection = {
+          instanceId: ProviderInstanceId.make("removed-custom-inst"),
+          model: "custom-model",
+        };
+        const keptRemovedUnknown = yield* serverSettings.updateSettings({
+          providerInstances: {
+            [ProviderInstanceId.make("codex")]: {
+              driver: ProviderDriverKind.make("codex"),
+              enabled: true,
+              config: {},
+            },
+            [ProviderInstanceId.make("claudeAgent")]: {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              enabled: true,
+              config: {},
+            },
+          },
+          textGenerationModelSelection: removedUnknownSelection,
+        });
+        assert.deepEqual(keptRemovedUnknown.textGenerationModelSelection, removedUnknownSelection);
+
+        const disabledNamedCodex = ProviderInstanceId.make("codex-work");
+        const nonNativeFallback = yield* serverSettings.updateSettings({
+          providerInstances: {
+            [disabledNamedCodex]: {
+              driver: ProviderDriverKind.make("codex"),
+              enabled: false,
+              config: {},
+            },
+            [ProviderInstanceId.make("codex")]: {
+              driver: ProviderDriverKind.make("codex"),
+              enabled: false,
+              config: {},
+            },
+            [ProviderInstanceId.make("claudeAgent")]: {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              enabled: true,
+              config: {},
+            },
+          },
+          textGenerationModelSelection: { instanceId: disabledNamedCodex, model: "gpt-5.4" },
+        });
+        assert.equal(nonNativeFallback.textGenerationModelSelection.instanceId, "claudeAgent");
+      }).pipe(Effect.provide(layerServerSettings())),
+  );
+
   // A backend behind a custom model may refuse the built-in default.
   it.effect("falls back to the thread default when it is a custom model on that instance", () =>
     Effect.gen(function* () {

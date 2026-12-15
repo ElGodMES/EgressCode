@@ -5,11 +5,12 @@ import {
   type ProjectId,
   resolveProjectProviderInstanceEnabled,
   type UsageLimitsReport,
-  type ProviderInstanceId,
+  ProviderInstanceId,
   type ProviderConsumeResetCreditInput,
   type ServerProviderSlashCommand,
   isProviderAvailable,
   PROVIDER_DISPLAY_NAMES,
+  ProviderDriverKind,
   type ServerProvider,
   type ServerProviderUsageLimits,
   type ServerProviderUsageWindow,
@@ -269,6 +270,306 @@ export function createUsageLimitCircuitBreaker(): UsageLimitCircuitBreaker {
   };
 }
 
+/**
+ * Native OpenAI API instances bill per-token to a user-managed API account, so automatic routing
+ * must never silently switch into, out of, or between native OpenAI accounts.
+ */
+export const EXPLICIT_BILLING_PROVIDER_DRIVER = "openai" as const;
+
+/** Placeholder instance when a billed target requires a local explicit account/model choice. */
+export const EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID = ProviderInstanceId.make(
+  "eccode_openai_account_required",
+);
+
+export function isExplicitBillingAccountRequiredInstanceId(
+  instanceId: string | null | undefined,
+): boolean {
+  return instanceId === EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID;
+}
+
+export function createExplicitBillingAccountRequiredSelection(
+  model?: string | null | undefined,
+): ModelSelection {
+  const trimmed = model?.trim();
+  return {
+    instanceId: EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID,
+    model: trimmed && trimmed.length > 0 ? trimmed : "select-model",
+  };
+}
+
+export type ProviderBillingTargetInput =
+  | ProviderInstanceId
+  | {
+      readonly instanceId: ProviderInstanceId;
+      readonly driver?: ProviderDriverKind | null | undefined;
+      readonly driverKind?: ProviderDriverKind | null | undefined;
+      readonly snapshot?: Pick<ServerProvider, "driver"> | null | undefined;
+    }
+  | {
+      readonly providerInstanceId: ProviderInstanceId;
+      readonly driver?: ProviderDriverKind | null | undefined;
+      readonly driverKind?: ProviderDriverKind | null | undefined;
+      readonly snapshot?: Pick<ServerProvider, "driver"> | null | undefined;
+    };
+
+export type ProviderBillingMetadataEntry =
+  | {
+      readonly instanceId: ProviderInstanceId;
+      readonly driver: ProviderDriverKind;
+      readonly driverKind?: ProviderDriverKind | null | undefined;
+      readonly snapshot?: Pick<ServerProvider, "driver"> | null | undefined;
+    }
+  | {
+      readonly instanceId: ProviderInstanceId;
+      readonly driver?: ProviderDriverKind | null | undefined;
+      readonly driverKind: ProviderDriverKind;
+      readonly snapshot?: Pick<ServerProvider, "driver"> | null | undefined;
+    }
+  | {
+      readonly providerInstanceId: ProviderInstanceId;
+      readonly driver?: ProviderDriverKind | null | undefined;
+      readonly driverKind: ProviderDriverKind;
+      readonly snapshot?: Pick<ServerProvider, "driver"> | null | undefined;
+    };
+
+export interface ProviderBillingMetadataSources {
+  readonly providers?: ReadonlyArray<ProviderBillingMetadataEntry> | undefined;
+  readonly providerMap?: ReadonlyMap<ProviderInstanceId, ProviderBillingMetadataEntry> | undefined;
+  readonly providerInstances?: ServerSettings["providerInstances"] | undefined;
+  readonly settings?: Pick<ServerSettings, "providerInstances"> | undefined;
+}
+
+export type ProviderBillingSourcesLookup = (
+  environmentId: EnvironmentId,
+) => ProviderBillingMetadataSources | null | undefined;
+
+function billingTargetInstanceId(target: ProviderBillingTargetInput): ProviderInstanceId {
+  if (typeof target === "string") return target;
+  return "instanceId" in target ? target.instanceId : target.providerInstanceId;
+}
+
+function metadataEntryInstanceId(entry: ProviderBillingMetadataEntry): ProviderInstanceId {
+  return "instanceId" in entry ? entry.instanceId : entry.providerInstanceId;
+}
+
+function collectDriversFromRecord(
+  record: {
+    readonly driver?: ProviderDriverKind | null | undefined;
+    readonly driverKind?: ProviderDriverKind | null | undefined;
+    readonly snapshot?: Pick<ServerProvider, "driver"> | null | undefined;
+  },
+  observed: ProviderDriverKind[],
+): void {
+  if (record.snapshot?.driver != null) observed.push(record.snapshot.driver);
+  if (record.driver != null) observed.push(record.driver);
+  if (record.driverKind != null) observed.push(record.driverKind);
+}
+
+export function isExplicitBillingProviderDriver(
+  driver: ProviderDriverKind | string | null | undefined,
+): boolean {
+  return driver === EXPLICIT_BILLING_PROVIDER_DRIVER;
+}
+
+const KNOWN_DEFAULT_PROVIDER_DRIVERS: ReadonlySet<string> = new Set([
+  ...Object.keys(PROVIDER_DISPLAY_NAMES),
+  "acp",
+  "devReplay",
+]);
+
+export function isKnownBuiltInProviderDriverId(
+  instanceId: string,
+): instanceId is ProviderDriverKind {
+  return KNOWN_DEFAULT_PROVIDER_DRIVERS.has(instanceId);
+}
+
+/**
+ * Resolves the actual provider driver from runtime/remote snapshots, configured
+ * `providerInstances`, inline metadata, or an unconfigured built-in driver instance ID.
+ * Fails closed to `"openai"` if any conflicting metadata includes native OpenAI, and returns
+ * `null` when a named instance has no metadata so automatic substitution fails closed.
+ */
+export function resolveProviderBillingDriver(
+  target: ProviderBillingTargetInput | null | undefined,
+  sources?: ProviderBillingMetadataSources,
+): ProviderDriverKind | null {
+  if (target == null) return null;
+  const instanceId = billingTargetInstanceId(target);
+  if (isExplicitBillingAccountRequiredInstanceId(instanceId)) {
+    return ProviderDriverKind.make(EXPLICIT_BILLING_PROVIDER_DRIVER);
+  }
+  const observed: ProviderDriverKind[] = [];
+
+  const mapped = sources?.providerMap?.get(instanceId);
+  if (mapped !== undefined) {
+    collectDriversFromRecord(mapped, observed);
+  }
+  if (sources?.providers !== undefined) {
+    for (const entry of sources.providers) {
+      if (metadataEntryInstanceId(entry) === instanceId) {
+        collectDriversFromRecord(entry, observed);
+      }
+    }
+  }
+  const providerInstances = sources?.providerInstances;
+  if (providerInstances !== undefined && Object.hasOwn(providerInstances, instanceId)) {
+    const driver = providerInstances[instanceId]?.driver;
+    if (driver != null) observed.push(driver);
+  }
+  const settingsInstances = sources?.settings?.providerInstances;
+  if (
+    settingsInstances !== undefined &&
+    settingsInstances !== providerInstances &&
+    Object.hasOwn(settingsInstances, instanceId)
+  ) {
+    const driver = settingsInstances[instanceId]?.driver;
+    if (driver != null) observed.push(driver);
+  }
+  if (typeof target !== "string") {
+    collectDriversFromRecord(target, observed);
+  }
+
+  if (observed.length === 0) {
+    return isKnownBuiltInProviderDriverId(instanceId) ? instanceId : null;
+  }
+  const explicitBillingDriver = observed.find((driver) => isExplicitBillingProviderDriver(driver));
+  if (explicitBillingDriver !== undefined) {
+    return explicitBillingDriver;
+  }
+  return observed[0]!;
+}
+
+export function requiresExplicitBillingSelection(
+  target: ProviderBillingTargetInput | null | undefined,
+  sources?: ProviderBillingMetadataSources,
+): boolean {
+  return isExplicitBillingProviderDriver(resolveProviderBillingDriver(target, sources));
+}
+
+export function canAutomaticallySelectProvider(
+  target: ProviderBillingTargetInput | null | undefined,
+  sources?: ProviderBillingMetadataSources,
+): boolean {
+  const driver = resolveProviderBillingDriver(target, sources);
+  return driver !== null && !isExplicitBillingProviderDriver(driver);
+}
+
+/**
+ * Shared billing-target policy for automatic provider substitution across server, shared settings,
+ * client-runtime, web and mobile. Disallows automatic switches into, out of, or between native
+ * OpenAI instances, and fails closed when a named instance's driver cannot be verified.
+ */
+export function canAutomaticallySubstituteProvider(
+  from: ProviderBillingTargetInput | null | undefined,
+  to: ProviderBillingTargetInput | null | undefined,
+  sources?: ProviderBillingMetadataSources,
+): boolean {
+  if (to == null) return false;
+  const toDriver = resolveProviderBillingDriver(to, sources);
+  if (toDriver === null || isExplicitBillingProviderDriver(toDriver)) return false;
+  if (from == null) return true;
+  const fromDriver = resolveProviderBillingDriver(from, sources);
+  if (fromDriver === null || isExplicitBillingProviderDriver(fromDriver)) return false;
+  return true;
+}
+
+function hasProviderBillingMetadataSources(
+  sources: ProviderBillingMetadataSources | null | undefined,
+): sources is ProviderBillingMetadataSources {
+  return (
+    sources != null &&
+    (sources.providers !== undefined ||
+      sources.providerMap !== undefined ||
+      sources.providerInstances !== undefined ||
+      sources.settings !== undefined)
+  );
+}
+
+function resolveVerifiedEnvironmentProviderDriver(
+  target: ProviderBillingTargetInput,
+  sources: ProviderBillingMetadataSources | null | undefined,
+): ProviderDriverKind | null {
+  if (!hasProviderBillingMetadataSources(sources)) return null;
+  const instanceId = billingTargetInstanceId(target);
+  if (isExplicitBillingAccountRequiredInstanceId(instanceId)) {
+    return ProviderDriverKind.make(EXPLICIT_BILLING_PROVIDER_DRIVER);
+  }
+  const observed: ProviderDriverKind[] = [];
+  const mapped = sources.providerMap?.get(instanceId);
+  if (mapped !== undefined) {
+    collectDriversFromRecord(mapped, observed);
+  }
+  if (sources.providers !== undefined) {
+    for (const entry of sources.providers) {
+      if (metadataEntryInstanceId(entry) === instanceId) {
+        collectDriversFromRecord(entry, observed);
+      }
+    }
+  }
+  const providerInstances = sources.providerInstances;
+  if (providerInstances !== undefined && Object.hasOwn(providerInstances, instanceId)) {
+    const driver = providerInstances[instanceId]?.driver;
+    if (driver != null) observed.push(driver);
+  }
+  const settingsInstances = sources.settings?.providerInstances;
+  if (
+    settingsInstances !== undefined &&
+    settingsInstances !== providerInstances &&
+    Object.hasOwn(settingsInstances, instanceId)
+  ) {
+    const driver = settingsInstances[instanceId]?.driver;
+    if (driver != null) observed.push(driver);
+  }
+  if (typeof target !== "string") {
+    collectDriversFromRecord(target, observed);
+  }
+  if (observed.length === 0) {
+    return isKnownBuiltInProviderDriverId(instanceId) ? instanceId : null;
+  }
+  const uniqueDrivers = new Set(observed);
+  if (uniqueDrivers.size > 1) {
+    return null;
+  }
+  return observed[0]!;
+}
+
+/**
+ * Shared cross-environment eligibility policy for sticky selections, new-thread carry, and draft
+ * retargets. Permits same-environment reuse of a real scoped selection. Cross-environment transfer
+ * requires both environments to resolve the selection to the same non-billed driver; unknown
+ * origin, missing configuration, conflicting drivers, and placeholders fail closed.
+ */
+export function canCarryProviderSelectionToEnvironment(input: {
+  readonly selection: ProviderBillingTargetInput | null | undefined;
+  readonly sourceEnvironmentId: EnvironmentId | null | undefined;
+  readonly destinationEnvironmentId: EnvironmentId | null | undefined;
+  readonly billingSourcesForEnvironment?: ProviderBillingSourcesLookup | undefined;
+  readonly sourceBillingSources?: ProviderBillingMetadataSources | null | undefined;
+  readonly destinationBillingSources?: ProviderBillingMetadataSources | null | undefined;
+}): boolean {
+  const { selection, sourceEnvironmentId, destinationEnvironmentId } = input;
+  if (selection == null) return false;
+  const instanceId = billingTargetInstanceId(selection);
+  if (isExplicitBillingAccountRequiredInstanceId(instanceId)) return false;
+  if (sourceEnvironmentId == null || destinationEnvironmentId == null) return false;
+  if (sourceEnvironmentId === destinationEnvironmentId) return true;
+  const sourceSources =
+    input.sourceBillingSources ?? input.billingSourcesForEnvironment?.(sourceEnvironmentId);
+  const destinationSources =
+    input.destinationBillingSources ??
+    input.billingSourcesForEnvironment?.(destinationEnvironmentId);
+  const sourceDriver = resolveVerifiedEnvironmentProviderDriver(selection, sourceSources);
+  const destinationDriver = resolveVerifiedEnvironmentProviderDriver(selection, destinationSources);
+  if (sourceDriver === null || destinationDriver === null) return false;
+  if (
+    isExplicitBillingProviderDriver(sourceDriver) ||
+    isExplicitBillingProviderDriver(destinationDriver)
+  ) {
+    return false;
+  }
+  return sourceDriver === destinationDriver;
+}
+
 export function resolveNewThreadModelSelection(input: {
   readonly defaultSelection: ModelSelection | null;
   readonly explicitSelection?: ModelSelection | null;
@@ -293,6 +594,10 @@ export function resolveNewThreadModelSelection(input: {
     !fallback.installed ||
     fallback.auth.status === "unauthenticated" ||
     !isProviderAvailable(fallback) ||
+    !canAutomaticallySubstituteProvider(selection, fallback, {
+      providers: input.providers,
+      settings: input.settings,
+    }) ||
     exhaustedUsageWindow(fallback, input.now, input.fallbackSelection.model) ||
     (input.settings &&
       !resolveProjectProviderInstanceEnabled(
@@ -352,6 +657,10 @@ export function usageLimitAlternateSelections(input: {
   readonly settings?: ServerSettings;
   readonly projectId?: ProjectId | null;
 }): readonly UsageLimitAlternateOption[] {
+  const billingSources: ProviderBillingMetadataSources = {
+    providers: input.providers,
+    settings: input.settings,
+  };
   const alternates: UsageLimitAlternateOption[] = [];
   const seen = new Set([`${input.limitedSelection.instanceId}\0${input.limitedSelection.model}`]);
   const offer = (
@@ -361,6 +670,9 @@ export function usageLimitAlternateSelections(input: {
   ): boolean => {
     const key = `${provider.instanceId}\0${model.slug}`;
     if (seen.has(key) || alternates.length >= USAGE_LIMIT_ALTERNATE_LIMIT) return false;
+    if (!canAutomaticallySubstituteProvider(input.limitedSelection, provider, billingSources)) {
+      return false;
+    }
     if (
       !isUsageLimitAlternateEligible(
         provider,

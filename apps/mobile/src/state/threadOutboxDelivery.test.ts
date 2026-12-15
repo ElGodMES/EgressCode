@@ -1249,4 +1249,63 @@ describe("resolveOutboxTurnDispatchPlan", () => {
       });
     }
   });
+
+  it("passes configured providerInstances so an absent remapped codex->openai lead blocks delivery", () => {
+    const baseConfig = makeServerConfig({
+      ...DEFAULT_UNIFIED_SETTINGS.adaptiveExecution,
+      executionMode: "team",
+    });
+    const cursorInstanceId = ProviderInstanceId.make("cursor");
+    const cursorSelection = { instanceId: cursorInstanceId, model: "composer-2" };
+    const configWithRemappedAbsentCodex = {
+      ...baseConfig,
+      providers: [
+        ...baseConfig.providers.filter((provider) => provider.instanceId !== codexInstanceId),
+        {
+          instanceId: cursorInstanceId,
+          driver: ProviderDriverKind.make("cursor"),
+          displayName: "Cursor",
+          enabled: true,
+          installed: true,
+          status: "ready" as const,
+          availability: "available" as const,
+          auth: { status: "authenticated" as const },
+          models: [{ slug: "composer-2", name: "Composer 2", isCustom: false, capabilities: null }],
+        },
+      ],
+      settings: {
+        ...baseConfig.settings,
+        agentRoleAssignments: {
+          orchestrator: codexSelection,
+          coder: claudeSelection,
+          reviewer: cursorSelection,
+        },
+        providerInstances: {
+          ...baseConfig.settings.providerInstances,
+          [cursorInstanceId]: {
+            driver: ProviderDriverKind.make("cursor"),
+            enabled: true,
+            config: {},
+          },
+          [codexInstanceId]: {
+            driver: ProviderDriverKind.make("openai"),
+            enabled: false,
+            config: {},
+          },
+        },
+      },
+    } as ServerConfig;
+
+    const result = resolveOutboxTurnDispatchPlan({
+      serverConfig: configWithRemappedAbsentCodex,
+      projectId: null,
+      threadProjection: null,
+      composerSelection: claudeSelection,
+      messageText: "Run team with remapped absent codex lead",
+    });
+    expect(result).toEqual({
+      kind: "blocked",
+      reasonMessage: "Orchestrator model unavailable.",
+    });
+  });
 });

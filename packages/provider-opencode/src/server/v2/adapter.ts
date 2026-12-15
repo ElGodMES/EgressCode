@@ -2366,8 +2366,13 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       );
       const window = windowOf(turn.input.runtimePolicy.cwd, turn.input.modelSelection.model);
       const lastStep = turn.lastStep;
+      const terminalProviderTurn =
+        turn.unsent && terminal.status !== "completed"
+          ? ProviderAdapter.markPromptUnsent(turn.providerTurn)
+          : turn.providerTurn;
+      turn.providerTurn = terminalProviderTurn;
       yield* emitProviderTurn(state, turn, {
-        ...turn.providerTurn,
+        ...terminalProviderTurn,
         status: terminal.status,
         completedAt,
         turnTokenUsage: turnTokenUsage(turn, terminal.status),
@@ -4636,16 +4641,30 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       return mentions.filter((name) => known.has(name));
     });
 
+    const isOrdinaryPromptTurn = (turnInput: ProviderAdapter.ProviderAdapterV2TurnInput) => {
+      if (isContinuation(turnInput) || turnInput.resume === true) return false;
+      const text = turnInput.message.text.trim();
+      const bare = turnInput.message.attachments.length === 0;
+      if (bare && text === "/compact") return false;
+      if (supportsNativeGoals() && parseGoalCommand(turnInput.message) !== null) return false;
+      return true;
+    };
+
     const submit = Effect.fnUntraced(function* (
       sessionId: string,
       turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
       state: ThreadState,
       turn: ActiveTurn,
+      reportDelivery: (
+        outcome: ProviderAdapter.ProviderPromptDeliveryOutcome,
+      ) => Effect.Effect<void>,
+      onPromptDispatched: () => void,
     ) {
       const sessionID = Session.ID.make(sessionId);
       const sending = () => {
         if (state.active !== turn || turn.interrupted) return false;
         turn.unsent = false;
+        onPromptDispatched();
         return true;
       };
       const finishControl = lock.withPermit(
@@ -4678,7 +4697,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           // session.command neither accepts nor returns our ID; record the preceding history boundary.
           const newest = yield* client.message.list({ sessionID, order: "desc", limit: 1 });
           yield* markBefore(sessionId, newest.data[0]?.id ?? null);
-          if (!sending()) return;
+          if (!sending()) {
+            yield* reportDelivery("unsent");
+            return;
+          }
           if (goalCommand?.type === "pause" || goalCommand?.type === "clear") {
             // OpenCode rejects pausing or clearing a missing goal; Codex treats that as a no-op.
             yield* client.session.command({ sessionID, ...command }).pipe(
@@ -4690,15 +4712,20 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             );
             return yield* finishControl;
           }
-          return yield* client.session.command({ sessionID, ...command }).pipe(Effect.asVoid);
+          yield* client.session.command({ sessionID, ...command }).pipe(Effect.asVoid);
+          yield* reportDelivery("accepted");
+          return;
         }
       }
       const mentions = skillMentions(text);
       const skills = mentions.length === 0 ? [] : yield* skillsMentioned(location, mentions);
       const files = yield* promptFiles(turnInput.message.attachments);
       const messageText = turnInput.resume ? "" : yield* promptText(turnInput);
-      if (!sending()) return;
-      return yield* client.session
+      if (!sending()) {
+        yield* reportDelivery("unsent");
+        return;
+      }
+      yield* client.session
         .prompt({
           sessionID,
           id,
@@ -4709,6 +4736,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             : { skills: skills.map((id) => ({ id: Skill.ID.make(id) })) }),
         })
         .pipe(Effect.asVoid);
+      yield* reportDelivery("accepted");
     });
 
     const runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
@@ -4863,140 +4891,186 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       resumeTurn: (input) => runtime.startTurn(ProviderAdapter.resumeTurnInput(input)),
       startTurn: Effect.fn("OpenCode2Adapter.startTurn")(
         function* (turnInput) {
-          // Waited out before the session's gate, so a rollback or fork is not
-          // held behind a reconnect.
-          if (streamFailure !== undefined) {
-            yield* Deferred.await(reconnected).pipe(Effect.timeout(RECONNECT_WAIT), Effect.ignore);
-          }
-          if (streamFailure !== undefined) {
-            return yield* new ProviderAdapter.ProviderAdapterEventStreamError({
-              driver,
-              providerSessionId: input.providerSessionId,
-              cause: streamFailure,
+          const promptDelivery = isOrdinaryPromptTurn(turnInput)
+            ? yield* ProviderAdapter.ProviderPromptDelivery
+            : undefined;
+          const settleDelivery = promptDelivery?.claim();
+          let deliverySettled = false;
+          const reportDelivery = (outcome: ProviderAdapter.ProviderPromptDeliveryOutcome) =>
+            Effect.suspend(() => {
+              if (settleDelivery === undefined || deliverySettled) return Effect.void;
+              deliverySettled = true;
+              return settleDelivery(outcome);
             });
-          }
-          // Gate checks/setup so rollback/fork sees either no turn or the installed turn; prompt outside it.
-          const started = yield* exclusive(turnInput.providerThread)(
-            Effect.gen(function* () {
-              const sessionId = yield* sessionIdOf(turnInput.providerThread);
-              const state = threads.get(sessionId);
-              if (state === undefined) {
-                return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-                  driver: OPENCODE_PROVIDER,
-                  detail: `OpenCode session ${sessionId} is not registered`,
-                });
-              }
-              if (state.active !== undefined) {
-                return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-                  driver: OPENCODE_PROVIDER,
-                  detail: `OpenCode session ${sessionId} already has an active turn`,
-                  reason: "previous_turn_active",
-                });
-              }
-              if (isContinuation(turnInput)) return yield* runWake(state, turnInput);
-              const afterUnsettled = state.unsettled;
-              let stillStopping = false;
-              if (state.unsettled) {
-                const active = yield* client.session
-                  .active()
-                  .pipe(Effect.timeout(ACTIVE_CHECK_TIMEOUT));
-                stillStopping = sessionId in active;
-                if (stillStopping) {
-                  yield* client.session
-                    .interrupt({ sessionID: Session.ID.make(sessionId) })
-                    .pipe(Effect.timeout(INTERRUPT_TIMEOUT), Effect.ignore({ log: true }));
-                } else {
-                  state.unsettled = false;
-                }
-              }
-              const begin = beginTurn(state, turnInput, afterUnsettled);
-              if (stillStopping) {
-                yield* begin;
-                return yield* finishTurn(state, {
-                  status: "failed",
-                  failure: makeProviderFailure({
-                    message: OPENCODE_2_STILL_STOPPING,
-                    class: "provider_error",
-                  }),
-                });
-              }
-              const model = listedModelRef(turnInput.modelSelection, turnInput.runtimePolicy.cwd);
-              if (model === undefined) {
-                yield* begin;
-                return yield* finishTurn(state, {
-                  status: "failed",
-                  failure: makeProviderFailure({
-                    message: malformedModel(turnInput.modelSelection.model),
-                    class: "validation_error",
-                  }),
-                });
-              }
-              // Switch to the plan agent before writing rules to retain its own path allows.
-              const agent = agentFor(turnInput);
-              if (agent !== state.agent) {
-                yield* client.session.switchAgent({
-                  sessionID: Session.ID.make(sessionId),
-                  agent: Agent.ID.make(agent),
-                });
-                state.agent = agent;
-              }
-              // Refresh stale mode rules; running subagent updates are best effort because they outlive this turn.
-              yield* writeRules(state, turnInput.runtimePolicy);
-              yield* writeTitle(state, turnInput.appThread.title).pipe(
-                Effect.timeout(REQUEST_REPLY_TIMEOUT),
-                Effect.ignore({ log: true }),
+          let promptDispatched = false;
+
+          yield* Effect.gen(function* () {
+            // Waited out before the session's gate, so a rollback or fork is not
+            // held behind a reconnect.
+            if (streamFailure !== undefined) {
+              yield* Deferred.await(reconnected).pipe(
+                Effect.timeout(RECONNECT_WAIT),
+                Effect.ignore,
               );
-              for (const call of runningCalls(state)) {
-                if (call.child === undefined) continue;
-                yield* writeRules(call.child, turnInput.runtimePolicy).pipe(
+            }
+            if (streamFailure !== undefined) {
+              return yield* new ProviderAdapter.ProviderAdapterEventStreamError({
+                driver,
+                providerSessionId: input.providerSessionId,
+                cause: streamFailure,
+              });
+            }
+            // Gate checks/setup so rollback/fork sees either no turn or the installed turn; prompt outside it.
+            const started = yield* exclusive(turnInput.providerThread)(
+              Effect.gen(function* () {
+                const sessionId = yield* sessionIdOf(turnInput.providerThread);
+                const state = threads.get(sessionId);
+                if (state === undefined) {
+                  return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                    driver: OPENCODE_PROVIDER,
+                    detail: `OpenCode session ${sessionId} is not registered`,
+                  });
+                }
+                if (state.active !== undefined) {
+                  return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                    driver: OPENCODE_PROVIDER,
+                    detail: `OpenCode session ${sessionId} already has an active turn`,
+                    reason: "previous_turn_active",
+                  });
+                }
+                if (isContinuation(turnInput)) return yield* runWake(state, turnInput);
+                const afterUnsettled = state.unsettled;
+                let stillStopping = false;
+                if (state.unsettled) {
+                  const active = yield* client.session
+                    .active()
+                    .pipe(Effect.timeout(ACTIVE_CHECK_TIMEOUT));
+                  stillStopping = sessionId in active;
+                  if (stillStopping) {
+                    yield* client.session
+                      .interrupt({ sessionID: Session.ID.make(sessionId) })
+                      .pipe(Effect.timeout(INTERRUPT_TIMEOUT), Effect.ignore({ log: true }));
+                  } else {
+                    state.unsettled = false;
+                  }
+                }
+                const begin = beginTurn(state, turnInput, afterUnsettled);
+                if (stillStopping) {
+                  const turn = yield* begin;
+                  turn.unsent = true;
+                  yield* finishTurn(state, {
+                    status: "failed",
+                    failure: makeProviderFailure({
+                      message: OPENCODE_2_STILL_STOPPING,
+                      class: "provider_error",
+                    }),
+                  });
+                  yield* reportDelivery("unsent");
+                  return;
+                }
+                const model = listedModelRef(turnInput.modelSelection, turnInput.runtimePolicy.cwd);
+                if (model === undefined) {
+                  const turn = yield* begin;
+                  turn.unsent = true;
+                  yield* finishTurn(state, {
+                    status: "failed",
+                    failure: makeProviderFailure({
+                      message: malformedModel(turnInput.modelSelection.model),
+                      class: "validation_error",
+                    }),
+                  });
+                  yield* reportDelivery("unsent");
+                  return;
+                }
+                // Switch to the plan agent before writing rules to retain its own path allows.
+                const agent = agentFor(turnInput);
+                if (agent !== state.agent) {
+                  yield* client.session.switchAgent({
+                    sessionID: Session.ID.make(sessionId),
+                    agent: Agent.ID.make(agent),
+                  });
+                  state.agent = agent;
+                }
+                // Refresh stale mode rules; running subagent updates are best effort because they outlive this turn.
+                yield* writeRules(state, turnInput.runtimePolicy);
+                yield* writeTitle(state, turnInput.appThread.title).pipe(
                   Effect.timeout(REQUEST_REPLY_TIMEOUT),
                   Effect.ignore({ log: true }),
                 );
-              }
-              if (!sameModel(model, state.model)) {
-                yield* client.session.switchModel({ sessionID: Session.ID.make(sessionId), model });
-                state.model = model;
-              }
-              // Old undelivered steers would run first; failed rollback stages would commit on this prompt.
-              yield* cancelStrandedSteers(state);
-              if (stagedReverts.has(sessionId)) yield* clearRevert(sessionId);
-              yield* prepareTurn(sessionId, state, turnInput);
-              const turn = yield* begin;
-              turn.unsent = true;
-              yield* lock.withPermit(takeRunningWake(state));
-              return { state, sessionId, turn };
-            }),
-          );
-          if (started === undefined) return;
-          const { state, sessionId, turn } = started;
-          yield* submit(sessionId, turnInput, state, turn).pipe(
-            // Forget externally deleted sessions so the next turn recreates them with handoff.
-            Effect.catchTags({
-              SessionNotFoundError: () =>
-                finishTurn(
-                  state,
-                  {
-                    status: "failed",
-                    failure: makeProviderFailure({
-                      message:
-                        "The OpenCode session no longer exists. Send the message again to continue in a new session.",
-                      class: "provider_error",
-                    }),
-                  },
-                  "broken",
-                ).pipe(Effect.andThen(Effect.sync(() => threads.delete(sessionId)))),
-            }),
-            Effect.tapError((cause) =>
-              state.active === turn
-                ? Effect.gen(function* () {
+                for (const call of runningCalls(state)) {
+                  if (call.child === undefined) continue;
+                  yield* writeRules(call.child, turnInput.runtimePolicy).pipe(
+                    Effect.timeout(REQUEST_REPLY_TIMEOUT),
+                    Effect.ignore({ log: true }),
+                  );
+                }
+                if (!sameModel(model, state.model)) {
+                  yield* client.session.switchModel({
+                    sessionID: Session.ID.make(sessionId),
+                    model,
+                  });
+                  state.model = model;
+                }
+                // Old undelivered steers would run first; failed rollback stages would commit on this prompt.
+                yield* cancelStrandedSteers(state);
+                if (stagedReverts.has(sessionId)) yield* clearRevert(sessionId);
+                yield* prepareTurn(sessionId, state, turnInput);
+                const turn = yield* begin;
+                turn.unsent = true;
+                yield* lock.withPermit(takeRunningWake(state));
+                return { state, sessionId, turn };
+              }),
+            );
+            if (started === undefined) return;
+            const { state, sessionId, turn } = started;
+            yield* submit(sessionId, turnInput, state, turn, reportDelivery, () => {
+              promptDispatched = true;
+            }).pipe(
+              // Forget externally deleted sessions so the next turn recreates them with handoff.
+              Effect.catchTags({
+                SessionNotFoundError: () =>
+                  Effect.sync(() => {
+                    turn.providerTurn = ProviderAdapter.markPromptUnsent(turn.providerTurn);
+                  }).pipe(
+                    Effect.andThen(
+                      finishTurn(
+                        state,
+                        {
+                          status: "failed",
+                          failure: makeProviderFailure({
+                            message:
+                              "The OpenCode session no longer exists. Send the message again to continue in a new session.",
+                            class: "provider_error",
+                          }),
+                        },
+                        "broken",
+                      ),
+                    ),
+                    Effect.andThen(Effect.sync(() => threads.delete(sessionId))),
+                    Effect.andThen(reportDelivery("unsent")),
+                  ),
+              }),
+              Effect.tapError((cause) =>
+                Effect.gen(function* () {
+                  const definitelyUnsent = turn.unsent || CLEAR_PROMPT_REJECTIONS.has(cause._tag);
+                  yield* reportDelivery(definitelyUnsent ? "unsent" : "uncertain");
+                  if (state.active === turn) {
+                    if (definitelyUnsent) {
+                      turn.providerTurn = ProviderAdapter.markPromptUnsent(turn.providerTurn);
+                    }
                     if (!CLEAR_PROMPT_REJECTIONS.has(cause._tag)) markUnsettled(state);
                     yield* finishTurn(state, {
                       status: "failed",
                       failure: makeProviderFailure({ cause, class: "provider_error" }),
                     });
-                  })
-                : Effect.void,
-            ),
+                  }
+                }),
+              ),
+            );
+          }).pipe(
+            Effect.provideService(ProviderAdapter.ProviderPromptDelivery, undefined),
+            Effect.tapError(() => reportDelivery("unsent")),
+            Effect.onInterrupt(() => reportDelivery(promptDispatched ? "uncertain" : "unsent")),
           );
         },
         (effect, turnInput) =>

@@ -19,6 +19,7 @@ import {
   RunId,
   type RuntimeRequestId,
   ThreadId,
+  TrimmedNonEmptyString,
   type ModelSelection,
   type OrchestrationV2AppThread,
   type OrchestrationV2ProviderFailure,
@@ -34,6 +35,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -5664,6 +5666,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
   ])("$name", ({ external }) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
+      const pathService = yield* Path.Path;
       const attachmentsDir = yield* fileSystem.makeTempDirectoryScoped({
         prefix: "ec oc2 #images-",
       });
@@ -5747,9 +5750,9 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           text: [
             index === 0 ? "What is in this image?" : "And this one?",
             `[Attached image "${attachment.name}" is saved at: ${path}]`,
-            `[Attached image "missing.png" is saved at: ${attachmentsDir}/${missing.id}.png]`,
-            `[Attached image "diagram.svg" is saved at: ${attachmentsDir}/${unsupported.id}.svg]`,
-            `[Attached file "requirements.pdf" is saved at: ${attachmentsDir}/${document.id}.pdf]`,
+            `[Attached image "missing.png" is saved at: ${pathService.join(attachmentsDir, `${missing.id}.png`)}]`,
+            `[Attached image "diagram.svg" is saved at: ${pathService.join(attachmentsDir, `${unsupported.id}.svg`)}]`,
+            `[Attached file "requirements.pdf" is saved at: ${pathService.join(attachmentsDir, `${document.id}.pdf`)}]`,
           ].join("\n\n"),
         });
         if (external) {
@@ -8855,41 +8858,85 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       });
       yield* Effect.addFinalizer(() => mcpSessions.clear(threadId));
       const server = "eccode-thread_opencode2-adapter";
-      const expectedInstructions = [
-        buildRuntimeInstructions({ harness: "OpenCode", model: bigPickle.model }),
-        ecOrchestrationSystemPrompt(true, false, false, {
-          resolvedExecutionMode: "native",
-          activatedCapabilities: [],
-        }),
-        "To wait for a background shell you started (tests, a build), call `ec_background_wait` with its shell ID before you end your turn. Do not mark work you leave running, or PRs.",
-      ]
-        .filter((part): part is string => part !== undefined && part.length > 0)
-        .join("\n\n");
-      assert.include(expectedInstructions, "## Egress Code execution (native)");
-      assert.include(expectedInstructions, "ec_checklist");
-      assert.include(expectedInstructions, "ec_scratchpad");
-      assert.notInclude(expectedInstructions, "delegate_task");
-      assert.notInclude(expectedInstructions, "Teammates are pre-resolved");
+      const buildExpectedInstructions = (
+        adaptive: Parameters<typeof ecOrchestrationSystemPrompt>[3],
+      ) =>
+        [
+          buildRuntimeInstructions({ harness: "OpenCode", model: bigPickle.model }),
+          ecOrchestrationSystemPrompt(true, false, false, adaptive),
+          "To wait for a background shell you started (tests, a build), call `ec_background_wait` with its shell ID before you end your turn. Do not mark work you leave running, or PRs.",
+        ]
+          .filter((part): part is string => part !== undefined && part.length > 0)
+          .join("\n\n");
+      const nativeEmptyAdaptive = {
+        resolvedExecutionMode: "native" as const,
+        activatedCapabilities: [] as const,
+      };
+      const expectedNativeEmpty = buildExpectedInstructions(nativeEmptyAdaptive);
+      assert.include(expectedNativeEmpty, "## Egress Code execution (native)");
+      assert.include(expectedNativeEmpty, "ec_ws_search");
+      assert.include(expectedNativeEmpty, "ec_ws_read");
+      assert.include(expectedNativeEmpty, "ec_diff");
+      assert.include(expectedNativeEmpty, "ec_verify");
+      assert.include(expectedNativeEmpty, "ec_verify_diff");
+      assert.match(expectedNativeEmpty, /Plan mode[^.\n]*read-only/i);
+      assert.match(expectedNativeEmpty, /self-review/i);
+      assert.match(expectedNativeEmpty, /never claim[^.\n]*independent review/i);
+      assert.notInclude(expectedNativeEmpty, "ec_checklist");
+      assert.notInclude(expectedNativeEmpty, "ec_scratchpad");
+      assert.notInclude(expectedNativeEmpty, "checklistItemId");
+      assert.notInclude(expectedNativeEmpty, "delegate_task");
+      assert.notInclude(expectedNativeEmpty, "Teammates are pre-resolved");
+
+      const augmentedTrackingAdaptive = {
+        resolvedExecutionMode: "augmented" as const,
+        activatedCapabilities: ["checklist", "scratchpad"] as const,
+      };
+      const expectedAugmentedTracking = buildExpectedInstructions(augmentedTrackingAdaptive);
+      assert.include(expectedAugmentedTracking, "## Egress Code execution (augmented)");
+      assert.include(expectedAugmentedTracking, "ec_checklist");
+      assert.include(expectedAugmentedTracking, "ec_scratchpad");
+      assert.include(expectedAugmentedTracking, "checklistItemId");
+      assert.include(expectedAugmentedTracking, "ec_diff");
+      assert.include(expectedAugmentedTracking, "ec_verify");
+      assert.include(expectedAugmentedTracking, "ec_verify_diff");
+      assert.match(expectedAugmentedTracking, /self-review/i);
+      assert.match(expectedAugmentedTracking, /never claim or record independent review/i);
+      assert.notInclude(expectedAugmentedTracking, "delegate_task");
+      assert.notInclude(expectedAugmentedTracking, "Teammates are pre-resolved");
+
+      const mcpAdd = out("mcp.add", {
+        server,
+        "location[directory]": WORK,
+        config: {
+          type: "remote",
+          url: "http://127.0.0.1:3773/mcp",
+          headers: { Authorization: "Bearer thread-credential" },
+          oauth: false,
+        },
+      });
       const runtime = yield* openCode2ReplayRuntime([
         ...opening,
         out("session.get", { sessionID: SESSION }),
         replyData("session.get", sessionInfo()),
         ...noOpenRequests,
-        out("mcp.add", {
-          server,
-          "location[directory]": WORK,
-          config: {
-            type: "remote",
-            url: "http://127.0.0.1:3773/mcp",
-            headers: { Authorization: "Bearer thread-credential" },
-            oauth: false,
-          },
-        }),
+        mcpAdd,
         reply("mcp.add", null),
         out("session.instructions.entry.put", {
           sessionID: SESSION,
           key: "eccode",
-          value: expectedInstructions,
+          value: expectedNativeEmpty,
+        }),
+        reply("session.instructions.entry.put", null),
+        out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+        promptAccepted,
+        event("session.execution.succeeded", { sessionID: SESSION }),
+        mcpAdd,
+        reply("mcp.add", null),
+        out("session.instructions.entry.put", {
+          sessionID: SESSION,
+          key: "eccode",
+          value: expectedAugmentedTracking,
         }),
         reply("session.instructions.entry.put", null),
         out("session.prompt", { sessionID: SESSION, text: "<any>" }),
@@ -8904,25 +8951,442 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         modelSelection: bigPickle,
         runtimePolicy: policy("full-access"),
       });
-      const events = yield* runtime.events.pipe(
-        Stream.takeUntil((e) => e.type === "turn.terminal"),
-        Stream.runCollect,
-        Effect.forkScoped,
-      );
-      const started = yield* runtime
-        .startTurn({
-          ...turnInput(thread),
-          adaptiveInstructions: {
-            resolvedExecutionMode: "native",
-            activatedCapabilities: [],
-          },
-        })
-        .pipe(Effect.forkScoped);
-      yield* TestClock.adjust("250 millis");
-      yield* Fiber.join(started);
-      const collected = yield* Fiber.join(events);
-      assert.deepInclude(collected.at(-1), { type: "turn.terminal", status: "completed" });
+      const runForwardedTurn = (
+        adaptiveInstructions: Parameters<typeof ecOrchestrationSystemPrompt>[3],
+      ) =>
+        Effect.gen(function* () {
+          const events = yield* runtime.events.pipe(
+            Stream.takeUntil((e) => e.type === "turn.terminal"),
+            Stream.runCollect,
+            Effect.forkScoped,
+          );
+          const started = yield* runtime
+            .startTurn({
+              ...turnInput(thread),
+              ...(adaptiveInstructions !== undefined ? { adaptiveInstructions } : {}),
+            })
+            .pipe(Effect.forkScoped);
+          yield* TestClock.adjust("250 millis");
+          yield* Fiber.join(started);
+          const collected = yield* Fiber.join(events);
+          assert.deepInclude(collected.at(-1), { type: "turn.terminal", status: "completed" });
+        });
+
+      yield* runForwardedTurn(nativeEmptyAdaptive);
+      yield* runForwardedTurn(augmentedTrackingAdaptive);
     }),
+  );
+
+  it.effect(
+    "settles ProviderPromptDelivery as unsent on still-stopping, malformed model, deleted session, and interrupted preparation, uncertain on transport failure, accepted on submitted prompts even if execution fails, and leaves control turns unclaimed",
+    () =>
+      Effect.gen(function* () {
+        const makeDeliveryProbe = () => {
+          let claims = 0;
+          const outcomes: Array<ProviderAdapter.ProviderPromptDeliveryOutcome> = [];
+          const receipt: ProviderAdapter.ProviderPromptDeliveryReceipt = {
+            claim: () => {
+              claims += 1;
+              return (outcome) =>
+                Effect.sync(() => {
+                  outcomes.push(outcome);
+                });
+            },
+          };
+          return {
+            receipt,
+            claims: () => claims,
+            outcomes: () => outcomes,
+          };
+        };
+
+        // 1) Uncertain 502 transport failure on turn 1, followed by resolved still-stopping refusal on turn 2
+        yield* Effect.gen(function* () {
+          const prompts: Array<unknown> = [];
+          const { runtime, thread } = yield* resumed(
+            [
+              out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+              reply("session.prompt", {
+                status: 502,
+                body: { _tag: "UnknownError", message: "bad gateway" },
+              }),
+              out("session.active"),
+              reply("session.active", { data: { [SESSION]: { type: "running" } } }),
+              out("session.interrupt", { sessionID: SESSION }),
+              reply("session.interrupt", { interrupted: true }),
+            ],
+            { onPrompt: (input) => prompts.push(input) },
+          );
+          const ended = yield* terminals(runtime, 2);
+
+          const probe1 = makeDeliveryProbe();
+          const exit1 = yield* runtime
+            .startTurn(turnInput(thread))
+            .pipe(
+              Effect.provideService(ProviderAdapter.ProviderPromptDelivery, probe1.receipt),
+              Effect.exit,
+            );
+          assert.isTrue(Exit.isFailure(exit1));
+          assert.equal(probe1.claims(), 1);
+          assert.deepEqual(probe1.outcomes(), ["uncertain"]);
+          assert.equal(prompts.length, 1);
+
+          const probe2 = makeDeliveryProbe();
+          yield* runtime
+            .startTurn(secondTurn(thread))
+            .pipe(Effect.provideService(ProviderAdapter.ProviderPromptDelivery, probe2.receipt));
+          assert.equal(probe2.claims(), 1);
+          assert.deepEqual(probe2.outcomes(), ["unsent"]);
+          assert.equal(prompts.length, 1);
+
+          const [first, second] = yield* Fiber.join(ended);
+          assert.equal(first?.status, "failed");
+          assert.equal(second?.status, "failed");
+          assert.equal(second?.failure?.message, OPENCODE_2_STILL_STOPPING);
+        }).pipe(Effect.scoped);
+
+        // 2) Malformed resumed model selection settles unsent with 0 prompts and 1 validation_error terminal
+        yield* Effect.gen(function* () {
+          const prompts: Array<unknown> = [];
+          const { runtime, thread } = yield* resumed([], {
+            onPrompt: (input) => prompts.push(input),
+          });
+          const ended = yield* terminals(runtime, 1);
+          const probe = makeDeliveryProbe();
+          yield* runtime
+            .startTurn({
+              ...turnInput(thread),
+              modelSelection: { instanceId, model: "bad-model-without-provider" },
+            })
+            .pipe(Effect.provideService(ProviderAdapter.ProviderPromptDelivery, probe.receipt));
+          assert.equal(prompts.length, 0);
+          assert.equal(probe.claims(), 1);
+          assert.deepEqual(probe.outcomes(), ["unsent"]);
+          const [terminal] = yield* Fiber.join(ended);
+          assert.equal(terminal?.status, "failed");
+          assert.equal(terminal?.failure?.class, "validation_error");
+        }).pipe(Effect.scoped);
+
+        // 3) Deleted session (SessionNotFoundError) settles unsent, emits single broken-thread terminal, and forgets session
+        yield* Effect.gen(function* () {
+          const prompts: Array<unknown> = [];
+          const { runtime, thread } = yield* resumed(
+            [
+              out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+              reply("session.prompt", {
+                status: 404,
+                body: { _tag: "SessionNotFoundError", sessionID: SESSION, message: "missing" },
+              }),
+            ],
+            { onPrompt: (input) => prompts.push(input) },
+          );
+          const ended = yield* terminals(runtime, 1);
+          const probe = makeDeliveryProbe();
+          yield* runtime
+            .startTurn(turnInput(thread))
+            .pipe(Effect.provideService(ProviderAdapter.ProviderPromptDelivery, probe.receipt));
+          assert.equal(prompts.length, 1);
+          assert.equal(probe.claims(), 1);
+          assert.deepEqual(probe.outcomes(), ["unsent"]);
+          const [terminal] = yield* Fiber.join(ended);
+          assert.equal(terminal?.status, "failed");
+          assert.include(terminal?.failure?.message ?? "", "no longer exists");
+        }).pipe(Effect.scoped);
+
+        // 4) Clear prompt rejection (InvalidRequestError) settles unsent and preserves error propagation
+        yield* Effect.gen(function* () {
+          const prompts: Array<unknown> = [];
+          const { runtime, thread } = yield* resumed(
+            [
+              out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+              reply("session.prompt", {
+                status: 400,
+                body: { _tag: "InvalidRequestError", message: "invalid prompt" },
+              }),
+            ],
+            { onPrompt: (input) => prompts.push(input) },
+          );
+          const ended = yield* terminals(runtime, 1);
+          const probe = makeDeliveryProbe();
+          const exit = yield* runtime
+            .startTurn(turnInput(thread))
+            .pipe(
+              Effect.provideService(ProviderAdapter.ProviderPromptDelivery, probe.receipt),
+              Effect.exit,
+            );
+          assert.isTrue(Exit.isFailure(exit));
+          assert.equal(prompts.length, 1);
+          assert.equal(probe.claims(), 1);
+          assert.deepEqual(probe.outcomes(), ["unsent"]);
+          const [terminal] = yield* Fiber.join(ended);
+          assert.equal(terminal?.status, "failed");
+        }).pipe(Effect.scoped);
+
+        // 5) Interrupted during attachment preparation settles unsent with 0 prompts and 1 interrupted terminal
+        yield* Effect.gen(function* () {
+          const resolving = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+          const prompts: Array<unknown> = [];
+          const { runtime, thread } = yield* resumed(
+            [
+              out("session.instructions.entry.put", {
+                sessionID: SESSION,
+                key: "eccode",
+                value: "<any>",
+              }),
+              reply("session.instructions.entry.put", null),
+              out("session.interrupt", { sessionID: SESSION }),
+              reply("session.interrupt", { interrupted: false }),
+            ],
+            {
+              attachmentsDir: "/attachments",
+              onPrompt: (input) => prompts.push(input),
+              resolveExtractedTextPath: () =>
+                Effect.gen(function* () {
+                  yield* Deferred.succeed(resolving, undefined);
+                  yield* Deferred.await(release);
+                  return undefined;
+                }),
+            },
+          );
+          const terminalFiber = yield* terminalOf(runtime).pipe(Effect.forkScoped);
+          const probe = makeDeliveryProbe();
+          const started = yield* runtime
+            .startTurn({
+              ...turnInput(thread),
+              message: {
+                ...turnInput(thread).message,
+                attachments: [
+                  ChatFileAttachment.make({
+                    type: "file",
+                    id: ChatAttachmentId.make(
+                      "thread-opencode2-adapter-12345678-1234-1234-1234-123456789abc",
+                    ),
+                    name: "report.rtf",
+                    mimeType: "application/rtf",
+                    sizeBytes: 4,
+                  }),
+                ],
+              },
+            })
+            .pipe(
+              Effect.provideService(ProviderAdapter.ProviderPromptDelivery, probe.receipt),
+              Effect.forkScoped,
+            );
+          yield* Deferred.await(resolving);
+          yield* runtime.interruptTurn({
+            providerThread: thread,
+            providerTurnId: yield* providerTurnId,
+          });
+          yield* Deferred.succeed(release, undefined);
+          yield* Fiber.join(started);
+          const terminal = yield* Fiber.join(terminalFiber);
+          assert.equal(prompts.length, 0);
+          assert.equal(terminal?.status, "interrupted");
+          assert.equal(probe.claims(), 1);
+          assert.deepEqual(probe.outcomes(), ["unsent"]);
+        }).pipe(Effect.scoped);
+
+        // 6) Accepted prompt submission that later fails during execution still settles accepted once
+        yield* Effect.gen(function* () {
+          const prompts: Array<unknown> = [];
+          const { runtime, thread } = yield* resumed(
+            [
+              out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+              promptAccepted,
+              event("session.execution.failed", {
+                sessionID: SESSION,
+                error: { name: "UnknownError", data: { message: "execution failed later" } },
+              }),
+            ],
+            { onPrompt: (input) => prompts.push(input) },
+          );
+          const ended = yield* terminals(runtime, 1);
+          const probe = makeDeliveryProbe();
+          yield* runtime
+            .startTurn(turnInput(thread))
+            .pipe(Effect.provideService(ProviderAdapter.ProviderPromptDelivery, probe.receipt));
+          assert.equal(prompts.length, 1);
+          assert.equal(probe.claims(), 1);
+          assert.deepEqual(probe.outcomes(), ["accepted"]);
+          const [terminal] = yield* Fiber.join(ended);
+          assert.equal(terminal?.status, "failed");
+        }).pipe(Effect.scoped);
+
+        // 7) Control turns (/compact and promptless resume) stay outside ordinary prompt acceptance
+        yield* Effect.gen(function* () {
+          const { runtime, thread } = yield* resumed([
+            out("session.compact", { sessionID: SESSION }),
+            replyData("session.compact", {
+              id: PROMPT_ID,
+              sessionID: SESSION,
+              time: { created: 1790656601410 },
+              type: "compaction",
+              payload: { reason: "manual" },
+              delivery: "steer",
+            }),
+            event("session.execution.succeeded", { sessionID: SESSION }),
+            out("session.prompt", { sessionID: SESSION, text: "" }),
+            promptAccepted,
+            event("session.execution.succeeded", { sessionID: SESSION }),
+          ]);
+          const ended = yield* terminals(runtime, 2);
+          const compactProbe = makeDeliveryProbe();
+          yield* runtime.compactThread!(turnInput(thread)).pipe(
+            Effect.provideService(ProviderAdapter.ProviderPromptDelivery, compactProbe.receipt),
+          );
+          assert.equal(compactProbe.claims(), 0);
+          assert.deepEqual(compactProbe.outcomes(), []);
+
+          const resumeProbe = makeDeliveryProbe();
+          yield* runtime
+            .startTurn({
+              ...secondTurn(thread),
+              resume: true,
+              message: { ...secondTurn(thread).message, text: "" },
+            })
+            .pipe(
+              Effect.provideService(ProviderAdapter.ProviderPromptDelivery, resumeProbe.receipt),
+            );
+          assert.equal(resumeProbe.claims(), 0);
+          assert.deepEqual(resumeProbe.outcomes(), []);
+
+          const [first, second] = yield* Fiber.join(ended);
+          assert.equal(first?.status, "completed");
+          assert.equal(second?.status, "completed");
+        }).pipe(Effect.scoped);
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "stamps definite unsent fingerprint on OpenCode2 refusal turns while preserving native IDs, genuine fingerprints, accepted failures, and uncertain transport failures",
+    () =>
+      Effect.gen(function* () {
+        const collectFinalTurn = (
+          runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime,
+          terminalCount: number,
+        ) => {
+          const turns: Array<OrchestrationV2ProviderTurn> = [];
+          return runtime.events.pipe(
+            Stream.tap((event) =>
+              event.type === "provider_turn.updated"
+                ? Effect.sync(() => {
+                    turns.push(event.providerTurn);
+                  })
+                : Effect.void,
+            ),
+            Stream.filter((event) => event.type === "turn.terminal"),
+            Stream.take(terminalCount),
+            Stream.runDrain,
+            Effect.as(turns),
+            Effect.forkScoped,
+          );
+        };
+
+        // 1) markPromptUnsent never overwrites a genuine provider fingerprint or completed turn
+        const attemptId = RunAttemptId.make("attempt:fp-guard");
+        const withProviderFp = {
+          runAttemptId: attemptId,
+          nativeTurnRef: {
+            driver: OPENCODE_PROVIDER,
+            nativeId: `msg_ec_turn_${SESSION}:${attemptId}`,
+            strength: "weak" as const,
+            fingerprint: TrimmedNonEmptyString.make("provider-genuine-fp"),
+          },
+          status: "failed" as const,
+        };
+        const markedFp = ProviderAdapter.markPromptUnsent(withProviderFp);
+        assert.equal(markedFp.nativeTurnRef.fingerprint, "provider-genuine-fp");
+        assert.isFalse(ProviderAdapter.isPromptUnsent(markedFp));
+
+        // 2) Malformed model stamps unsent on terminal providerTurn while preserving nativeId
+        yield* Effect.gen(function* () {
+          const { runtime, thread } = yield* resumed([]);
+          const collected = yield* collectFinalTurn(runtime, 1);
+          yield* runtime.startTurn({
+            ...turnInput(thread),
+            modelSelection: { instanceId, model: "bad-model-without-provider" },
+          });
+          const turns = yield* Fiber.join(collected);
+          const finalTurn = turns.at(-1)!;
+          assert.equal(finalTurn.status, "failed");
+          assert.equal(
+            finalTurn.nativeTurnRef?.nativeId,
+            `msg_ec_turn_${SESSION}:${turnInput(thread).attemptId}`,
+          );
+          assert.isTrue(ProviderAdapter.isPromptUnsent(finalTurn));
+        }).pipe(Effect.scoped);
+
+        // 3) 502 uncertain stays unmarked, followed by still-stopping which IS marked unsent
+        yield* Effect.gen(function* () {
+          const { runtime, thread } = yield* resumed([
+            out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+            reply("session.prompt", {
+              status: 502,
+              body: { _tag: "UnknownError", message: "bad gateway" },
+            }),
+            out("session.active"),
+            reply("session.active", { data: { [SESSION]: { type: "running" } } }),
+            out("session.interrupt", { sessionID: SESSION }),
+            reply("session.interrupt", { interrupted: true }),
+          ]);
+          const collected = yield* collectFinalTurn(runtime, 2);
+          yield* runtime.startTurn(turnInput(thread)).pipe(Effect.exit);
+          yield* runtime.startTurn(secondTurn(thread));
+          const turns = yield* Fiber.join(collected);
+          const firstFinal = turns.findLast((t) => t.runAttemptId === turnInput(thread).attemptId)!;
+          const secondFinal = turns.findLast(
+            (t) => t.runAttemptId === secondTurn(thread).attemptId,
+          )!;
+          assert.isFalse(ProviderAdapter.isPromptUnsent(firstFinal));
+          assert.isTrue(ProviderAdapter.isPromptUnsent(secondFinal));
+        }).pipe(Effect.scoped);
+
+        // 4) Deleted session (SessionNotFoundError) and clear InvalidRequestError stamp unsent
+        yield* Effect.gen(function* () {
+          const { runtime, thread } = yield* resumed([
+            out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+            reply("session.prompt", {
+              status: 404,
+              body: { _tag: "SessionNotFoundError", sessionID: SESSION, message: "missing" },
+            }),
+          ]);
+          const collected = yield* collectFinalTurn(runtime, 1);
+          yield* runtime.startTurn(turnInput(thread));
+          const turns = yield* Fiber.join(collected);
+          assert.isTrue(ProviderAdapter.isPromptUnsent(turns.at(-1)));
+        }).pipe(Effect.scoped);
+
+        yield* Effect.gen(function* () {
+          const { runtime, thread } = yield* resumed([
+            out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+            reply("session.prompt", {
+              status: 400,
+              body: { _tag: "InvalidRequestError", message: "bad prompt" },
+            }),
+          ]);
+          const collected = yield* collectFinalTurn(runtime, 1);
+          yield* runtime.startTurn(turnInput(thread)).pipe(Effect.exit);
+          const turns = yield* Fiber.join(collected);
+          assert.isTrue(ProviderAdapter.isPromptUnsent(turns.at(-1)));
+        }).pipe(Effect.scoped);
+
+        // 5) Accepted-then-failed execution stays unmarked
+        yield* Effect.gen(function* () {
+          const { runtime, thread } = yield* resumed([
+            out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+            promptAccepted,
+            event("session.execution.failed", {
+              sessionID: SESSION,
+              error: { name: "UnknownError", data: { message: "execution failed later" } },
+            }),
+          ]);
+          const collected = yield* collectFinalTurn(runtime, 1);
+          yield* runtime.startTurn(turnInput(thread));
+          const turns = yield* Fiber.join(collected);
+          assert.isFalse(ProviderAdapter.isPromptUnsent(turns.at(-1)));
+        }).pipe(Effect.scoped);
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
 });
 

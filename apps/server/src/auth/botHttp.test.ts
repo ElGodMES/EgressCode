@@ -50,6 +50,7 @@ import {
   type ModelSelection,
   type OrchestrationV2ThreadProjection,
   type ServerProvider,
+  type ServerSettings as ServerSettingsValue,
   type UsageLimitSourceSnapshot,
   type UsageSummary,
 } from "@egresscode/contracts";
@@ -68,7 +69,14 @@ const botTeamTestState = {
     | Record<string, { readonly instanceId: ProviderInstanceId; readonly model: string }>
     | undefined,
   agentTeams: undefined as ReadonlyArray<AgentTeam> | undefined,
-  defaultModelSelection: undefined as ModelSelection | undefined,
+  defaultModelSelection: undefined as ModelSelection | null | undefined,
+  providerInstances: undefined as ServerSettingsValue["providerInstances"] | undefined,
+  projectSettingsOverrides: undefined as
+    | ServerSettingsValue["projectSettingsOverrides"]
+    | undefined,
+  providerModelPreferences: undefined as
+    | ServerSettingsValue["providerModelPreferences"]
+    | undefined,
   providers: undefined as ReadonlyArray<ServerProvider> | undefined,
   usageSummary: null as UsageSummary | null,
   limitSources: [] as ReadonlyArray<UsageLimitSourceSnapshot>,
@@ -99,6 +107,15 @@ const layerBotTeamSettings = Layer.mock(ServerSettings.ServerSettingsService)({
       : {}),
     ...(botTeamTestState.defaultModelSelection !== undefined
       ? { defaultModelSelection: botTeamTestState.defaultModelSelection }
+      : {}),
+    ...(botTeamTestState.providerInstances !== undefined
+      ? { providerInstances: botTeamTestState.providerInstances }
+      : {}),
+    ...(botTeamTestState.projectSettingsOverrides !== undefined
+      ? { projectSettingsOverrides: botTeamTestState.projectSettingsOverrides }
+      : {}),
+    ...(botTeamTestState.providerModelPreferences !== undefined
+      ? { providerModelPreferences: botTeamTestState.providerModelPreferences }
       : {}),
     ...(botTeamTestState.roleAssignments !== undefined
       ? { agentRoleAssignments: botTeamTestState.roleAssignments }
@@ -146,6 +163,9 @@ const disableBotTeamAssignments = () => {
   botTeamTestState.roleAssignments = undefined;
   botTeamTestState.agentTeams = undefined;
   botTeamTestState.defaultModelSelection = undefined;
+  botTeamTestState.providerInstances = undefined;
+  botTeamTestState.projectSettingsOverrides = undefined;
+  botTeamTestState.providerModelPreferences = undefined;
   botTeamTestState.providers = undefined;
   botTeamTestState.usageSummary = null;
   botTeamTestState.limitSources = [];
@@ -1941,6 +1961,289 @@ it.effect(
             expect(postDispatchState.calls[0]?.modelSelection).toEqual({
               instanceId: claudeId,
               model: "claude-opus-4-6",
+            });
+          }),
+        (env) => Effect.promise(() => env.dispose()),
+      );
+    }).pipe(
+      Effect.ensuring(Effect.sync(() => disableBotTeamAssignments())),
+      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    ),
+);
+
+it.effect(
+  "blocks implicit native OpenAI account selection on bot thread creation while preserving deliberate accounts, pinned teams, and non-native controls",
+  () =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("project-bot");
+      const openAiDriver = ProviderDriverKind.make("openai");
+      const codexDriver = ProviderDriverKind.make("codex");
+      const claudeDriver = ProviderDriverKind.make("claudeAgent");
+      const openAiWorkId = ProviderInstanceId.make("openai-work");
+      const openAiPersonalId = ProviderInstanceId.make("openai-personal");
+      const codexId = ProviderInstanceId.make("codex");
+      const claudeId = ProviderInstanceId.make("claudeAgent");
+
+      const makeProvider = (
+        instanceId: ProviderInstanceId,
+        driver: ProviderDriverKind,
+        model: string,
+        overrides?: Partial<ServerProvider>,
+      ): ServerProvider =>
+        ({
+          ...readyTeamProvider(instanceId, `${instanceId}`, model),
+          driver,
+          ...overrides,
+        }) as unknown as ServerProvider;
+
+      projectCatalogState.shells = [
+        {
+          id: projectId,
+          title: "Project Bot",
+          workspaceRoot: "/workspace/bot",
+          archivedAt: null,
+          pinnedAt: null,
+          scripts: [],
+          createdAt: threadNow,
+          updatedAt: threadNow,
+        },
+      ];
+
+      const handler = yield* Effect.sync(() => createBotTestHandler(true));
+      yield* Effect.acquireUseRelease(
+        Effect.succeed(handler),
+        (env) =>
+          Effect.promise(async () => {
+            const { token } = await mintPostBotToken((req) => env.handler(req), "Procury");
+            const createThread = (body: Record<string, unknown>) =>
+              env.handler(
+                new Request("http://127.0.0.1/bot/v1/threads", {
+                  method: "POST",
+                  headers: {
+                    authorization: `Bearer ${token}`,
+                    "content-type": "application/json",
+                  },
+                  body: encodeJson({ projectId: `${projectId}`, message: "run check", ...body }),
+                }),
+              );
+
+            // 1) Two named native OpenAI accounts with no default -> refuse with zero launches.
+            disableBotTeamAssignments();
+            launchState.launches.length = 0;
+            botTeamTestState.defaultModelSelection = null;
+            botTeamTestState.providerInstances = {
+              [openAiWorkId]: { driver: openAiDriver, enabled: true, config: {} },
+              [openAiPersonalId]: { driver: openAiDriver, enabled: true, config: {} },
+            };
+            botTeamTestState.providers = [
+              makeProvider(openAiWorkId, openAiDriver, "gpt-6.2-sol"),
+              makeProvider(openAiPersonalId, openAiDriver, "gpt-6.2-mini"),
+            ];
+            const twoAccountsRes = await createThread({ commandId: "bot-openai-two-accounts" });
+            expect(twoAccountsRes.status).toBe(400);
+            expect(await twoAccountsRes.json()).toMatchObject({
+              code: "invalid_request",
+              reason: "invalid_command",
+            });
+            expect(launchState.launches).toHaveLength(0);
+
+            // 2) Disabled project override over environment OpenAI default (two ready native accounts) -> refuse with zero launches.
+            disableBotTeamAssignments();
+            launchState.launches.length = 0;
+            botTeamTestState.defaultModelSelection = {
+              instanceId: openAiWorkId,
+              model: "gpt-6.2-sol",
+            };
+            botTeamTestState.providerInstances = {
+              [codexId]: { driver: codexDriver, enabled: false, config: {} },
+              [openAiWorkId]: { driver: openAiDriver, enabled: true, config: {} },
+              [openAiPersonalId]: { driver: openAiDriver, enabled: true, config: {} },
+            };
+            botTeamTestState.projectSettingsOverrides = {
+              [projectId]: {
+                defaultModelSelection: { instanceId: codexId, model: "gpt-5.4" },
+              },
+            };
+            botTeamTestState.providers = [
+              makeProvider(openAiPersonalId, openAiDriver, "gpt-6.2-mini"),
+              makeProvider(openAiWorkId, openAiDriver, "gpt-6.2-sol"),
+              makeProvider(codexId, codexDriver, "gpt-5.4", {
+                enabled: false,
+                status: "disabled",
+              }),
+            ];
+            const disabledOverrideRes = await createThread({
+              commandId: "bot-openai-disabled-override",
+            });
+            expect(disabledOverrideRes.status).toBe(400);
+            expect(launchState.launches).toHaveLength(0);
+
+            // 3) Hidden project override model over environment OpenAI default -> refuse with zero launches.
+            disableBotTeamAssignments();
+            launchState.launches.length = 0;
+            botTeamTestState.defaultModelSelection = {
+              instanceId: openAiWorkId,
+              model: "gpt-6.2-sol",
+            };
+            botTeamTestState.providerInstances = {
+              [codexId]: { driver: codexDriver, enabled: true, config: {} },
+              [openAiWorkId]: { driver: openAiDriver, enabled: true, config: {} },
+            };
+            botTeamTestState.providerModelPreferences = {
+              [codexId]: { hiddenModels: ["gpt-5.4"], modelOrder: [] },
+            };
+            botTeamTestState.projectSettingsOverrides = {
+              [projectId]: {
+                defaultModelSelection: { instanceId: codexId, model: "gpt-5.4" },
+              },
+            };
+            botTeamTestState.providers = [
+              makeProvider(openAiWorkId, openAiDriver, "gpt-6.2-sol"),
+              makeProvider(codexId, codexDriver, "gpt-5.4"),
+            ];
+            const hiddenOverrideRes = await createThread({
+              commandId: "bot-openai-hidden-override",
+            });
+            expect(hiddenOverrideRes.status).toBe(400);
+            expect(launchState.launches).toHaveLength(0);
+
+            // 4) No default and sole native OpenAI account -> refuse with zero launches (never picks providers[0] or hardcoded codex).
+            disableBotTeamAssignments();
+            launchState.launches.length = 0;
+            botTeamTestState.defaultModelSelection = null;
+            botTeamTestState.providerInstances = {
+              [openAiWorkId]: { driver: openAiDriver, enabled: true, config: {} },
+            };
+            botTeamTestState.providers = [makeProvider(openAiWorkId, openAiDriver, "gpt-6.2-sol")];
+            const soleNativeRes = await createThread({ commandId: "bot-openai-sole-native" });
+            expect(soleNativeRes.status).toBe(400);
+            expect(launchState.launches).toHaveLength(0);
+
+            // 5) Built-in codex ID remapped to native OpenAI -> refuse when sole or when providers are empty; skip to safe non-native when available.
+            disableBotTeamAssignments();
+            launchState.launches.length = 0;
+            botTeamTestState.defaultModelSelection = null;
+            botTeamTestState.providerInstances = {
+              [codexId]: { driver: openAiDriver, enabled: true, config: {} },
+            };
+            botTeamTestState.providers = [makeProvider(codexId, openAiDriver, "gpt-6.2-sol")];
+            const remappedSoleRes = await createThread({ commandId: "bot-openai-codex-remapped" });
+            expect(remappedSoleRes.status).toBe(400);
+            expect(launchState.launches).toHaveLength(0);
+
+            botTeamTestState.providers = [];
+            const remappedEmptyRes = await createThread({
+              commandId: "bot-openai-codex-remapped-empty",
+            });
+            expect(remappedEmptyRes.status).toBe(400);
+            expect(launchState.launches).toHaveLength(0);
+
+            botTeamTestState.providerInstances = {
+              [codexId]: { driver: openAiDriver, enabled: true, config: {} },
+              [claudeId]: { driver: claudeDriver, enabled: true, config: {} },
+            };
+            botTeamTestState.providers = [
+              makeProvider(codexId, openAiDriver, "gpt-6.2-sol"),
+              makeProvider(claudeId, claudeDriver, "claude-opus-4-6"),
+            ];
+            const remappedSkipsToClaudeRes = await createThread({
+              commandId: "bot-openai-codex-remapped-safe-fallback",
+            });
+            expect(remappedSkipsToClaudeRes.status).toBe(200);
+            expect(launchState.launches).toHaveLength(1);
+            expect(launchState.launches[0]?.modelSelection).toEqual({
+              instanceId: claudeId,
+              model: "claude-opus-4-6",
+            });
+
+            // 6) Deliberate named native OpenAI account (environment default and project override) -> launches exact account and model.
+            disableBotTeamAssignments();
+            launchState.launches.length = 0;
+            botTeamTestState.defaultModelSelection = {
+              instanceId: openAiWorkId,
+              model: "gpt-6.2-sol",
+            };
+            botTeamTestState.providerInstances = {
+              [openAiWorkId]: { driver: openAiDriver, enabled: true, config: {} },
+              [openAiPersonalId]: { driver: openAiDriver, enabled: true, config: {} },
+            };
+            botTeamTestState.projectSettingsOverrides = {
+              [projectId]: {
+                defaultModelSelection: { instanceId: openAiPersonalId, model: "gpt-6.2-mini" },
+              },
+            };
+            botTeamTestState.providers = [
+              makeProvider(openAiWorkId, openAiDriver, "gpt-6.2-sol"),
+              makeProvider(openAiPersonalId, openAiDriver, "gpt-6.2-mini"),
+            ];
+            const deliberateRes = await createThread({ commandId: "bot-openai-deliberate" });
+            expect(deliberateRes.status).toBe(200);
+            expect(launchState.launches).toHaveLength(1);
+            expect(launchState.launches[0]?.modelSelection).toEqual({
+              instanceId: openAiPersonalId,
+              model: "gpt-6.2-mini",
+            });
+
+            // 7) Pinned explicit team with native OpenAI orchestrator still launches exact team selection even when project default is disabled.
+            disableBotTeamAssignments();
+            launchState.launches.length = 0;
+            botTeamTestState.defaultModelSelection = {
+              instanceId: openAiWorkId,
+              model: "gpt-6.2-sol",
+            };
+            botTeamTestState.providerInstances = {
+              [codexId]: { driver: codexDriver, enabled: false, config: {} },
+              [openAiWorkId]: { driver: openAiDriver, enabled: true, config: {} },
+              [claudeId]: { driver: claudeDriver, enabled: true, config: {} },
+            };
+            botTeamTestState.projectSettingsOverrides = {
+              [projectId]: {
+                defaultModelSelection: { instanceId: codexId, model: "gpt-5.4" },
+              },
+            };
+            botTeamTestState.agentTeams = [
+              {
+                id: "team1",
+                label: "T.OpenAI",
+                assignments: {
+                  orchestrator: { instanceId: openAiWorkId, model: "gpt-6.2-sol" },
+                  coder: { instanceId: claudeId, model: "claude-opus-4-6" },
+                },
+              },
+            ];
+            botTeamTestState.providers = [
+              makeProvider(openAiWorkId, openAiDriver, "gpt-6.2-sol"),
+              makeProvider(claudeId, claudeDriver, "claude-opus-4-6"),
+            ];
+            const pinnedTeamRes = await createThread({
+              commandId: "bot-openai-pinned-team",
+              team: "T.OpenAI",
+            });
+            expect(pinnedTeamRes.status).toBe(200);
+            expect(launchState.launches).toHaveLength(1);
+            expect(launchState.launches[0]?.modelSelection).toEqual({
+              instanceId: openAiWorkId,
+              model: "gpt-6.2-sol",
+            });
+
+            // 8) Ordinary non-native control: no default with OpenAI listed first skips OpenAI and launches safe non-native provider.
+            disableBotTeamAssignments();
+            launchState.launches.length = 0;
+            botTeamTestState.defaultModelSelection = null;
+            botTeamTestState.providerInstances = {
+              [openAiWorkId]: { driver: openAiDriver, enabled: true, config: {} },
+              [codexId]: { driver: codexDriver, enabled: true, config: {} },
+            };
+            botTeamTestState.providers = [
+              makeProvider(openAiWorkId, openAiDriver, "gpt-6.2-sol"),
+              makeProvider(codexId, codexDriver, "gpt-5.4"),
+            ];
+            const controlRes = await createThread({ commandId: "bot-non-native-control" });
+            expect(controlRes.status).toBe(200);
+            expect(launchState.launches).toHaveLength(1);
+            expect(launchState.launches[0]?.modelSelection).toEqual({
+              instanceId: codexId,
+              model: "gpt-5.4",
             });
           }),
         (env) => Effect.promise(() => env.dispose()),

@@ -6845,6 +6845,39 @@ interface ScoredScratchpadEntry extends OrchestrationV2ScratchpadEntry {
 interface QueryScratchpadRelevantInput extends Omit<TeamScratchpadReadInput, "tail"> {
   /** Assignment first, then direct prerequisites, then unlinked team knowledge. */
   readonly focus?: Pick<OrchestrationV2ThreadScratchpadItem, "id" | "dependsOn"> | undefined;
+  /** Exclude system-generated handoff/compaction checkpoints that embed checklist state. */
+  readonly excludeGeneratedChecklistCheckpoints?: boolean | undefined;
+}
+
+const GENERATED_CHECKPOINT_CHECKLIST_RE =
+  /(?:^|\n)(?:Checklist:\s*\d+\/\d+\s+completed\b|Unresolved blockers:\n-\s*\[(?:blocked|failed)\]\s+chk_)/i;
+
+function isGeneratedChecklistBearingCheckpoint(
+  source: ScratchpadNoteEntry,
+  indexed: IndexedScratchpadEntry | undefined,
+  metadata: ScratchpadEntryMetadata,
+): boolean {
+  const idempotencyKey = (source.idempotencyKey ?? indexed?.idempotencyKey)?.trim();
+  const hasGeneratedKey =
+    idempotencyKey !== undefined &&
+    (idempotencyKey.startsWith("handoff:") || idempotencyKey.startsWith("idle-compact:"));
+  const author = (source.author ?? indexed?.author)?.trim().toLowerCase();
+  const isSystemAuthor = author === "system";
+  const heading = (indexed?.heading ?? extractScratchpadEntryHeading(source.text))?.trim();
+  const isGeneratedHeading =
+    heading === "Pre-Handoff Checkpoint" || heading === "Pre-Compaction Checkpoint";
+  const tags = metadata.tags ?? [];
+  const hasGeneratedTag =
+    tags.includes("pre-handoff") ||
+    tags.includes("pre-compaction") ||
+    tags.includes("idle-compact");
+  const isSystemGeneratedCheckpoint =
+    (hasGeneratedKey && (isSystemAuthor || metadata.kind === "checkpoint" || isGeneratedHeading)) ||
+    (isSystemAuthor && metadata.kind === "checkpoint" && (isGeneratedHeading || hasGeneratedTag)) ||
+    (isSystemAuthor && isGeneratedHeading);
+  if (!isSystemGeneratedCheckpoint) return false;
+  const body = indexed?.body ?? source.text;
+  return GENERATED_CHECKPOINT_CHECKLIST_RE.test(body);
 }
 
 interface QueryScratchpadRelevantResult {
@@ -6911,6 +6944,12 @@ const loadEvaluatedScratchpadCandidates = Effect.fn(
     if (filters.kind !== undefined && baseMetadata.kind !== filters.kind) continue;
     if (filters.verifiedOnly === true && !baseMetadata.verified) continue;
     if (filters.excludeHypotheses === true && baseMetadata.kind === "hypothesis") continue;
+    if (
+      filters.excludeGeneratedChecklistCheckpoints === true &&
+      isGeneratedChecklistBearingCheckpoint(source, indexed, baseMetadata)
+    ) {
+      continue;
+    }
     if (normalizedAuthor !== undefined) {
       const entryAuthor = (source.author ?? indexed?.author)?.trim().toLowerCase();
       if (entryAuthor !== normalizedAuthor) continue;
@@ -7993,6 +8032,10 @@ interface RecordAdaptiveStateInput {
   readonly modeTransition?: ExecutionModeTransition | undefined;
   readonly modeTransitions?: ReadonlyArray<ExecutionModeTransition> | undefined;
   readonly telemetry?: ExecutionTelemetrySnapshot | undefined;
+  readonly resolveTelemetry?: (persisted: ExecutionTelemetrySnapshot | undefined) => Effect.Effect<{
+    readonly telemetry: ExecutionTelemetrySnapshot;
+    readonly onPublished?: () => Effect.Effect<void>;
+  }>;
   readonly checkpoint?:
     | {
         readonly note: string;
@@ -8094,6 +8137,13 @@ export const recordAdaptiveStateToScratchpadStore = Effect.fn(
             )
           : sidecar.index.modeTransitions;
 
+      const resolvedTelemetry =
+        input.resolveTelemetry !== undefined
+          ? yield* input.resolveTelemetry(sidecar.index.telemetry)
+          : undefined;
+      const nextTelemetry =
+        resolvedTelemetry?.telemetry ?? input.telemetry ?? sidecar.index.telemetry;
+
       const nextIndex: TeamScratchpadIndexFile = {
         version: 1,
         entries: nextEntries,
@@ -8105,11 +8155,7 @@ export const recordAdaptiveStateToScratchpadStore = Effect.fn(
         ...(nextTransitions !== undefined && nextTransitions.length > 0
           ? { modeTransitions: nextTransitions }
           : {}),
-        ...(input.telemetry !== undefined
-          ? { telemetry: input.telemetry }
-          : sidecar.index.telemetry !== undefined
-            ? { telemetry: sidecar.index.telemetry }
-            : {}),
+        ...(nextTelemetry !== undefined ? { telemetry: nextTelemetry } : {}),
       };
 
       const nextIndexRaw = encodeScratchpadIndexJson(
@@ -8123,6 +8169,9 @@ export const recordAdaptiveStateToScratchpadStore = Effect.fn(
       }
       if (nextIndexRaw !== sidecar.raw) {
         yield* publishTeamFile(scope.dir, sidecar.indexPath, nextIndexRaw);
+      }
+      if (resolvedTelemetry?.onPublished !== undefined) {
+        yield* resolvedTelemetry.onPublished();
       }
 
       return {

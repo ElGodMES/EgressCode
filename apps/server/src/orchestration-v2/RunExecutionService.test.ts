@@ -5377,3 +5377,367 @@ it.effect(
       }
     }),
 );
+
+it.effect.each([
+  ["unsent", true],
+  ["uncertain", false],
+] as const)(
+  "persists guarded abandonedProviderTurn with unsent marker only when %s delivery fails after emitting a running OpenCode2 root turn",
+  ([outcome, expectUnsent]) =>
+    Effect.gen(function* () {
+      const key = `run-exec-abandoned-${outcome}`;
+      const ocDriver = ProviderDriverKind.make("opencode");
+      const ocInstance = ProviderInstanceId.make("opencode");
+      const threadId = ThreadId.make(`thread:${key}`);
+      const runId = RunId.make(`run:${key}`);
+      const attemptId = RunAttemptId.make(`attempt:${key}`);
+      const rootNodeId = NodeId.make(`node:${key}`);
+      const providerThreadId = ProviderThreadId.make(`provider-thread:${key}`);
+      const rootProviderTurnId = ProviderTurnId.make(`provider-turn:${key}`);
+      const now = DateTime.makeUnsafe("2026-07-21T12:00:00.000Z");
+      const emittedTurnObserved = yield* Deferred.make<void>();
+      const capturedEvents = yield* Ref.make<ReadonlyArray<OrchestrationV2DomainEvent>>([]);
+      const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+
+      const layerTest = RunExecutionService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            McpAppModelContext.layerEmpty,
+            PreviewAgentActivity.layer,
+            Layer.mock(CheckpointService.CheckpointServiceV2)({
+              captureBaseline: () => Effect.void,
+            }),
+            layerTurnItemPositionsTest,
+            mockEventSink({
+              write: () => Effect.succeed([]),
+              writeIfRunCurrent: (writeInput) =>
+                Ref.set(capturedEvents, writeInput.events).pipe(
+                  Effect.as({ committed: true, sequence: 1, storedEvents: [] }),
+                ),
+            }),
+            IdAllocator.layer,
+            ThreadCommandExecutor.layer,
+            Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
+              ingestNormalized: (ingestInput) =>
+                ingestInput.event.type === "provider_turn.updated"
+                  ? Deferred.succeed(emittedTurnObserved, undefined).pipe(Effect.as([]))
+                  : Effect.succeed([]),
+            }),
+            ServerSettings.layerTest(),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
+        yield* runExecution.startRootRun({
+          commandId: CommandId.make(`command:${key}`),
+          appThread: rootAppThread(threadId),
+          providerSessionId: ProviderSessionId.make(`session:${key}`),
+          session: {
+            driver: ocDriver,
+            events: Stream.fromQueue(eventQueue),
+            startTurn: () =>
+              Effect.gen(function* () {
+                const delivery = yield* ProviderAdapter.ProviderPromptDelivery;
+                const settle = delivery?.claim();
+                yield* Queue.offer(eventQueue, {
+                  type: "provider_turn.updated",
+                  driver: ocDriver,
+                  providerTurn: {
+                    id: rootProviderTurnId,
+                    providerThreadId,
+                    nodeId: rootNodeId,
+                    runAttemptId: attemptId,
+                    nativeTurnRef: {
+                      driver: ocDriver,
+                      nativeId: `msg_ec_turn_ses_guard:${attemptId}`,
+                      strength: "weak",
+                    },
+                    ordinal: 1,
+                    status: "running",
+                    startedAt: now,
+                    completedAt: null,
+                  },
+                });
+                yield* Deferred.await(emittedTurnObserved);
+                if (settle !== undefined) yield* settle(outcome);
+                return yield* new ProviderAdapter.ProviderAdapterTurnStartError({
+                  driver: ocDriver,
+                  threadId,
+                  providerThreadId,
+                  runId,
+                  cause: new Error(`simulated-${outcome}`),
+                });
+              }),
+          } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime,
+          run: {
+            id: runId,
+            threadId,
+            ordinal: 1,
+            providerInstanceId: ocInstance,
+            status: "running",
+            requestedAt: now,
+            startedAt: now,
+          } as OrchestrationV2Run,
+          rootNode: {
+            id: rootNodeId,
+            threadId,
+            runId,
+            startedAt: now,
+          } as OrchestrationV2ExecutionNode,
+          checkpointScope: {
+            id: CheckpointScopeId.make(`checkpoint-scope:${key}`),
+          } as OrchestrationV2CheckpointScope,
+          providerThread: {
+            id: providerThreadId,
+            driver: ocDriver,
+            providerInstanceId: ocInstance,
+          } as OrchestrationV2ProviderThread,
+          attempt: {
+            id: attemptId,
+            runId,
+            attemptOrdinal: 1,
+            providerTurnId: null,
+            startedAt: now,
+          } as OrchestrationV2RunAttempt,
+          attemptId,
+          providerTurnOrdinal: 1,
+          message: {
+            messageId: MessageId.make(`message:${key}:user`),
+            text: "Fail before prompt acceptance.",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+          modelSelection: { instanceId: ocInstance, model: "opencode/big-pickle" },
+          runtimePolicy: {
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: process.cwd(),
+            approvalPolicy: "never",
+            sandboxPolicy: {
+              type: "readOnly",
+              access: { type: "fullAccess" },
+              networkAccess: false,
+            },
+          },
+        });
+      }).pipe(Effect.provide(layerTest));
+
+      const finalEvents = yield* Ref.get(capturedEvents);
+      const turnEvent = finalEvents.find((event) => event.type === "provider-turn.updated");
+      if (expectUnsent) {
+        assert.isDefined(turnEvent);
+        if (turnEvent?.type === "provider-turn.updated") {
+          assert.equal(turnEvent.payload.status, "failed");
+          assert.equal(
+            turnEvent.payload.nativeTurnRef?.nativeId,
+            `msg_ec_turn_ses_guard:${attemptId}`,
+          );
+          assert.isTrue(ProviderAdapter.isPromptUnsent(turnEvent.payload));
+        }
+      } else {
+        assert.isUndefined(turnEvent);
+      }
+    }),
+);
+
+it.effect.each([
+  ["fallback_unsent", true, "unsent", true, "per_item"],
+  ["fallback_uncertain", true, "uncertain", false, "per_item"],
+  ["direct_native_resume", false, "unsent", false, "deferred"],
+] as const)(
+  "startRootRun persists updated getAttempt retryAttachmentPolicy and honors allowPromptedResumeFallback receipt (%s)",
+  ([label, allowFallback, outcome, expectUnsent, expectedPolicy]) =>
+    Effect.gen(function* () {
+      const now = DateTime.makeUnsafe("2026-04-01T12:00:00.000Z");
+      const key = `resume-fallback-${label}`;
+      const threadId = ThreadId.make(`thread:${key}`);
+      const runId = RunId.make(`run:${key}`);
+      const rootNodeId = NodeId.make(`node:${key}:root`);
+      const attemptId = RunAttemptId.make(`attempt:${key}:1`);
+      const providerThreadId = ProviderThreadId.make(`pt:${key}`);
+      const rootProviderTurnId = ProviderTurnId.make(`pturn:${key}:1`);
+      const ocInstance = ProviderInstanceId.make("opencode");
+      const ocDriver = ProviderDriverKind.make("opencode");
+      const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      const emittedTurnObserved = yield* Deferred.make<void>();
+      const capturedEvents = yield* Ref.make<Array<OrchestrationV2DomainEvent>>([]);
+      let observedReceipt: ProviderAdapter.ProviderPromptDeliveryReceipt | undefined;
+      let currentAttempt: OrchestrationV2RunAttempt = {
+        id: attemptId,
+        runId,
+        attemptOrdinal: 1,
+        rootNodeId,
+        providerInstanceId: ocInstance,
+        providerThreadId,
+        providerTurnId: null,
+        retryAttachmentPolicy: "deferred",
+        reason: "initial",
+        status: "running",
+        startedAt: now,
+        completedAt: null,
+      };
+
+      const layerTest = RunExecutionService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            McpAppModelContext.layerEmpty,
+            PreviewAgentActivity.layer,
+            Layer.mock(CheckpointService.CheckpointServiceV2)({
+              captureBaseline: () => Effect.void,
+            }),
+            layerTurnItemPositionsTest,
+            mockEventSink({
+              write: () => Effect.succeed([]),
+              writeIfRunCurrent: (writeInput) =>
+                Ref.update(capturedEvents, (existing) => [...existing, ...writeInput.events]).pipe(
+                  Effect.as({ committed: true, sequence: 1, storedEvents: [] }),
+                ),
+            }),
+            IdAllocator.layer,
+            ThreadCommandExecutor.layer,
+            Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
+              ingestNormalized: (ingestInput) =>
+                ingestInput.event.type === "provider_turn.updated"
+                  ? Deferred.succeed(emittedTurnObserved, undefined).pipe(Effect.as([]))
+                  : Effect.succeed([]),
+            }),
+            ServerSettings.layerTest(),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
+        yield* runExecution.startRootRun({
+          commandId: CommandId.make(`command:${key}`),
+          appThread: rootAppThread(threadId),
+          providerSessionId: ProviderSessionId.make(`session:${key}`),
+          session: {
+            driver: ocDriver,
+            events: Stream.fromQueue(eventQueue),
+            resumeTurn: () =>
+              Effect.gen(function* () {
+                observedReceipt = yield* ProviderAdapter.ProviderPromptDelivery;
+                if (allowFallback) {
+                  currentAttempt = {
+                    ...currentAttempt,
+                    retryAttachmentPolicy: "per_item",
+                  };
+                }
+                const settle = observedReceipt?.claim();
+                yield* Queue.offer(eventQueue, {
+                  type: "provider_turn.updated",
+                  driver: ocDriver,
+                  providerTurn: {
+                    id: rootProviderTurnId,
+                    providerThreadId,
+                    nodeId: rootNodeId,
+                    runAttemptId: attemptId,
+                    nativeTurnRef: {
+                      driver: ocDriver,
+                      nativeId: `msg_ec_turn_rfb:${attemptId}`,
+                      strength: "weak",
+                    },
+                    ordinal: 1,
+                    status: "running",
+                    startedAt: now,
+                    completedAt: null,
+                  },
+                });
+                yield* Deferred.await(emittedTurnObserved);
+                if (settle !== undefined) yield* settle(outcome);
+                return yield* new ProviderAdapter.ProviderAdapterTurnStartError({
+                  driver: ocDriver,
+                  threadId,
+                  providerThreadId,
+                  runId,
+                  cause: new Error(`simulated-${label}`),
+                });
+              }),
+          } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime,
+          run: {
+            id: runId,
+            threadId,
+            ordinal: 1,
+            providerInstanceId: ocInstance,
+            status: "running",
+            requestedAt: now,
+            startedAt: now,
+          } as OrchestrationV2Run,
+          rootNode: {
+            id: rootNodeId,
+            threadId,
+            runId,
+            startedAt: now,
+          } as OrchestrationV2ExecutionNode,
+          checkpointScope: {
+            id: CheckpointScopeId.make(`checkpoint-scope:${key}`),
+          } as OrchestrationV2CheckpointScope,
+          providerThread: {
+            id: providerThreadId,
+            driver: ocDriver,
+            providerInstanceId: ocInstance,
+          } as OrchestrationV2ProviderThread,
+          attempt: currentAttempt,
+          getAttempt: () => currentAttempt,
+          attemptId,
+          providerTurnOrdinal: 1,
+          resume: true,
+          allowPromptedResumeFallback: allowFallback,
+          message: {
+            messageId: MessageId.make(`message:${key}:user`),
+            text: "",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+          modelSelection: { instanceId: ocInstance, model: "opencode/big-pickle" },
+          runtimePolicy: {
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: process.cwd(),
+            approvalPolicy: "never",
+            sandboxPolicy: {
+              type: "readOnly",
+              access: { type: "fullAccess" },
+              networkAccess: false,
+            },
+          },
+        });
+      }).pipe(Effect.provide(layerTest));
+
+      const finalEvents = yield* Ref.get(capturedEvents);
+      if (allowFallback) {
+        assert.isDefined(observedReceipt);
+      } else {
+        assert.isUndefined(observedReceipt);
+      }
+      const attemptEvent = finalEvents.find(
+        (event) =>
+          event.type === "run-attempt.updated" &&
+          event.payload.id === attemptId &&
+          event.payload.status === "failed",
+      );
+      assert.isDefined(attemptEvent);
+      if (attemptEvent?.type === "run-attempt.updated") {
+        assert.equal(attemptEvent.payload.retryAttachmentPolicy, expectedPolicy);
+      }
+      const unsentTurnEvent = finalEvents.find(
+        (event) =>
+          event.type === "provider-turn.updated" &&
+          event.payload.id === rootProviderTurnId &&
+          event.payload.status === "failed",
+      );
+      if (expectUnsent) {
+        assert.isDefined(unsentTurnEvent);
+        if (unsentTurnEvent?.type === "provider-turn.updated") {
+          assert.isTrue(ProviderAdapter.isPromptUnsent(unsentTurnEvent.payload));
+        }
+      } else {
+        assert.isUndefined(unsentTurnEvent);
+      }
+    }),
+);

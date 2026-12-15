@@ -173,16 +173,55 @@ describe("scheduled task model defaults", () => {
       resolve({ ...config, settings: { ...config.settings, defaultModelSelection: null } }, null),
     ).toEqual({ instanceId, model: "catalog-default" });
   });
-  it("falls back to the environment default when the project provider is unavailable", () => {
+  it("falls back to the environment default when a known non-native project provider is disabled, but fails closed for unknown accounts", () => {
+    const claudeDisabledConfig = {
+      ...config,
+      settings: {
+        ...config.settings,
+        providerInstances: {
+          ...config.settings.providerInstances,
+          [ProviderInstanceId.make("claudeAgent")]: {
+            driver: ProviderDriverKind.make("claudeAgent"),
+            enabled: false,
+            config: {},
+          },
+        },
+      },
+      providers: [
+        ...config.providers,
+        {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          driver: ProviderDriverKind.make("claudeAgent"),
+          displayName: "Claude",
+          enabled: false,
+          installed: true,
+          status: "disabled",
+          auth: { status: "authenticated" },
+          models: [
+            { slug: "claude-sonnet-4-6", name: "Sonnet", isCustom: false, capabilities: null },
+          ],
+        },
+      ],
+    } as unknown as ServerConfig;
+    expect(
+      resolve(claudeDisabledConfig, {
+        id: projectId,
+        defaultModelSelection: {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-sonnet-4-6",
+        },
+      }),
+    ).toEqual(environmentSelection);
+
     expect(
       resolve(config, {
         id: projectId,
         defaultModelSelection: {
-          instanceId: ProviderInstanceId.make("unavailable"),
+          instanceId: ProviderInstanceId.make("saved-work"),
           model: "missing",
         },
       }),
-    ).toEqual(environmentSelection);
+    ).toBeNull();
   });
   it("does not choose an implicit model on a disabled provider", () => {
     expect(
@@ -243,5 +282,91 @@ describe("scheduled task worktree base", () => {
       editDraft({ ...rootTask, workspaceStrategy: { type: "worktree", baseRef: "release" } })
         .baseRef,
     ).toBe("release");
+  });
+
+  it("never auto-selects native OpenAI in native-only catalogs or substitutes a missing OpenAI account", () => {
+    const projectId = ProjectId.make("project");
+    const openAiA = ProviderInstanceId.make("openai-work");
+    const openAiB = ProviderInstanceId.make("openai-personal");
+    const codex = ProviderInstanceId.make("codex");
+    const openAiOnlyConfig = {
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        defaultModelSelection: null,
+        providerInstances: {
+          [openAiA]: { driver: "openai", enabled: false, config: {} },
+          [openAiB]: { driver: "openai", enabled: true, config: {} },
+        },
+      },
+      providers: [
+        {
+          instanceId: openAiB,
+          driver: "openai",
+          displayName: "OpenAI Personal",
+          enabled: true,
+          installed: true,
+          status: "ready",
+          auth: { status: "authenticated" },
+          models: [
+            {
+              slug: "gpt-6-luna",
+              name: "GPT-6 Luna",
+              isDefault: true,
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+        },
+      ],
+    } as unknown as ServerConfig;
+
+    expect(scheduledTaskDefaultModel(openAiOnlyConfig, null)).toBeNull();
+    expect(
+      scheduledTaskDefaultModel(openAiOnlyConfig, {
+        id: projectId,
+        defaultModelSelection: { instanceId: openAiA, model: "gpt-6-luna" },
+      }),
+    ).toBeNull();
+    expect(
+      scheduledTaskDefaultModel(openAiOnlyConfig, {
+        id: projectId,
+        defaultModelSelection: { instanceId: openAiB, model: "gpt-6-luna" },
+      }),
+    ).toEqual({ instanceId: openAiB, model: "gpt-6-luna" });
+
+    // Removed named account A with ready Codex must not substitute Codex.
+    const withReadyCodex = {
+      ...openAiOnlyConfig,
+      providers: [
+        ...openAiOnlyConfig.providers,
+        {
+          instanceId: codex,
+          driver: "codex",
+          displayName: "Codex",
+          enabled: true,
+          installed: true,
+          status: "ready",
+          auth: { status: "authenticated" },
+          models: [
+            {
+              slug: "gpt-5.4",
+              name: "GPT-5.4",
+              isDefault: true,
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+        },
+      ],
+    } as unknown as ServerConfig;
+    expect(
+      scheduledTaskDefaultModel(withReadyCodex, {
+        id: projectId,
+        defaultModelSelection: {
+          instanceId: ProviderInstanceId.make("saved-work"),
+          model: "gpt-6-luna",
+        },
+      }),
+    ).toBeNull();
   });
 });

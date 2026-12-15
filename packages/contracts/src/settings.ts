@@ -2028,6 +2028,70 @@ const UsageHistoryRetentionDays = Schema.Union([
   Schema.Literal("unlimited"),
 ]);
 
+export const OPENAI_MICRO_USD_PER_USD = 1_000_000 as const;
+export const OPENAI_MAX_MONTHLY_SPEND_LIMIT_MICRO_USD = 1_000_000_000_000 as const;
+export const OPENAI_DEFAULT_MONTHLY_SPEND_LIMIT_MICRO_USD = 0 as const;
+export const OPENAI_DEFAULT_BILLING_PERIOD_ANCHOR_DAY = 1 as const;
+export const OPENAI_MIN_CONCURRENT_REQUESTS = 1 as const;
+export const OPENAI_MAX_CONCURRENT_REQUESTS = 32 as const;
+export const OPENAI_DEFAULT_MAX_CONCURRENT_REQUESTS = 2 as const;
+export const OPENAI_MIN_MAX_OUTPUT_TOKENS = 16 as const;
+export const OPENAI_MAX_MAX_OUTPUT_TOKENS = 128_000 as const;
+export const OPENAI_DEFAULT_MAX_OUTPUT_TOKENS = 4_096 as const;
+
+export const OpenAIMonthlySpendLimitMicroUsd = Schema.Int.check(
+  Schema.isBetween({
+    minimum: 0,
+    maximum: OPENAI_MAX_MONTHLY_SPEND_LIMIT_MICRO_USD,
+  }),
+);
+export const OpenAIBillingPeriodAnchorDay = Schema.Int.check(
+  Schema.isBetween({ minimum: 1, maximum: 31 }),
+);
+export const OpenAIMaxConcurrentRequests = Schema.Int.check(
+  Schema.isBetween({
+    minimum: OPENAI_MIN_CONCURRENT_REQUESTS,
+    maximum: OPENAI_MAX_CONCURRENT_REQUESTS,
+  }),
+);
+export const OpenAIMaxOutputTokens = Schema.Int.check(
+  Schema.isBetween({
+    minimum: OPENAI_MIN_MAX_OUTPUT_TOKENS,
+    maximum: OPENAI_MAX_MAX_OUTPUT_TOKENS,
+  }),
+);
+
+/** Application-wide local spend and concurrency policy for direct native OpenAI API requests. */
+export const OpenAIApiBudgetSettings = Schema.Struct({
+  /** Integer micro-USD (1 USD = 1,000,000). Default 0 blocks generation until explicitly configured. */
+  monthlySpendLimitMicroUsd: OpenAIMonthlySpendLimitMicroUsd.pipe(
+    Schema.withDecodingDefault(Effect.succeed(OPENAI_DEFAULT_MONTHLY_SPEND_LIMIT_MICRO_USD)),
+  ),
+  /** UTC day of month (1-31, clamped to the last day of shorter months) anchoring the billing period. */
+  billingPeriodAnchorDay: OpenAIBillingPeriodAnchorDay.pipe(
+    Schema.withDecodingDefault(Effect.succeed(OPENAI_DEFAULT_BILLING_PERIOD_ANCHOR_DAY)),
+  ),
+  maxConcurrentRequests: OpenAIMaxConcurrentRequests.pipe(
+    Schema.withDecodingDefault(Effect.succeed(OPENAI_DEFAULT_MAX_CONCURRENT_REQUESTS)),
+  ),
+  maxOutputTokens: OpenAIMaxOutputTokens.pipe(
+    Schema.withDecodingDefault(Effect.succeed(OPENAI_DEFAULT_MAX_OUTPUT_TOKENS)),
+  ),
+});
+export type OpenAIApiBudgetSettings = typeof OpenAIApiBudgetSettings.Type;
+
+export const DEFAULT_OPENAI_API_BUDGET_SETTINGS: OpenAIApiBudgetSettings = Schema.decodeSync(
+  OpenAIApiBudgetSettings,
+)({});
+
+export const OpenAIApiBudgetSettingsPatch = Schema.Struct({
+  monthlySpendLimitMicroUsd: Schema.optionalKey(OpenAIMonthlySpendLimitMicroUsd),
+  billingPeriodAnchorDay: Schema.optionalKey(OpenAIBillingPeriodAnchorDay),
+  maxConcurrentRequests: Schema.optionalKey(OpenAIMaxConcurrentRequests),
+  maxOutputTokens: Schema.optionalKey(OpenAIMaxOutputTokens),
+});
+export type OpenAIApiBudgetSettingsPatch = typeof OpenAIApiBudgetSettingsPatch.Type;
+
 const CloudSpeechCredential = SettingsSecretValue.pipe(
   Schema.withDecodingDefault(Effect.succeed("")),
 );
@@ -2302,6 +2366,9 @@ export const ServerSettings = Schema.Struct({
   usageSaver: UsageSaverSettings.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_USAGE_SAVER_SETTINGS)),
   ),
+  openaiApiBudget: OpenAIApiBudgetSettings.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_OPENAI_API_BUDGET_SETTINGS)),
+  ),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
@@ -2317,8 +2384,8 @@ export const providerInstanceConfigEnabledFlag = (config: unknown): boolean | un
 
 // Must match each driver's enabled decoding default.
 const DEFAULT_DISABLED_PROVIDER_DRIVERS: ReadonlySet<ProviderDriverKind> = new Set(
-  ["cursor", "grok", "fx", "kiro", "muse", "pi", "opencode", "antigravity"].map((driver) =>
-    ProviderDriverKind.make(driver),
+  ["cursor", "grok", "fx", "kiro", "muse", "pi", "openai", "opencode", "antigravity"].map(
+    (driver) => ProviderDriverKind.make(driver),
   ),
 );
 
@@ -2689,6 +2756,7 @@ export const ServerSettingsPatch = Schema.Struct({
   subagentTokenBudgets: Schema.optionalKey(SubagentTokenBudgets),
   adaptiveExecution: Schema.optionalKey(AdaptiveExecutionSettingsPatch),
   usageSaver: Schema.optionalKey(UsageSaverSettingsPatch),
+  openaiApiBudget: Schema.optionalKey(OpenAIApiBudgetSettingsPatch),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 
@@ -2712,7 +2780,8 @@ export function requiredScopesForServerSettingsPatch(
       key === "providerInstances" ||
       key === "usageLimitSources" ||
       key === "textGenerators" ||
-      key === "secretProviders"
+      key === "secretProviders" ||
+      key === "openaiApiBudget"
     ) {
       changesProviders = true;
     } else {

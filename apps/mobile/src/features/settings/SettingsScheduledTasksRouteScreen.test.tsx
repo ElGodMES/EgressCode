@@ -1,10 +1,13 @@
 import { RegistryContext } from "@effect/atom-react";
 import {
+  DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ScheduledTaskId,
   type ScheduledTask,
+  type ServerConfig,
 } from "@egresscode/contracts";
 import { Atom } from "effect/reactivity";
 import { act, type ReactNode } from "react";
@@ -13,7 +16,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 const { Children, mocks } = vi.hoisted(() => ({
   Children: ({ children }: { children?: ReactNode }) => children,
-  mocks: { upsert: vi.fn(), alert: vi.fn(), tasks: [] as ScheduledTask[] },
+  mocks: {
+    upsert: vi.fn(),
+    alert: vi.fn(),
+    tasks: [] as ScheduledTask[],
+    serverConfig: null as ServerConfig | null,
+  },
 }));
 vi.mock("react-native", () => ({
   Platform: { OS: "ios" },
@@ -96,10 +104,11 @@ vi.mock("../../components/ui/ThemedSwitch", () => ({
 vi.mock("../../state/entities", () => ({
   useProjects: () => [
     { environmentId: "environment", id: "project", title: "Project" },
+    { environmentId: "environment", id: "project-b", title: "Project B" },
     { environmentId: "target", id: "target-project", title: "Target project" },
   ],
   useServerConfigs: () => new Map(),
-  useEnvironmentServerConfig: () => null,
+  useEnvironmentServerConfig: () => mocks.serverConfig,
   useThreadShell: () => null,
 }));
 vi.mock("./settings-environment-filter", () => ({
@@ -115,6 +124,7 @@ vi.mock("./settings-environment-filter", () => ({
 }));
 vi.mock("../../lib/modelOptions", () => ({
   buildModelOptions: () => [],
+  isModelSelectionUnavailable: () => false,
   resolveDefaultableModelSelection: () => null,
   resolveNewTaskModelSelection: () => null,
 }));
@@ -153,6 +163,7 @@ beforeEach(() => {
   mocks.alert.mockReset();
   mocks.upsert.mockReset();
   mocks.upsert.mockResolvedValue({ _tag: "Success" });
+  mocks.serverConfig = null;
   const task: ScheduledTask = {
     id: ScheduledTaskId.make("task"),
     title: "Task",
@@ -262,6 +273,86 @@ describe("scheduled task batched edits", () => {
     expect(appAtomRegistry.get(scheduledTaskEditorSessionAtom)?.current).toMatchObject({
       environmentId: "target",
       draft: { projectId: "target-project", schedule: { mode: "interval" } },
+    });
+  });
+
+  it("preserves a disabled/removed native OpenAI account when changing project instead of substituting Codex", async () => {
+    const openAiWork = ProviderInstanceId.make("openai-work");
+    const codexId = ProviderInstanceId.make("codex");
+    const projectB = ProjectId.make("project-b");
+    const openAiSelection = { instanceId: openAiWork, model: "gpt-6-luna" };
+    mocks.serverConfig = {
+      providers: [
+        {
+          instanceId: codexId,
+          driver: ProviderDriverKind.make("codex"),
+          displayName: "Codex",
+          enabled: true,
+          installed: true,
+          status: "ready",
+          availability: "available",
+          auth: { status: "authenticated" },
+          models: [
+            {
+              slug: "gpt-5.4",
+              name: "GPT-5.4",
+              isDefault: true,
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+        },
+      ],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        defaultModelSelection: { instanceId: codexId, model: "gpt-5.4" },
+        providerInstances: {
+          [openAiWork]: { driver: ProviderDriverKind.make("openai"), enabled: false, config: {} },
+          [codexId]: { driver: ProviderDriverKind.make("codex"), enabled: true, config: {} },
+        },
+        projectSettingsOverrides: {
+          [projectB]: {
+            providerInstances: {
+              [openAiWork]: { enabled: false },
+            },
+          },
+        },
+      },
+      environment: {
+        capabilities: {},
+        platform: { os: "linux", arch: "x64", machine: "laptop" },
+      },
+    } as unknown as ServerConfig;
+    const savedTask = { ...mocks.tasks[0]!, modelSelection: openAiSelection };
+    mocks.tasks = [savedTask];
+    act(() => {
+      startScheduledTaskEditor({
+        environmentId: EnvironmentId.make("environment"),
+        environmentLabel: "Environment",
+        draft: editDraft(savedTask),
+      });
+      root.render(
+        <RegistryContext.Provider value={appAtomRegistry}>
+          <SettingsScheduledTaskEditRouteScreen />
+        </RegistryContext.Provider>,
+      );
+    });
+
+    act(() => button("Select Project B").click());
+    expect(appAtomRegistry.get(scheduledTaskEditorSessionAtom)?.current?.draft).toMatchObject({
+      projectId: projectB,
+      modelSelection: openAiSelection,
+      modelSelectionIsExplicit: true,
+    });
+
+    await act(async () => button("Save changes").click());
+    expect(mocks.upsert).toHaveBeenCalledExactlyOnceWith({
+      environmentId: "environment",
+      input: expect.objectContaining({
+        id: "task",
+        projectId: projectB,
+        modelSelection: openAiSelection,
+      }),
     });
   });
 });

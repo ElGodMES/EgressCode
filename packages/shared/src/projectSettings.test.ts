@@ -456,3 +456,174 @@ it("keeps project speech vocabulary on its originating project and clears it to 
   });
   expect(resolveProjectSettings(restored, projectId).settings.speechProjectCustomWords).toEqual([]);
 });
+
+describe("resolveProjectSettings OpenAI billing isolation", () => {
+  const codexId = ProviderInstanceId.make("codex");
+  const claudeId = ProviderInstanceId.make("claudeAgent");
+  const openAiA = ProviderInstanceId.make("openai-work");
+  const openAiB = ProviderInstanceId.make("openai-personal");
+  const openAiDriver = ProviderDriverKind.make("openai");
+  const codexDriver = ProviderDriverKind.make("codex");
+
+  it("preserves a disabled or hidden native OpenAI project default instead of switching to Codex or another account", () => {
+    const openAiSelection = createModelSelection(openAiA, "gpt-6.2-sol");
+    const envCodexSelection = createModelSelection(codexId, "gpt-5.4");
+    const envOtherOpenAiSelection = createModelSelection(openAiB, "gpt-6.2-mini");
+
+    const disabledSettings = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      defaultModelSelection: envCodexSelection,
+      providerInstances: {
+        [openAiA]: { driver: openAiDriver, enabled: false, config: {} },
+      },
+      projectSettingsOverrides: { [projectId]: { defaultModelSelection: openAiSelection } },
+    });
+    const disabledResolved = resolveProjectSettings(disabledSettings, projectId);
+    expect(disabledResolved.settings.defaultModelSelection).toEqual(openAiSelection);
+    expect(disabledResolved.sources.defaultModelSelection).toBe("project");
+
+    const hiddenSettings = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      defaultModelSelection: envOtherOpenAiSelection,
+      providerInstances: {
+        [openAiA]: { driver: openAiDriver, enabled: true, config: {} },
+        [openAiB]: { driver: openAiDriver, enabled: true, config: {} },
+      },
+      providerModelPreferences: { [openAiA]: { hiddenModels: ["gpt-6.2-sol"], modelOrder: [] } },
+      projectSettingsOverrides: { [projectId]: { defaultModelSelection: openAiSelection } },
+    });
+    const hiddenResolved = resolveProjectSettings(hiddenSettings, projectId);
+    expect(hiddenResolved.settings.defaultModelSelection).toEqual(openAiSelection);
+    expect(hiddenResolved.sources.defaultModelSelection).toBe("project");
+  });
+
+  it("retains a disabled or hidden non-OpenAI project default instead of dropping into an environment OpenAI default or null", () => {
+    const disabledCodex = createModelSelection(codexId, "gpt-5.4");
+    const envOpenAi = createModelSelection(openAiA, "gpt-6.2-sol");
+    const disabledSettings = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      defaultModelSelection: envOpenAi,
+      providerInstances: {
+        [codexId]: { driver: codexDriver, enabled: false, config: {} },
+        [openAiA]: { driver: openAiDriver, enabled: true, config: {} },
+      },
+      projectSettingsOverrides: { [projectId]: { defaultModelSelection: disabledCodex } },
+    });
+    const disabledResolved = resolveProjectSettings(disabledSettings, projectId);
+    expect(disabledResolved.settings.defaultModelSelection).toEqual(disabledCodex);
+    expect(disabledResolved.sources.defaultModelSelection).toBe("project");
+    expect(
+      resolveProjectSettings(disabledSettings, otherProjectId).settings.defaultModelSelection,
+    ).toEqual(envOpenAi);
+
+    const hiddenSettings = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      defaultModelSelection: envOpenAi,
+      providerInstances: {
+        [codexId]: { driver: codexDriver, enabled: true, config: {} },
+        [openAiA]: { driver: openAiDriver, enabled: true, config: {} },
+      },
+      providerModelPreferences: { [codexId]: { hiddenModels: ["gpt-5.4"], modelOrder: [] } },
+      projectSettingsOverrides: { [projectId]: { defaultModelSelection: disabledCodex } },
+    });
+    const hiddenResolved = resolveProjectSettings(hiddenSettings, projectId);
+    expect(hiddenResolved.settings.defaultModelSelection).toEqual(disabledCodex);
+    expect(hiddenResolved.sources.defaultModelSelection).toBe("project");
+    expect(
+      resolveProjectSettings(hiddenSettings, otherProjectId).settings.defaultModelSelection,
+    ).toEqual(envOpenAi);
+  });
+
+  it("never falls back text generation out of or into native OpenAI when a project disables an instance", () => {
+    const openAiTextGen = createModelSelection(openAiA, "gpt-6.2-sol");
+    const outOfOpenAi = {
+      ...DEFAULT_SERVER_SETTINGS,
+      textGenerationModelSelection: openAiTextGen,
+      providerInstances: {
+        ...DEFAULT_SERVER_SETTINGS.providerInstances,
+        [openAiA]: { driver: openAiDriver, enabled: true, config: {} },
+      },
+      projectSettingsOverrides: {
+        [projectId]: { providerInstances: { [openAiA]: { enabled: false } } },
+      },
+    };
+    expect(
+      resolveProjectSettings(outOfOpenAi, projectId).settings.textGenerationModelSelection,
+    ).toEqual(openAiTextGen);
+
+    const codexTextGen = createModelSelection(codexId, "gpt-5.4");
+    const intoOpenAi = {
+      ...DEFAULT_SERVER_SETTINGS,
+      textGenerationModelSelection: codexTextGen,
+      providerInstances: {
+        ...DEFAULT_SERVER_SETTINGS.providerInstances,
+        [codexId]: { driver: codexDriver, enabled: true, config: {} },
+        [claudeId]: { driver: openAiDriver, enabled: true, config: {} },
+        [openAiA]: { driver: openAiDriver, enabled: true, config: {} },
+      },
+      projectSettingsOverrides: {
+        [projectId]: {
+          providerInstances: {
+            [codexId]: { enabled: false },
+            [ProviderInstanceId.make("cursor")]: { enabled: false },
+            [ProviderInstanceId.make("grok")]: { enabled: false },
+            [ProviderInstanceId.make("muse")]: { enabled: false },
+            [ProviderInstanceId.make("pi")]: { enabled: false },
+            [ProviderInstanceId.make("opencode")]: { enabled: false },
+            [ProviderInstanceId.make("antigravity")]: { enabled: false },
+          },
+        },
+      },
+    };
+    expect(
+      resolveProjectSettings(intoOpenAi, projectId).settings.textGenerationModelSelection,
+    ).toEqual(codexTextGen);
+  });
+
+  it("retains an unresolved named project default instead of converting it to null or the environment default", () => {
+    const demoId = ProjectId.make("demo");
+    const savedWork = ProviderInstanceId.make("saved-work");
+    const savedWorkSelection = createModelSelection(savedWork, "gpt-6-luna");
+    const envCodexSelection = createModelSelection(codexId, "gpt-5.4");
+
+    // Non-OpenAI environment default must not erase or replace missing saved-work.
+    const withCodexEnv = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      defaultModelSelection: envCodexSelection,
+      providerInstances: {
+        [codexId]: { driver: codexDriver, enabled: true, config: {} },
+      },
+      projectSettingsOverrides: {
+        [demoId]: { defaultModelSelection: savedWorkSelection },
+      },
+    });
+    const resolvedWithCodexEnv = resolveProjectSettings(withCodexEnv, demoId);
+    expect(resolvedWithCodexEnv.settings.defaultModelSelection).toEqual(savedWorkSelection);
+    expect(resolvedWithCodexEnv.sources.defaultModelSelection).toBe("project");
+
+    // Null environment default must also preserve missing saved-work.
+    const withNullEnv = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      defaultModelSelection: null,
+      providerInstances: {
+        [codexId]: { driver: codexDriver, enabled: true, config: {} },
+      },
+      projectSettingsOverrides: {
+        [demoId]: { defaultModelSelection: savedWorkSelection },
+      },
+    });
+    const resolvedWithNullEnv = resolveProjectSettings(withNullEnv, demoId);
+    expect(resolvedWithNullEnv.settings.defaultModelSelection).toEqual(savedWorkSelection);
+    expect(resolvedWithNullEnv.sources.defaultModelSelection).toBe("project");
+
+    // Verified disabled named non-OpenAI instance still falls back to non-OpenAI environment default.
+    const codexWork = ProviderInstanceId.make("codex-work");
+    const withDisabledNonOpenAi = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      defaultModelSelection: envCodexSelection,
+      providerInstances: {
+        [codexId]: { driver: codexDriver, enabled: true, config: {} },
+        [codexWork]: { driver: codexDriver, enabled: false, config: {} },
+      },
+      projectSettingsOverrides: {
+        [demoId]: { defaultModelSelection: createModelSelection(codexWork, "gpt-5.4") },
+      },
+    });
+    const resolvedNonOpenAi = resolveProjectSettings(withDisabledNonOpenAi, demoId);
+    expect(resolvedNonOpenAi.settings.defaultModelSelection).toEqual(envCodexSelection);
+    expect(resolvedNonOpenAi.sources.defaultModelSelection).toBe("environment");
+  });
+});

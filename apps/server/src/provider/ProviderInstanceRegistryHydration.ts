@@ -15,6 +15,7 @@ import type * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import type * as SqlClient from "effect/sql/SqlClient";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
@@ -22,7 +23,17 @@ import * as Stream from "effect/Stream";
 import * as ManagedProviders from "../policy/managedProviders.ts";
 import * as Settings from "../serverSettings.ts";
 import * as SecretResolver from "../secrets/SecretResolver.ts";
+import {
+  OpenAIAccounting,
+  OpenAICommandHost,
+  OpenAIHistoryStore,
+  OpenAIProviderHost,
+} from "@egresscode/provider-openai/server";
 import { BUILT_IN_DRIVERS, type BuiltInDriversEnv } from "./builtInDrivers.ts";
+import * as OpenAIHistoryLive from "./OpenAIHistoryLive.ts";
+import * as OpenAIProviderHostLive from "./OpenAIProviderHostLive.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import * as ProviderOrchestrationAdapterInfrastructure from "./ProviderOrchestrationAdapterInfrastructure.ts";
@@ -197,6 +208,28 @@ export const layer: Layer.Layer<
       serverSettings.managedPolicy,
       yield* HostProcess.Environment,
     );
+    const openAIAccounting = Option.getOrUndefined(yield* Effect.serviceOption(OpenAIAccounting));
+    const openAICommandHost = Option.getOrUndefined(yield* Effect.serviceOption(OpenAICommandHost));
+    const openAIHistoryStore = Option.getOrUndefined(
+      yield* Effect.serviceOption(OpenAIHistoryStore),
+    );
+    const openAIProviderHost = Option.getOrUndefined(
+      yield* Effect.serviceOption(OpenAIProviderHost),
+    );
+    // Never boot a secondary OpenAIAccounting instance inside hydration; fail closed if absent.
+    const layerOpenAIServices = Layer.mergeAll(
+      openAIAccounting ? Layer.succeed(OpenAIAccounting, openAIAccounting) : Layer.empty,
+      openAICommandHost ? Layer.succeed(OpenAICommandHost, openAICommandHost) : Layer.empty,
+      openAIHistoryStore
+        ? Layer.succeed(OpenAIHistoryStore, openAIHistoryStore)
+        : OpenAIHistoryLive.layer,
+      openAIProviderHost
+        ? Layer.succeed(OpenAIProviderHost, openAIProviderHost)
+        : OpenAIProviderHostLive.layer.pipe(
+            Layer.provide(Layer.mergeAll(ProjectionStore.layer, ProjectStore.layer)),
+          ),
+    );
+
     // Instances of drivers the policy leaves out stay listed, as unavailable, so their threads
     // explain why instead of losing their provider.
     const layerMutable = ProviderInstanceRegistry.layer({
@@ -208,6 +241,7 @@ export const layer: Layer.Layer<
       Layer.provide(ProviderOrchestrationAdapterInfrastructure.layer),
       Layer.provide(AcpRegistrySupport.layerFromHost),
       Layer.provide(providerHostLayer),
+      Layer.provide(layerOpenAIServices),
       Layer.provide(Layer.succeed(HostProcess.Environment, hostEnvironment)),
       Layer.provide(SecretResolver.layer),
     );

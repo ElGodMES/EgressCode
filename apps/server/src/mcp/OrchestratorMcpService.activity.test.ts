@@ -322,7 +322,7 @@ it("readThread pages cut-off text without splitting an emoji across pages", asyn
   } as unknown as OrchestrationV2ThreadProjection;
   const row = {
     position: 0,
-    visibility: "visible",
+    visibility: "local",
     sourceThreadId: parentThreadId,
     sourceItemId: itemId,
     item: {
@@ -546,7 +546,7 @@ it("readThread keeps an activity page within an MCP client's output limit and pa
   } as unknown as OrchestrationV2ThreadProjection;
   const rows = Array.from({ length: 60 }, (_, position) => ({
     position,
-    visibility: "visible",
+    visibility: "local",
     sourceThreadId: parentThreadId,
     sourceItemId: TurnItemId.make(`turn-item-mcp-reasoning-${position}`),
     item: {
@@ -822,6 +822,7 @@ it("readThread and sendToThread reach threads in other projects", async () => {
           item: {
             id: "item-1",
             type: "assistant_message",
+            runId: null,
             messageId: "assistant-1",
             status: "completed",
             title: null,

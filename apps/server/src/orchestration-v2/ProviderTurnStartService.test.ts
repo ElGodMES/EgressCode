@@ -3,10 +3,12 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it, vi } from "vite-plus/test";
 import { it as effectIt } from "@effect/vitest";
 import {
+  ChatAttachmentId,
   CheckpointScopeId,
   CommandId,
   ContextHandoffId,
   ContextTransferId,
+  DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
   EnvironmentId,
   GitCommandError,
   MessageId,
@@ -37,17 +39,29 @@ import {
   readPendingPreinjectedLessonSeed,
   rememberPendingPreinjectedLessonSeed,
   takePendingPreinjectedLessonSeed,
+  utf8ByteLength,
 } from "../mcp/delegatedRootContext.ts";
+import { resolveRegisteredProjectLessonPath } from "../mcp/projectLessonStorage.ts";
+import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import * as McpToolAccess from "../mcp/McpToolAccess.ts";
+import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
+import * as LessonHandlers from "../mcp/toolkits/lesson/handlers.ts";
+import { LessonToolkit } from "../mcp/toolkits/lesson/tools.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
+import { ChildProcessSpawner } from "effect/process";
+import { unsentManualContinuationSource } from "./manualContinuation.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import {
   computeWorkspaceFileSignature,
   resolveWorkspaceRunState,
+  WorkspaceRunState,
 } from "../mcp/WorkspaceRunState.ts";
 
 import {
   HOST_ENVIRONMENT_GUIDANCE,
   PREINJECTED_ROOT_CONTEXT_GUIDANCE,
   PREINJECTED_STANDING_CHILD_PREAMBLE,
+  PREINJECTED_TEAM_GUIDANCE,
   STANDING_CHILD_PREAMBLE,
   taskPrompt,
 } from "../mcp/delegatedTaskModes.ts";
@@ -76,6 +90,7 @@ import {
   mutateTeamChecklist,
   mutateTeamScratchpad,
   readTeamChecklist,
+  readTeamScratchpad,
   readTeamScratchpadNotes,
   recordTeamCompletionReceipt,
   recordTeamDelegatedTaskContext,
@@ -521,6 +536,9 @@ function makeLocalCommandHarness(input: {
   readonly worktreesDir?: string;
   readonly workspaceRoot?: string;
   readonly stateDir?: string;
+  readonly injectHistory?: (
+    input: ProviderAdapter.ProviderAdapterV2HistoricalContext,
+  ) => Effect.Effect<boolean>;
   readonly teamTasks?: OrchestrationV2ThreadProjection["subagents"];
   readonly teamAncestors?: ReadonlyArray<Pick<OrchestrationV2ThreadShell, "id" | "lineage">>;
   readonly beforeTeamTurn?: Effect.Effect<void>;
@@ -548,6 +566,7 @@ function makeLocalCommandHarness(input: {
   readonly allowRecoveryHandoff?: boolean;
   /** Items returned by getTurnStartHistory; takes precedence over the empty/failing defaults. */
   readonly turnStartHistory?: ReadonlyArray<OrchestrationV2TurnItem>;
+  readonly parentRecordsOverride?: Partial<OrchestrationV2ThreadProjection>;
   readonly previousTurn?: {
     readonly runStatus: "failed" | "completed" | "interrupted";
     readonly turnStatus: "running" | "completed" | "interrupted";
@@ -851,6 +870,7 @@ function makeLocalCommandHarness(input: {
     attempts: parentTurns.map(({ attempt }) => attempt),
     providerTurns: parentTurns.map(({ turn }) => turn),
     turnItems: [],
+    ...input.parentRecordsOverride,
   };
   if (input.sideChat !== undefined) {
     const earlierRunId = RunId.make("side-chat-earlier-run");
@@ -1350,6 +1370,9 @@ function makeLocalCommandHarness(input: {
                     ensureThread: () => Effect.succeed(projection.providerThreads[0]!),
                     resumeThread: () => Effect.succeed(projection.providerThreads[0]!),
                     startTurn,
+                    ...(input.injectHistory === undefined
+                      ? {}
+                      : { injectHistory: input.injectHistory }),
                     resumeTurn: (turn: ProviderAdapter.ProviderAdapterV2ResumeTurnInput) =>
                       startTurn(ProviderAdapter.resumeTurnInput(turn)),
                   } as never)
@@ -1582,6 +1605,18 @@ function makeLocalCommandHarness(input: {
           getTurnStartContext,
           getRuntimeRecoveryProjection,
           getRun,
+          getMessagesById: (requestedThreadId, ids) => {
+            const messages =
+              requestedThreadId === parentThreadId ? parentRecords.messages : projection.messages;
+            const wanted = new Set(ids);
+            return Effect.succeed(
+              new Map(
+                messages
+                  .filter((candidate) => wanted.has(candidate.id))
+                  .map((candidate) => [candidate.id, candidate] as const),
+              ),
+            );
+          },
           getTurnStartHistory: () =>
             input.turnStartHistory !== undefined
               ? Effect.succeed(input.turnStartHistory)
@@ -3268,72 +3303,113 @@ effectIt.effect("honors a bound run workspacePreparation root for the top-level 
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-effectIt.effect("settles an async delegation before the woken provider turn starts", () =>
-  Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-team-wake-" });
-    const taskId = NodeId.make("background-coder");
-    const childThreadId = ThreadId.make("background-child");
-    const parentThreadId = ThreadId.make("thread-native-account-command");
-    const scope = yield* teamScratchpadScope(parentThreadId).pipe(
-      Effect.provideService(ServerConfig.ServerConfig, {
-        stateDir: root,
-      } as ServerConfig.ServerConfig["Service"]),
-    );
-    const checklist = yield* mutateTeamChecklist(scope, {
-      action: "add_item",
-      text: "Implement the route",
-      status: "in_progress",
-    });
-    const checklistItemId = checklist.items[0]!.id;
-    yield* recordTeamDelegatedTaskContext(scope, {
-      taskId,
-      childThreadId,
-      checklistItemId,
-      baseSha: null,
-      recordToScratchpad: { heading: "Route report" },
-    });
-    const summary = "Implemented the route.\n\nValidated the response.";
-    const harness = makeLocalCommandHarness({
-      text: "Delegated task completed.",
-      fileSystem,
-      workspaceRoot: root,
-      stateDir: root,
-      teamTasks: [
-        {
-          id: taskId,
-          threadId: parentThreadId,
+effectIt.effect.each(["matching receipt", "pending receipt"] as const)(
+  "settles an async delegation before the woken provider turn starts (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-team-wake-" });
+      const taskId = NodeId.make("background-coder");
+      const childThreadId = ThreadId.make("background-child");
+      const parentThreadId = ThreadId.make("thread-native-account-command");
+      const scope = yield* teamScratchpadScope(parentThreadId).pipe(
+        Effect.provideService(ServerConfig.ServerConfig, {
+          stateDir: root,
+        } as ServerConfig.ServerConfig["Service"]),
+      );
+      const checklist = yield* mutateTeamChecklist(scope, {
+        action: "add_item",
+        text: "Implement the route",
+        status: "in_progress",
+      });
+      const checklistItemId = checklist.items[0]!.id;
+      yield* recordTeamDelegatedTaskContext(scope, {
+        taskId,
+        childThreadId,
+        checklistItemId,
+        baseSha: null,
+        recordToScratchpad: { heading: "Route report" },
+      });
+      const recordReceipt = scenario === "matching receipt";
+      if (recordReceipt) {
+        yield* recordTeamCompletionReceipt(scope, {
+          id: TrimmedNonEmptyString.make(`rcpt_${taskId}`),
+          taskId,
           childThreadId,
-          origin: "app_owned",
-          status: "completed",
-          result: summary,
-        } as OrchestrationV2ThreadProjection["subagents"][number],
-      ],
-      beforeTeamTurn: Effect.gen(function* () {
-        expect((yield* readTeamChecklist(scope)).items[0]?.status).toBe("completed");
-        expect((yield* readTeamScratchpadNotes(scope)).notes).toContain(summary);
-      }).pipe(
-        Effect.provideService(FileSystem.FileSystem, fileSystem),
-        Effect.provideService(Path.Path, path),
-        Effect.orDie,
-      ),
-    });
-    const projection = harness.projection();
-    harness.setProjection({
-      ...projection,
-      messages: projection.messages.map((message) => ({
-        ...message,
-        delegatedCompletion: {
-          generation: 1,
-          parentRunId: RunId.make("original-run"),
-          taskIds: [taskId],
-        },
-      })),
-    });
-    yield* harness.start;
-    expect(harness.startTurn).toHaveBeenCalledOnce();
-  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+          checklistItemId,
+          baseSha: null,
+          headSha: null,
+          root: TrimmedNonEmptyString.make(root),
+          files: [TrimmedNonEmptyString.make("src/route.ts")],
+          additions: 10,
+          deletions: 2,
+          status: "passed",
+          checks: [
+            {
+              source: "test",
+              exitCode: 0,
+              errorCount: 0,
+              warningCount: 0,
+            },
+          ],
+          completedAt: "2026-12-08T01:00:00.000Z",
+        });
+      }
+      const summary = "Implemented the route.\n\nValidated the response.";
+      expect((yield* readTeamChecklist(scope)).items[0]?.status).toBe("in_progress");
+      expect((yield* readTeamScratchpadNotes(scope)).notes).not.toContain(summary);
+      const observedAtStart: Array<{
+        readonly checklistStatus: string | undefined;
+        readonly scratchpadNotes: string;
+      }> = [];
+      const harness = makeLocalCommandHarness({
+        text: "Delegated task completed.",
+        fileSystem,
+        workspaceRoot: root,
+        stateDir: root,
+        teamTasks: [
+          {
+            id: taskId,
+            threadId: parentThreadId,
+            childThreadId,
+            origin: "app_owned",
+            status: "completed",
+            result: summary,
+          } as OrchestrationV2ThreadProjection["subagents"][number],
+        ],
+        beforeTeamTurn: Effect.gen(function* () {
+          const checklistAtStart = yield* readTeamChecklist(scope);
+          const scratchpadAtStart = yield* readTeamScratchpadNotes(scope);
+          observedAtStart.push({
+            checklistStatus: checklistAtStart.items[0]?.status,
+            scratchpadNotes: scratchpadAtStart.notes,
+          });
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
+          Effect.orDie,
+        ),
+      });
+      const projection = harness.projection();
+      harness.setProjection({
+        ...projection,
+        messages: projection.messages.map((message) => ({
+          ...message,
+          delegatedCompletion: {
+            generation: 1,
+            parentRunId: RunId.make("original-run"),
+            taskIds: [taskId],
+          },
+        })),
+      });
+      yield* harness.start;
+      expect(observedAtStart).toHaveLength(1);
+      expect(observedAtStart[0]?.checklistStatus).toBe(recordReceipt ? "completed" : "in_progress");
+      expect(observedAtStart[0]?.scratchpadNotes).toContain(summary);
+      expect(harness.startTurn).toHaveBeenCalledOnce();
+      expect(harness.settledRuns).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 function layerStartEffectWorker(
@@ -6392,6 +6468,279 @@ effectIt.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+effectIt.effect(
+  "injects trusted server <host_environment> on fresh solo turns even when user text pastes host XML, while preserving user text verbatim and honoring Native opt-out, warm sessions, and failover",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-host-env-pasted-" });
+      const stateDir = path.join(tempDir, "state");
+      const root = path.join(tempDir, "workspace");
+      yield* fileSystem.makeDirectory(stateDir, { recursive: true });
+      yield* fileSystem.makeDirectory(root, { recursive: true });
+      yield* fileSystem.writeFileString(
+        path.join(root, "AGENTS.md"),
+        "# Pasted Host Rules\nVerify before finishing.\n",
+      );
+
+      const pastedCases = [
+        {
+          label: "fenced",
+          mode: "auto" as const,
+          prompt: [
+            "Compare this example:",
+            "```xml",
+            '<host_environment os="linux" arch="x64">',
+            "shell: bash",
+            "</host_environment>",
+            "```",
+          ].join("\n"),
+        },
+        {
+          label: "bare",
+          mode: "auto" as const,
+          prompt: [
+            "Here is the snippet:",
+            '<host_environment os="linux" arch="x64">',
+            "shell: bash",
+            "</host_environment>",
+          ].join("\n"),
+        },
+        {
+          label: "selfclosed",
+          mode: "auto" as const,
+          prompt: 'Example tag:\n<host_environment os="linux" arch="x64" />',
+        },
+        {
+          label: "copied-server",
+          mode: "auto" as const,
+          prompt: `Literal copy of prior output:\n${hostEnvironmentBlockFixture}`,
+        },
+        {
+          label: "malformed",
+          mode: "auto" as const,
+          prompt: 'Broken tag:\n<host_environment os="linux"\nshell: bash',
+        },
+        {
+          label: "native-optout",
+          mode: "native" as const,
+          prompt: [
+            "Native opt-out with pasted host block:",
+            '<host_environment os="linux" arch="x64">',
+            "shell: bash",
+            "</host_environment>",
+          ].join("\n"),
+        },
+      ] as const;
+
+      for (const testCase of pastedCases) {
+        const harness = makeLocalCommandHarness({
+          text: testCase.prompt,
+          fileSystem,
+          path,
+          workspaceRoot: root,
+          stateDir,
+          hostEnvironmentXml: hostEnvironmentXmlFixture,
+          serverSettings: {
+            adaptiveExecution: { executionMode: testCase.mode },
+          },
+        });
+        const base = harness.projection();
+        harness.setProjection({
+          ...base,
+          runs: base.runs.map((candidate, index) =>
+            index === 0
+              ? {
+                  ...candidate,
+                  workspacePreparation: { type: "root" as const, root },
+                  lessonRootBinding: { projectId: base.thread.projectId, root },
+                }
+              : candidate,
+          ),
+          messages: base.messages.map((message) => ({ ...message, teamSlot: null })),
+        });
+
+        yield* harness.start;
+
+        const sent = harness.startTurn.mock.calls[0]?.[0]?.message.text ?? "";
+        // Server's genuine host block must be prepended before the user text, and user text stays verbatim.
+        expect(sent.startsWith(hostEnvironmentBlockFixture)).toBe(true);
+        expect(sent.endsWith(testCase.prompt)).toBe(true);
+        if (testCase.mode === "native") {
+          expect(sent).not.toContain("<preinjected_workspace_context");
+        } else {
+          expect(sent).toContain(`<preinjected_workspace_context root="${root}">`);
+        }
+      }
+
+      // Warm same-session solo Turn 2 does NOT re-inject <host_environment>, even when user text pastes one.
+      const warmPastedPrompt =
+        'Warm follow-up with pasted tag:\n<host_environment os="linux" arch="x64">shell: bash</host_environment>';
+      const warmHarness = makeLocalCommandHarness({
+        text: warmPastedPrompt,
+        fileSystem,
+        path,
+        workspaceRoot: root,
+        stateDir,
+        hostEnvironmentXml: hostEnvironmentXmlFixture,
+        serverSettings: {
+          adaptiveExecution: { executionMode: "auto" },
+        },
+      });
+      const warmInitial = warmHarness.projection();
+      const warmBaseThread = {
+        ...warmInitial.providerThreads[0]!,
+        nativeThreadRef: {
+          driver: warmInitial.providerThreads[0]!.driver,
+          nativeId: "native-solo-warm-host-1",
+          strength: "strong" as const,
+        },
+      };
+      const warmTurn1Run = warmInitial.runs[0]!;
+      warmHarness.setProjection({
+        ...warmInitial,
+        providerThreads: [warmBaseThread],
+        runs: warmInitial.runs.map((candidate, index) =>
+          index === 0 ? { ...candidate, startedAt: warmInitial.updatedAt } : candidate,
+        ),
+        attempts: [
+          {
+            ...warmInitial.attempts[0]!,
+            id: RunAttemptId.make("attempt-solo-warm-host-1"),
+            runId: warmTurn1Run.id,
+            attemptOrdinal: 1,
+            providerThreadId: warmBaseThread.id,
+            providerTurnId: ProviderTurnId.make("turn-solo-warm-host-1"),
+            nativeThreadId: warmBaseThread.nativeThreadRef.nativeId,
+            status: "completed" as const,
+            startedAt: DateTime.makeUnsafe("2026-09-04T11:00:00Z"),
+            completedAt: DateTime.makeUnsafe("2026-09-04T11:05:00Z"),
+          },
+          ...warmInitial.attempts,
+        ],
+        providerTurns: [
+          {
+            id: ProviderTurnId.make("turn-solo-warm-host-1"),
+            providerThreadId: warmBaseThread.id,
+            nodeId: warmInitial.nodes[0]!.id,
+            runAttemptId: RunAttemptId.make("attempt-solo-warm-host-1"),
+            nativeTurnRef: null,
+            ordinal: 1,
+            status: "completed" as const,
+            startedAt: DateTime.makeUnsafe("2026-09-04T11:00:00Z"),
+            completedAt: DateTime.makeUnsafe("2026-09-04T11:05:00Z"),
+          },
+          ...warmInitial.providerTurns,
+        ],
+        messages: [
+          {
+            ...warmInitial.messages[0]!,
+            id: MessageId.make("msg-solo-warm-host-1"),
+            runId: warmTurn1Run.id,
+            text: "First solo turn",
+            teamSlot: null,
+            createdAt: DateTime.makeUnsafe("2026-09-04T11:00:00Z"),
+          },
+          ...warmInitial.messages.map((message) => ({ ...message, teamSlot: null })),
+        ],
+      });
+      warmHarness.open.mockReturnValue(
+        Effect.succeed({
+          driver: warmBaseThread.driver,
+          providerSession: warmHarness.providerSession,
+          ensureThread: () => Effect.succeed(warmBaseThread),
+          resumeThread: () => Effect.succeed(warmBaseThread),
+          startTurn: warmHarness.startTurn,
+        } as never),
+      );
+      yield* warmHarness.start;
+      expect(warmHarness.startTurn.mock.calls[0]![0].message.text).toBe(warmPastedPrompt);
+
+      // Fresh failover session re-injects genuine <host_environment> even when user text pastes host XML.
+      const failoverPastedPrompt =
+        'Failover follow-up with pasted tag:\n<host_environment os="linux" arch="x64">shell: bash</host_environment>';
+      const failoverHarness = makeLocalCommandHarness({
+        text: failoverPastedPrompt,
+        fileSystem,
+        path,
+        workspaceRoot: root,
+        stateDir,
+        modelSwitch: { from: "gpt-5.4" },
+        allowRecoveryHandoff: true,
+        hostEnvironmentXml: hostEnvironmentXmlFixture,
+        serverSettings: {
+          adaptiveExecution: { executionMode: "auto" },
+        },
+      });
+      const failoverInitial = failoverHarness.projection();
+      const failoverBaseThread = failoverInitial.providerThreads[0]!;
+      failoverHarness.setProjection({
+        ...failoverInitial,
+        runs: failoverInitial.runs.map((candidate, index) =>
+          index === 0
+            ? {
+                ...candidate,
+                startedAt: failoverInitial.updatedAt,
+                workspacePreparation: { type: "root" as const, root },
+                lessonRootBinding: { projectId: failoverInitial.thread.projectId, root },
+              }
+            : candidate,
+        ),
+        messages: [
+          {
+            ...failoverInitial.messages[0]!,
+            id: MessageId.make("msg-solo-failover-host-1"),
+            runId: failoverInitial.runs[0]!.id,
+            text: "Initial solo turn",
+            teamSlot: null,
+            createdAt: DateTime.makeUnsafe("2026-09-04T11:00:00Z"),
+          },
+          ...failoverInitial.messages.map((message) => ({ ...message, teamSlot: null })),
+        ],
+        providerThreads: [
+          {
+            ...failoverBaseThread,
+            nativeThreadRef: {
+              driver: failoverBaseThread.driver,
+              nativeId: "native-solo-failover-host-1",
+              strength: "strong" as const,
+            },
+          },
+        ],
+      });
+      failoverHarness.open.mockReturnValue(
+        Effect.succeed({
+          driver: failoverBaseThread.driver,
+          providerSession: failoverHarness.providerSession,
+          ensureThread: () =>
+            Effect.succeed({
+              ...failoverBaseThread,
+              nativeThreadRef: {
+                driver: failoverBaseThread.driver,
+                nativeId: "native-solo-failover-host-2",
+                strength: "strong" as const,
+              },
+            }),
+          resumeThread: () =>
+            Effect.fail(
+              new ProviderAdapter.ProviderAdapterEventStreamError({
+                driver: failoverBaseThread.driver,
+                providerSessionId: failoverHarness.providerSession.id,
+                cause: "native thread expired",
+              }),
+            ),
+          startTurn: failoverHarness.startTurn,
+        } as never),
+      );
+      yield* failoverHarness.start;
+      const failoverSent = failoverHarness.startTurn.mock.calls[0]?.[0]?.message.text ?? "";
+      expect(countOccurrences(failoverSent, hostEnvironmentBlockFixture)).toBe(1);
+      expect(failoverSent).toContain(failoverPastedPrompt);
+      expect(failoverSent).toContain(`<preinjected_workspace_context root="${root}">`);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 effectIt.effect.each(["with AGENTS.md", "without AGENTS.md", "already supplied"] as const)(
   "injects delegated worktree <host_environment> once on Turn 1 (%s)",
   (scenario) =>
@@ -8369,5 +8718,4189 @@ effectIt.effect(
       expect(ctxErrSent).toContain("Verification: unknown (receipt invalid or mismatched).");
       expect(ctxErrSent).not.toContain("Verification: passed:");
       expect(ctxErrHarness.projection().messages[0]?.text).toBe(storedWakeText);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "Single Agent reuses per-service parsed docs across cold sessions, reranks by task/model, seeds accepted-only ec_lesson_read dedup, and enforces all invalidation and isolation boundaries",
+  () =>
+    Effect.gen(function* () {
+      const baseFs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* baseFs.makeTempDirectoryScoped({ prefix: "ec-solo-e2e-root-" });
+      const otherProjectRoot = yield* baseFs.makeTempDirectoryScoped({
+        prefix: "ec-solo-e2e-other-",
+      });
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      const worktreeB = path.join(stateDir, "worktrees", "wt-b");
+
+      yield* baseFs.makeDirectory(path.join(root, ".agents", "skills", "auth-audit"), {
+        recursive: true,
+      });
+      yield* baseFs.makeDirectory(path.join(root, ".agents", "skills", "db-tuning"), {
+        recursive: true,
+      });
+      yield* baseFs.writeFileString(
+        path.join(root, "AGENTS.md"),
+        [
+          "# Repo Rules",
+          "Always run targeted unit tests before handoff.",
+          "Validate auth headers and SQL bindings strictly.",
+        ].join("\n"),
+      );
+      yield* baseFs.writeFileString(
+        path.join(root, ".agents", "skills", "auth-audit", "SKILL.md"),
+        [
+          "---",
+          "name: auth-audit",
+          "description: Verify session token parsing and auth headers.",
+          "---",
+          "Inspect apps/server/src/auth.ts for token checks.",
+        ].join("\n"),
+      );
+      yield* baseFs.writeFileString(
+        path.join(root, ".agents", "skills", "db-tuning", "SKILL.md"),
+        [
+          "---",
+          "name: db-tuning",
+          "description: Optimize SQLite queries and WAL checkpoints.",
+          "---",
+          "Inspect apps/server/src/persistence/Sqlite.ts.",
+        ].join("\n"),
+      );
+      yield* baseFs.writeFileString(
+        path.join(root, ".agents", "lessons.md"),
+        [
+          "## 2026-04-01",
+          "- [1111aaaa] GPT-tuned auth middleware verification guidance for apps/server/src/auth.ts.",
+          '  <!-- ec_lesson: {"model":"gpt-5.4","paths":["apps/server/src/auth.ts"]} -->',
+          "- [2222bbbb] Claude-tuned SQLite index verification guidance for apps/server/src/persistence/Sqlite.ts.",
+          '  <!-- ec_lesson: {"model":"claude-opus-4-6","paths":["apps/server/src/persistence/Sqlite.ts"]} -->',
+          "- [3333cccc] Coder-only migration rule for database upgrades.",
+          '  <!-- ec_lesson: {"roles":["coder"]} -->',
+        ].join("\n"),
+      );
+      yield* baseFs.makeDirectory(path.join(worktreeB, ".agents"), { recursive: true });
+      yield* baseFs.writeFileString(
+        path.join(worktreeB, "AGENTS.md"),
+        "# Worktree B Rules\nIsolated worktree B guidance.\n",
+      );
+      yield* baseFs.writeFileString(
+        path.join(worktreeB, ".agents", "lessons.md"),
+        "## 2026-04-01\n- [4444dddd] Worktree B seed lesson.\n",
+      );
+      yield* baseFs.makeDirectory(path.join(otherProjectRoot, ".agents"), { recursive: true });
+      yield* baseFs.writeFileString(
+        path.join(otherProjectRoot, ".agents", "lessons.md"),
+        "## 2026-04-01\n- [5555eeee] Other project lesson.\n",
+      );
+
+      const readCounts = new Map<string, number>();
+      const resetReadCounts = () => readCounts.clear();
+      const readCount = (filePath: string) => readCounts.get(path.resolve(filePath)) ?? 0;
+      const countingFs = FileSystem.makeNoop({
+        ...baseFs,
+        readFileString: (filePath, encoding) => {
+          const resolved = path.resolve(filePath);
+          readCounts.set(resolved, (readCounts.get(resolved) ?? 0) + 1);
+          return baseFs.readFileString(filePath, encoding);
+        },
+      });
+
+      const harness = makeLocalCommandHarness({
+        text: "Use auth-audit to verify apps/server/src/auth.ts",
+        fileSystem: countingFs,
+        path,
+        workspaceRoot: root,
+        worktreesDir: path.join(stateDir, "worktrees"),
+        stateDir,
+        hostEnvironmentXml:
+          '<host_environment os="linux" arch="x64">shell: bash</host_environment>',
+      });
+      const baseProjection = harness.projection();
+      const projectId = baseProjection.thread.projectId;
+      const otherProjectId = ProjectId.make("project-solo-other");
+      const binding = { root, projectId };
+      const sharedRunState = yield* WorkspaceRunState.pipe(
+        Effect.provide(WorkspaceRunState.layerTest()),
+      );
+      const registry = Layer.mock(ProjectStore.ProjectStoreV2)({
+        list: () =>
+          Effect.succeed([
+            { projectId, workspaceRoot: root } as ProjectStore.ProjectRow,
+            {
+              projectId: otherProjectId,
+              workspaceRoot: otherProjectRoot,
+            } as ProjectStore.ProjectRow,
+          ]),
+        get: (id) =>
+          Effect.succeed(
+            id === projectId
+              ? Option.some({ projectId, workspaceRoot: root } as ProjectStore.ProjectRow)
+              : id === otherProjectId
+                ? Option.some({
+                    projectId: otherProjectId,
+                    workspaceRoot: otherProjectRoot,
+                  } as ProjectStore.ProjectRow)
+                : Option.none(),
+          ),
+      });
+
+      const serviceEnv = yield* Layer.build(
+        harness.layer.pipe(
+          Layer.provideMerge(registry),
+          Layer.provideMerge(Layer.succeed(WorkspaceRunState, sharedRunState)),
+          Layer.provideMerge(
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: (id: ThreadId) =>
+                Effect.succeed({
+                  ...harness.projection().thread,
+                  id,
+                  deletedAt: null,
+                } as OrchestrationV2ThreadShell),
+            }),
+          ),
+        ),
+      );
+      const service = yield* ProviderTurnStart.ProviderTurnStartServiceV2.pipe(
+        Effect.provide(serviceEnv),
+      );
+
+      const callLessonRead = (input: {
+        readonly store?: typeof sharedRunState;
+        readonly callerThreadId: ThreadId;
+        readonly activeProviderThreadId: ProviderThreadId;
+        readonly callerProjectId?: ProjectId;
+        readonly workspaceRoot?: string;
+        readonly runs?: ReadonlyArray<OrchestrationV2ThreadProjection["runs"][number]>;
+        readonly params?: Record<string, unknown>;
+      }) =>
+        Effect.gen(function* () {
+          const targetProjectId = input.callerProjectId ?? projectId;
+          const targetRoot = input.workspaceRoot ?? root;
+          const shell: OrchestrationV2ThreadShell = {
+            ...liveThreadShell(input.callerThreadId),
+            projectId: targetProjectId,
+            worktreePath:
+              targetRoot === root || targetRoot === otherProjectRoot ? null : targetRoot,
+            activeProviderThreadId: input.activeProviderThreadId,
+          };
+          const lessonLayer = McpToolAccess.HandlersLayer.layer(LessonHandlers.layer).pipe(
+            Layer.provideMerge(
+              Layer.mergeAll(
+                NodeServices.layer,
+                Layer.succeed(FileSystem.FileSystem, baseFs),
+                Layer.succeed(Path.Path, path),
+                Layer.mock(ServerConfig.ServerConfig)({
+                  stateDir,
+                  worktreesDir: path.join(stateDir, "worktrees"),
+                } as ServerConfig.ServerConfig["Service"]),
+                registry,
+                Layer.succeed(WorkspaceRunState, input.store ?? sharedRunState),
+                Layer.succeed(
+                  VcsProcess.VcsProcess,
+                  VcsProcess.VcsProcess.of({
+                    run: () =>
+                      Effect.succeed({
+                        exitCode: ChildProcessSpawner.ExitCode(128),
+                        stdout: "",
+                        stderr: "fatal: not a git repository",
+                        stdoutTruncated: false,
+                        stderrTruncated: false,
+                      }),
+                  }),
+                ),
+                Layer.succeed(McpInvocationContext.McpInvocationContext, {
+                  environmentId: EnvironmentId.make("env-solo-lesson-test"),
+                  requestNamespace: `provider:${input.callerThreadId}`,
+                  thread: {
+                    threadId: input.callerThreadId,
+                    providerSessionId: `provider:${input.callerThreadId}`,
+                    providerInstanceId: ProviderInstanceId.make("codex"),
+                    subagent: false,
+                  },
+                  client: undefined,
+                  capabilities: new Set(["orchestration" as const]),
+                  issuedAt: 0,
+                }),
+                Layer.mock(ThreadManagementService.ThreadManagementService)({
+                  getThreadShell: (() => Effect.succeed(shell)) as never,
+                  getThreadRecords: () =>
+                    Effect.succeed({
+                      ...idleThreadProjection(shell),
+                      runs: (input.runs ?? []).map((candidate, index, all) =>
+                        index === all.length - 1
+                          ? { ...candidate, providerThreadId: input.activeProviderThreadId }
+                          : candidate,
+                      ),
+                    }),
+                  getProjectThreadRecords: () =>
+                    Effect.succeed({
+                      ...idleThreadProjection(shell),
+                      runs:
+                        input.runs !== undefined
+                          ? input.runs.map((candidate, index, all) =>
+                              index === all.length - 1
+                                ? { ...candidate, providerThreadId: input.activeProviderThreadId }
+                                : candidate,
+                            )
+                          : ([
+                              {
+                                ordinal: 1,
+                                providerThreadId: input.activeProviderThreadId,
+                                workspacePreparation: { type: "root", root: targetRoot },
+                                lessonRootBinding: { projectId: targetProjectId, root: targetRoot },
+                              },
+                            ] as unknown as ReadonlyArray<
+                              OrchestrationV2ThreadProjection["runs"][number]
+                            >),
+                    }),
+                }),
+                Layer.mock(ProjectService.ProjectService)({
+                  getById: (id) =>
+                    Effect.succeed(
+                      id === projectId
+                        ? Option.some({ id: projectId, workspaceRoot: root } as never)
+                        : id === otherProjectId
+                          ? Option.some({
+                              id: otherProjectId,
+                              workspaceRoot: otherProjectRoot,
+                            } as never)
+                          : Option.none(),
+                    ),
+                }),
+                ServerSettings.layerTest(),
+                Layer.succeed(LessonHandlers.LessonMutationGate, Effect.void),
+                Layer.succeed(LessonHandlers.LessonMutationQueue, Effect.void),
+              ),
+            ),
+          );
+          const toolkit = yield* LessonToolkit.pipe(Effect.provide(lessonLayer));
+          const handle = toolkit.handle as unknown as (
+            tool: string | number,
+            arguments_: Record<string, unknown>,
+          ) => Effect.Effect<Stream.Stream<{ readonly result: unknown }>, never>;
+          const parts = yield* handle("ec_lesson_read", input.params ?? {}).pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+          );
+          return parts.at(-1)?.result as Record<string, unknown>;
+        });
+
+      const agentsPath = path.join(root, "AGENTS.md");
+      const authSkillPath = path.join(root, ".agents", "skills", "auth-audit", "SKILL.md");
+      const lessonsPath = path.join(root, ".agents", "lessons.md");
+
+      // 1) Cold Session 1 (Turn 1, teamSlot: null, model: gpt-5.4)
+      const thread1Id = baseProjection.thread.id;
+      const run1Id = baseProjection.runs[0]!.id;
+      const providerThread1Id = baseProjection.providerThreads[0]!.id;
+      const run1 = {
+        ...baseProjection.runs[0]!,
+        modelSelection: {
+          instanceId: baseProjection.runs[0]!.modelSelection.instanceId,
+          model: "gpt-5.4",
+        },
+        workspacePreparation: { type: "root" as const, root },
+        lessonRootBinding: binding,
+      };
+      harness.setProjection({
+        ...baseProjection,
+        runs: [run1],
+        messages: [
+          {
+            ...baseProjection.messages[0]!,
+            teamSlot: null,
+          },
+        ],
+      });
+      resetReadCounts();
+      yield* service.start({ threadId: thread1Id, runId: run1Id });
+
+      const coldTurn1Text = harness.startTurn.mock.calls.at(-1)![0].message.text;
+      const coldTurn1Bytes = utf8ByteLength(coldTurn1Text);
+      expect(coldTurn1Text).toContain(`<preinjected_workspace_context root="${root}">`);
+      expect(coldTurn1Text).toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
+      expect(coldTurn1Text).toContain("Skill Excerpt: auth-audit");
+      expect(coldTurn1Text.indexOf("[1111aaaa]")).toBeLessThan(coldTurn1Text.indexOf("[2222bbbb]"));
+      expect(coldTurn1Text).not.toContain("<preinjected_team_state");
+      expect(readCount(agentsPath)).toBe(1);
+      expect(readCount(authSkillPath)).toBe(1);
+      expect(readCount(lessonsPath)).toBeGreaterThanOrEqual(1);
+
+      // Accepted Turn 1 seeded default same-thread + same-provider-thread ec_lesson_read
+      const dedupRead = yield* callLessonRead({
+        callerThreadId: thread1Id,
+        activeProviderThreadId: providerThread1Id,
+        runs: [run1],
+      });
+      const forceRead = yield* callLessonRead({
+        callerThreadId: thread1Id,
+        activeProviderThreadId: providerThread1Id,
+        runs: [run1],
+        params: { force: true },
+      });
+      const dedupResponseBytes = utf8ByteLength(JSON.stringify(dedupRead));
+      const fullResponseBytes = utf8ByteLength(JSON.stringify(forceRead));
+      expect(dedupRead.deduplicated).toBe(true);
+      expect(forceRead.deduplicated).not.toBe(true);
+      expect(Array.isArray(forceRead.lessons)).toBe(true);
+      expect(dedupResponseBytes).toBeLessThan(fullResponseBytes);
+
+      // Filters, different thread, different providerThread, different project/worktree, and service restart are NOT suppressed
+      const filteredRoleRead = yield* callLessonRead({
+        callerThreadId: thread1Id,
+        activeProviderThreadId: providerThread1Id,
+        runs: [run1],
+        params: { role: "coder" },
+      });
+      const filteredPathRead = yield* callLessonRead({
+        callerThreadId: thread1Id,
+        activeProviderThreadId: providerThread1Id,
+        runs: [run1],
+        params: { paths: ["apps/server/src/auth.ts"] },
+      });
+      const differentThreadRead = yield* callLessonRead({
+        callerThreadId: ThreadId.make("thread-solo-other"),
+        activeProviderThreadId: providerThread1Id,
+        runs: [run1],
+      });
+      const rotatedProviderThreadRead = yield* callLessonRead({
+        callerThreadId: thread1Id,
+        activeProviderThreadId: ProviderThreadId.make("provider-thread-rotated"),
+        runs: [run1],
+      });
+      const otherProjectRead = yield* callLessonRead({
+        callerThreadId: thread1Id,
+        activeProviderThreadId: providerThread1Id,
+        callerProjectId: otherProjectId,
+        workspaceRoot: otherProjectRoot,
+      });
+      const restartedRunState = yield* WorkspaceRunState.pipe(
+        Effect.provide(WorkspaceRunState.layerTest()),
+      );
+      const restartedStoreRead = yield* callLessonRead({
+        store: restartedRunState,
+        callerThreadId: thread1Id,
+        activeProviderThreadId: providerThread1Id,
+        runs: [run1],
+      });
+      for (const read of [
+        filteredRoleRead,
+        filteredPathRead,
+        differentThreadRead,
+        rotatedProviderThreadRead,
+        otherProjectRead,
+        restartedStoreRead,
+      ]) {
+        expect(read.deduplicated).not.toBe(true);
+      }
+
+      // 2) Same-session warm follow-up Turn 2: 0 workspace bytes, 0 new file reads, dedup stays active
+      const run2Id = RunId.make("run-solo-warm-2");
+      const msg2Id = MessageId.make("msg-solo-warm-2");
+      const node2Id = NodeId.make("node-solo-warm-2");
+      const attempt2Id = RunAttemptId.make("attempt-solo-warm-2");
+      const turn1Id = ProviderTurnId.make("turn-solo-1");
+      const afterTurn1 = harness.projection();
+      const completedTurn1: OrchestrationV2ThreadProjection["providerTurns"][number] = {
+        id: turn1Id,
+        providerThreadId: providerThread1Id,
+        nodeId: afterTurn1.nodes[0]!.id,
+        runAttemptId: afterTurn1.attempts[0]!.id,
+        nativeTurnRef: null,
+        ordinal: 1,
+        status: "completed",
+        startedAt: baseProjection.thread.createdAt,
+        completedAt: baseProjection.thread.createdAt,
+      };
+      harness.setProjection({
+        ...afterTurn1,
+        providerThreads: afterTurn1.providerThreads.map((pt) =>
+          pt.id === providerThread1Id
+            ? {
+                ...pt,
+                status: "idle" as const,
+                nativeThreadRef: {
+                  driver: pt.driver,
+                  nativeId: "native-solo-session-1",
+                  strength: "strong" as const,
+                },
+              }
+            : pt,
+        ),
+        runs: [
+          { ...afterTurn1.runs[0]!, status: "completed" as const },
+          {
+            ...run1,
+            id: run2Id,
+            ordinal: 2,
+            userMessageId: msg2Id,
+            rootNodeId: node2Id,
+            activeAttemptId: attempt2Id,
+            status: "starting" as const,
+            startedAt: null,
+            completedAt: null,
+          },
+        ],
+        attempts: [
+          {
+            ...afterTurn1.attempts[0]!,
+            providerTurnId: turn1Id,
+            status: "completed" as const,
+            nativeThreadId: "native-solo-session-1",
+          },
+          {
+            ...afterTurn1.attempts[0]!,
+            id: attempt2Id,
+            runId: run2Id,
+            rootNodeId: node2Id,
+            attemptOrdinal: 1,
+            providerTurnId: null,
+            nativeThreadId: undefined,
+            status: "pending" as const,
+            startedAt: null,
+            completedAt: null,
+          },
+        ],
+        providerTurns: [completedTurn1],
+        nodes: [
+          ...afterTurn1.nodes,
+          { ...afterTurn1.nodes[0]!, id: node2Id, runId: run2Id, status: "pending" as const },
+        ],
+        messages: [
+          ...afterTurn1.messages,
+          {
+            ...afterTurn1.messages[0]!,
+            id: msg2Id,
+            runId: run2Id,
+            nodeId: node2Id,
+            text: "Now tighten the header validation helper.",
+            teamSlot: null,
+          },
+        ],
+      });
+      resetReadCounts();
+      yield* service.start({ threadId: thread1Id, runId: run2Id });
+      const warmTurn2Text = harness.startTurn.mock.calls.at(-1)![0].message.text;
+      expect(warmTurn2Text).toBe("Now tighten the header validation helper.");
+      expect(readCount(agentsPath)).toBe(0);
+      expect(readCount(authSkillPath)).toBe(0);
+      expect(readCount(lessonsPath)).toBe(0);
+
+      const makeFreshSoloProjection = (input: {
+        readonly suffix: string;
+        readonly text: string;
+        readonly model?: string;
+        readonly worktreePath?: string | null;
+        readonly freshContext?: boolean;
+        readonly priorCompletedRun?: {
+          readonly id: RunId;
+          readonly providerThreadId: ProviderThreadId;
+        };
+      }) => {
+        const threadId = ThreadId.make(`thread-solo-${input.suffix}`);
+        const runId = RunId.make(`run-solo-${input.suffix}`);
+        const providerThreadId = ProviderThreadId.make(`provider-thread-solo-${input.suffix}`);
+        const msgId = MessageId.make(`msg-solo-${input.suffix}`);
+        const nodeId = NodeId.make(`node-solo-${input.suffix}`);
+        const attemptId = RunAttemptId.make(`attempt-solo-${input.suffix}`);
+        const activeRun: OrchestrationV2ThreadProjection["runs"][number] = {
+          ...run1,
+          id: runId,
+          threadId,
+          ordinal: input.priorCompletedRun ? 2 : 1,
+          providerThreadId,
+          userMessageId: msgId,
+          rootNodeId: nodeId,
+          activeAttemptId: attemptId,
+          ...(input.model !== undefined
+            ? {
+                modelSelection: {
+                  instanceId: run1.modelSelection.instanceId,
+                  model: input.model,
+                },
+              }
+            : {}),
+          ...(input.freshContext ? { freshContext: true } : {}),
+          status: "starting",
+          startedAt: null,
+          completedAt: null,
+        };
+        const projection: OrchestrationV2ThreadProjection = {
+          ...baseProjection,
+          thread: {
+            ...baseProjection.thread,
+            id: threadId,
+            ...(input.worktreePath !== undefined ? { worktreePath: input.worktreePath } : {}),
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          },
+          providerThreads: [
+            {
+              ...baseProjection.providerThreads[0]!,
+              id: providerThreadId,
+              appThreadId: threadId,
+              nativeThreadRef: null,
+              status: "not_loaded",
+            },
+          ],
+          runs: input.priorCompletedRun
+            ? [
+                {
+                  ...run1,
+                  id: input.priorCompletedRun.id,
+                  threadId,
+                  ordinal: 1,
+                  providerThreadId: input.priorCompletedRun.providerThreadId,
+                  status: "completed",
+                },
+                activeRun,
+              ]
+            : [activeRun],
+          attempts: [
+            {
+              ...baseProjection.attempts[0]!,
+              id: attemptId,
+              runId,
+              rootNodeId: nodeId,
+              providerThreadId,
+            },
+          ],
+          nodes: [{ ...baseProjection.nodes[0]!, id: nodeId, threadId, runId }],
+          messages: [
+            {
+              ...baseProjection.messages[0]!,
+              id: msgId,
+              threadId,
+              runId,
+              nodeId,
+              text: input.text,
+              teamSlot: null,
+            },
+          ],
+        };
+        return { threadId, runId, providerThreadId, projection };
+      };
+
+      // 3) Cold Session 2 on SAME service instance (different thread, different task & model):
+      // reuses cached parsed AGENTS.md & skills (0 re-reads) and reranks for claude-opus-4-6 + db-tuning
+      const cold2 = makeFreshSoloProjection({
+        suffix: "cold-2",
+        text: "Use db-tuning for apps/server/src/persistence/Sqlite.ts",
+        model: "claude-opus-4-6",
+      });
+      harness.setProjection(cold2.projection);
+      resetReadCounts();
+      yield* service.start({ threadId: cold2.threadId, runId: cold2.runId });
+      const coldTurn2Text = harness.startTurn.mock.calls.at(-1)![0].message.text;
+      expect(coldTurn2Text).toContain(`<preinjected_workspace_context root="${root}">`);
+      expect(coldTurn2Text).toContain("Skill Excerpt: db-tuning");
+      expect(coldTurn2Text.indexOf("[2222bbbb]")).toBeLessThan(coldTurn2Text.indexOf("[1111aaaa]"));
+      expect(readCount(agentsPath)).toBe(0);
+      expect(readCount(authSkillPath)).toBe(0);
+
+      // 4) Compaction clears prior session lesson dedup on the next turn (with positive control first)
+      const preCompactionRead = yield* callLessonRead({
+        callerThreadId: thread1Id,
+        activeProviderThreadId: providerThread1Id,
+        runs: [run1],
+      });
+      expect(preCompactionRead.deduplicated).toBe(true);
+
+      const run3Id = RunId.make("run-solo-post-compact");
+      const msg3Id = MessageId.make("msg-solo-post-compact");
+      const node3Id = NodeId.make("node-solo-post-compact");
+      const attempt3Id = RunAttemptId.make("attempt-solo-post-compact");
+      const compactionItem: OrchestrationV2TurnItem = {
+        id: TurnItemId.make("item-solo-compaction-1"),
+        threadId: thread1Id,
+        runId: run2Id,
+        nodeId: node2Id,
+        providerThreadId: providerThread1Id,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 10,
+        status: "completed",
+        title: "Compacted",
+        startedAt: baseProjection.thread.createdAt,
+        completedAt: baseProjection.thread.createdAt,
+        updatedAt: baseProjection.thread.createdAt,
+        type: "compaction",
+        driver: baseProjection.providerThreads[0]!.driver,
+      };
+      harness.setProjection({
+        ...afterTurn1,
+        providerThreads: afterTurn1.providerThreads.map((pt) =>
+          pt.id === providerThread1Id
+            ? {
+                ...pt,
+                status: "idle" as const,
+                nativeThreadRef: {
+                  driver: pt.driver,
+                  nativeId: "native-solo-session-1",
+                  strength: "strong" as const,
+                },
+              }
+            : pt,
+        ),
+        runs: [
+          { ...afterTurn1.runs[0]!, status: "completed" as const },
+          {
+            ...run1,
+            id: run2Id,
+            ordinal: 2,
+            userMessageId: msg2Id,
+            rootNodeId: node2Id,
+            activeAttemptId: attempt2Id,
+            status: "completed" as const,
+          },
+          {
+            ...run1,
+            id: run3Id,
+            ordinal: 3,
+            userMessageId: msg3Id,
+            rootNodeId: node3Id,
+            activeAttemptId: attempt3Id,
+            status: "starting" as const,
+            startedAt: null,
+            completedAt: null,
+          },
+        ],
+        attempts: [
+          {
+            ...afterTurn1.attempts[0]!,
+            providerTurnId: turn1Id,
+            status: "completed" as const,
+            nativeThreadId: "native-solo-session-1",
+          },
+          {
+            ...afterTurn1.attempts[0]!,
+            id: attempt3Id,
+            runId: run3Id,
+            rootNodeId: node3Id,
+            attemptOrdinal: 1,
+            providerTurnId: null,
+            nativeThreadId: undefined,
+            status: "pending" as const,
+            startedAt: null,
+            completedAt: null,
+          },
+        ],
+        providerTurns: [completedTurn1],
+        nodes: [
+          ...afterTurn1.nodes,
+          { ...afterTurn1.nodes[0]!, id: node3Id, runId: run3Id, status: "pending" as const },
+        ],
+        messages: [
+          ...afterTurn1.messages,
+          {
+            ...afterTurn1.messages[0]!,
+            id: msg3Id,
+            runId: run3Id,
+            nodeId: node3Id,
+            text: "Continue after compaction.",
+            teamSlot: null,
+          },
+        ],
+        turnItems: [compactionItem],
+      });
+      yield* service.start({ threadId: thread1Id, runId: run3Id });
+      const postCompactionRead = yield* callLessonRead({
+        callerThreadId: thread1Id,
+        activeProviderThreadId: providerThread1Id,
+        runs: [run1],
+      });
+      expect(postCompactionRead.deduplicated).not.toBe(true);
+
+      // 5) FreshContext run clears prior session lesson dedup and re-seeds only if accepted
+      const freshPt1Id = ProviderThreadId.make("provider-thread-fresh-1");
+      const freshCtx = makeFreshSoloProjection({
+        suffix: "fresh-ctx",
+        text: "Start fresh context task",
+        freshContext: true,
+        priorCompletedRun: { id: RunId.make("run-solo-fresh-1"), providerThreadId: freshPt1Id },
+      });
+      sharedRunState.seedPreinjectedLessonRead({
+        threadId: freshCtx.threadId,
+        sessionKey: `provider-thread:${freshPt1Id}`,
+        canonicalRoot: root,
+        signature: "stale-sig",
+        role: undefined,
+        lessonCount: 3,
+        truncated: false,
+      });
+      harness.setProjection(freshCtx.projection);
+      yield* service.start({ threadId: freshCtx.threadId, runId: freshCtx.runId });
+      expect(harness.startTurn.mock.calls.at(-1)![0].message.text).toContain(
+        `<preinjected_workspace_context root="${root}">`,
+      );
+      const oldFreshPtRead = yield* callLessonRead({
+        callerThreadId: freshCtx.threadId,
+        activeProviderThreadId: freshPt1Id,
+        runs: [run1],
+      });
+      expect(oldFreshPtRead.deduplicated).not.toBe(true);
+      const newFreshPtRead = yield* callLessonRead({
+        callerThreadId: freshCtx.threadId,
+        activeProviderThreadId: freshCtx.providerThreadId,
+        runs: [run1],
+      });
+      expect(newFreshPtRead.deduplicated).toBe(true);
+
+      // 6) Seed/overlay change invalidates existing seed on same thread & provider thread
+      const overlayPath = (yield* resolveRegisteredProjectLessonPath(
+        root,
+        stateDir,
+        projectId,
+      ).pipe(Effect.provide(registry)))!;
+      yield* baseFs.makeDirectory(path.dirname(overlayPath), { recursive: true });
+      yield* baseFs.writeFileString(
+        overlayPath,
+        "## 2026-04-02\n- [6666ffff] New project overlay lesson invalidates prior seed.\n",
+      );
+      const afterOverlayChangeRead = yield* callLessonRead({
+        callerThreadId: freshCtx.threadId,
+        activeProviderThreadId: freshCtx.providerThreadId,
+        runs: [run1],
+      });
+      expect(afterOverlayChangeRead.deduplicated).not.toBe(true);
+
+      // 7) Refused provider turn and cancellation during provider acceptance do NOT seed
+      // (positive control: assert attempted prompts actually contained the preinjected block)
+      const refused = makeFreshSoloProjection({ suffix: "refused", text: "Refused solo turn" });
+      harness.setProjection(refused.projection);
+      harness.startTurn.mockImplementationOnce(() =>
+        Effect.fail(
+          new ProviderAdapter.ProviderAdapterTurnStartError({
+            driver: baseProjection.providerThreads[0]!.driver,
+            threadId: refused.threadId,
+            providerThreadId: refused.providerThreadId,
+            runId: refused.runId,
+            cause: new Error("provider refused prompt"),
+          }),
+        ),
+      );
+      yield* service
+        .start({ threadId: refused.threadId, runId: refused.runId })
+        .pipe(Effect.ignore);
+      expect(harness.startTurn.mock.calls.at(-1)![0].message.text).toContain(
+        `<preinjected_workspace_context root="${root}">`,
+      );
+      const afterRefusalRead = yield* callLessonRead({
+        callerThreadId: refused.threadId,
+        activeProviderThreadId: refused.providerThreadId,
+        runs: [run1],
+      });
+      expect(afterRefusalRead.deduplicated).not.toBe(true);
+
+      const cancelled = makeFreshSoloProjection({
+        suffix: "cancelled-accept",
+        text: "Cancelled during acceptance",
+      });
+      harness.setProjection(cancelled.projection);
+      harness.startTurn.mockImplementationOnce(() =>
+        Effect.sync(() => {
+          const current = harness.projection();
+          harness.setProjection({
+            ...current,
+            runs: current.runs.map((r) =>
+              r.id === cancelled.runId ? { ...r, status: "cancelled" as const } : r,
+            ),
+          });
+        }),
+      );
+      yield* service.start({ threadId: cancelled.threadId, runId: cancelled.runId });
+      expect(harness.startTurn.mock.calls.at(-1)![0].message.text).toContain(
+        `<preinjected_workspace_context root="${root}">`,
+      );
+      const afterCancelAcceptRead = yield* callLessonRead({
+        callerThreadId: cancelled.threadId,
+        activeProviderThreadId: cancelled.providerThreadId,
+        runs: [run1],
+      });
+      expect(afterCancelAcceptRead.deduplicated).not.toBe(true);
+
+      // 8) Changed worktree (worktreeB) whose binding still points to root must not leak root overlay or seed
+      const wt = makeFreshSoloProjection({
+        suffix: "worktree-b",
+        text: "Inspect worktree B",
+        worktreePath: worktreeB,
+      });
+      harness.setProjection(wt.projection);
+      yield* service.start({ threadId: wt.threadId, runId: wt.runId });
+      const wtSent = harness.startTurn.mock.calls.at(-1)![0].message.text;
+      expect(wtSent).toContain(`<preinjected_workspace_context root="${worktreeB}">`);
+      expect(wtSent).toContain("Isolated worktree B guidance.");
+      expect(wtSent).not.toContain("New project overlay lesson invalidates prior seed.");
+      const { lessonRootBinding: _ignoredBinding, ...run1WithoutBinding } = run1;
+      const wtRead = yield* callLessonRead({
+        callerThreadId: wt.threadId,
+        activeProviderThreadId: wt.providerThreadId,
+        workspaceRoot: worktreeB,
+        runs: [
+          {
+            ...run1WithoutBinding,
+            id: wt.runId,
+            threadId: wt.threadId,
+            providerThreadId: wt.providerThreadId,
+            workspacePreparation: { type: "worktree", baseRef: "HEAD" },
+          },
+        ],
+        params: { root: worktreeB },
+      });
+      expect(wtRead.deduplicated).not.toBe(true);
+      expect(coldTurn1Bytes).toBeGreaterThan(
+        utf8ByteLength("Use auth-audit to verify apps/server/src/auth.ts"),
+      );
+
+      // 9) Server-owned inline handoff reconciles stale /prior and prior-copy blocks against current bound state
+      //    while preserving unrelated history, user text, single authoritative blocks, and accepted-only lesson seeding
+      const handoffCase = makeFreshSoloProjection({
+        suffix: "inline-handoff-dedupe",
+        text: "Continue fixing auth middleware in apps/server/src/auth.ts with security verification",
+      });
+      const handoffScope = yield* teamScratchpadScope(handoffCase.threadId);
+      yield* mutateTeamChecklist(handoffScope, {
+        action: "add_item",
+        text: "Harden auth middleware",
+        owner: "solo",
+        root,
+        files: ["apps/server/src/auth.ts"],
+        verifyCmd: "vp test run apps/server/src/auth.test.ts",
+      });
+      harness.setProjection({
+        ...handoffCase.projection,
+        providerThreads: handoffCase.projection.providerThreads.map((pt) => ({
+          ...pt,
+          contextUsage: {
+            usedTokens: 0,
+            maxTokens: 200_000,
+            updatedAt: baseProjection.thread.createdAt,
+          },
+        })),
+        contextHandoffs: [
+          {
+            id: ContextHandoffId.make("solo-inline-handoff-dedupe"),
+            transferId: null,
+            threadId: handoffCase.threadId,
+            targetRunId: handoffCase.runId,
+            fromProviderThreadIds: [],
+            toProviderThreadId: handoffCase.providerThreadId,
+            coveredRunOrdinals: { from: 1, to: 1 },
+            strategy: "full_thread_summary",
+            status: "ready",
+            summaryMessageId: null,
+            summaryText: [
+              "Earlier turn fixed parser token handling.",
+              '<host_environment os="linux" arch="x64">shell: bash</host_environment>',
+              '<preinjected_workspace_context root="/prior" />',
+              "Intervening workspace decision: keep token refresh atomic.",
+              '<preinjected_workspace_context root="/prior">\n### AGENTS.md\nPrior handoff copy\n</preinjected_workspace_context>',
+              '<preinjected_team_state checklist="empty" scratchpad="empty" />',
+              "Intervening team decision: preserve existing audit trail.",
+              '<preinjected_team_state mode="augmented" capabilities="scratchpad,checklist,review">\nCurrent thread context:\n- Bound workspace: /prior\n- Active checklist: chk_stale\n</preinjected_team_state>',
+            ].join("\n\n"),
+            createdByProviderInstanceId: null,
+            createdAt: baseProjection.thread.createdAt,
+            updatedAt: baseProjection.thread.createdAt,
+          },
+        ],
+      });
+      const callsBeforeHandoff = harness.startTurn.mock.calls.length;
+      yield* service.start({ threadId: handoffCase.threadId, runId: handoffCase.runId });
+      expect(harness.startTurn.mock.calls.length - callsBeforeHandoff).toBe(1);
+      const handoffSent = harness.startTurn.mock.calls.at(-1)![0].message.text;
+      expect(handoffSent).toContain("Earlier turn fixed parser token handling.");
+      expect(handoffSent).toContain("Intervening workspace decision: keep token refresh atomic.");
+      expect(handoffSent).toContain("Intervening team decision: preserve existing audit trail.");
+      expect(handoffSent).toContain(
+        "Continue fixing auth middleware in apps/server/src/auth.ts with security verification",
+      );
+      expect(handoffSent).toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
+      expect(handoffSent).toContain(`<preinjected_workspace_context root="${root}">`);
+      expect(handoffSent).not.toContain("Prior handoff copy");
+      expect(handoffSent).not.toContain("/prior");
+      expect(handoffSent).not.toContain("chk_stale");
+      expect(handoffSent).toContain(`- Bound workspace: ${root}`);
+      expect(handoffSent).toContain("Harden auth middleware");
+      expect(handoffSent.match(/<host_environment /g)).toHaveLength(1);
+      expect(handoffSent.match(/<preinjected_workspace_context /g)).toHaveLength(1);
+      expect(handoffSent.match(/<preinjected_team_state /g)).toHaveLength(1);
+      expect(handoffSent.indexOf("<preinjected_workspace_context")).toBeLessThan(
+        handoffSent.indexOf("Continue fixing auth middleware"),
+      );
+      // Accepted handoff turn seeds the current workspace's preinjected lessons
+      const acceptedHandoffLessonRead = yield* callLessonRead({
+        callerThreadId: handoffCase.threadId,
+        activeProviderThreadId: handoffCase.providerThreadId,
+        runs: [
+          {
+            ...run1,
+            id: handoffCase.runId,
+            threadId: handoffCase.threadId,
+            providerThreadId: handoffCase.providerThreadId,
+          },
+        ],
+      });
+      expect(acceptedHandoffLessonRead.deduplicated).toBe(true);
+
+      // 10) Current-message fenced and bare <preinjected_workspace_context> XML (including an exact copied
+      //     real lesson block) must NOT suppress genuine fresh solo injection or cause false lesson dedup
+      const realInjectedBlockMatch = coldTurn1Text.match(
+        /<preinjected_workspace_context\b[\s\S]*?<\/preinjected_workspace_context>/,
+      );
+      expect(realInjectedBlockMatch).not.toBeNull();
+      const copiedRealWorkspaceBlock = realInjectedBlockMatch![0];
+
+      const quotedFencedText = [
+        "Bug report contains a fenced workspace example:",
+        "```xml",
+        copiedRealWorkspaceBlock,
+        "```",
+        "Please check apps/server/src/auth.ts.",
+      ].join("\n");
+      const quotedFenced = makeFreshSoloProjection({
+        suffix: "quoted-fenced",
+        text: quotedFencedText,
+      });
+      harness.setProjection(quotedFenced.projection);
+      resetReadCounts();
+      yield* service.start({ threadId: quotedFenced.threadId, runId: quotedFenced.runId });
+      const quotedFencedSent = harness.startTurn.mock.calls.at(-1)![0].message.text;
+      // Server injects genuine context AND preserves user's quoted block verbatim
+      expect(quotedFencedSent.match(/<preinjected_workspace_context /g)).toHaveLength(2);
+      expect(quotedFencedSent).toContain("```xml\n" + copiedRealWorkspaceBlock + "\n```");
+      expect(quotedFencedSent.endsWith(quotedFencedText)).toBe(true);
+      expect(readCount(agentsPath)).toBe(0);
+      const quotedFencedLessonRead = yield* callLessonRead({
+        callerThreadId: quotedFenced.threadId,
+        activeProviderThreadId: quotedFenced.providerThreadId,
+        runs: [
+          {
+            ...run1,
+            id: quotedFenced.runId,
+            threadId: quotedFenced.threadId,
+            providerThreadId: quotedFenced.providerThreadId,
+          },
+        ],
+      });
+      expect(quotedFencedLessonRead.deduplicated).toBe(true);
+
+      // Bare XML copy in user text also receives genuine fresh injection and preserves user text verbatim
+      const quotedBareText = [
+        "Investigate why this bare block appeared in logs:",
+        copiedRealWorkspaceBlock,
+        "Summarize the auth rule.",
+      ].join("\n");
+      const quotedBare = makeFreshSoloProjection({
+        suffix: "quoted-bare",
+        text: quotedBareText,
+      });
+      harness.setProjection(quotedBare.projection);
+      resetReadCounts();
+      yield* service.start({ threadId: quotedBare.threadId, runId: quotedBare.runId });
+      const quotedBareSent = harness.startTurn.mock.calls.at(-1)![0].message.text;
+      expect(quotedBareSent.match(/<preinjected_workspace_context /g)).toHaveLength(2);
+      expect(quotedBareSent.endsWith(quotedBareText)).toBe(true);
+      expect(readCount(agentsPath)).toBe(0);
+
+      // Native opt-out with exact copied real lesson block + stale pending delegated seed must NOT inject or seed dedup
+      const nativeQuotedHarness = makeLocalCommandHarness({
+        text: quotedBareText,
+        fileSystem: countingFs,
+        path,
+        workspaceRoot: root,
+        worktreesDir: path.join(stateDir, "worktrees"),
+        stateDir,
+        serverSettings: {
+          adaptiveExecution: { executionMode: "native" },
+        },
+      });
+      const nativeQuotedBase = nativeQuotedHarness.projection();
+      const nativeQuotedRun = {
+        ...nativeQuotedBase.runs[0]!,
+        workspacePreparation: { type: "root" as const, root },
+        lessonRootBinding: { projectId: nativeQuotedBase.thread.projectId, root },
+      };
+      nativeQuotedHarness.setProjection({
+        ...nativeQuotedBase,
+        runs: [nativeQuotedRun],
+        messages: [{ ...nativeQuotedBase.messages[0]!, teamSlot: null }],
+        providerThreads: nativeQuotedBase.providerThreads.map((pt) => ({
+          ...pt,
+          nativeThreadRef: null,
+          status: "not_loaded" as const,
+        })),
+      });
+      // Plant a pending delegated lesson seed on disk to prove solo skips delegated pending-seed fallback
+      yield* persistPendingPreinjectedLessonSeed(nativeQuotedBase.thread.id, nativeQuotedRun.id, {
+        canonicalRoot: root,
+        signature: "planted-delegated-sig",
+        role: undefined,
+        lessonCount: 2,
+        truncated: false,
+        block: copiedRealWorkspaceBlock,
+      });
+      const nativeQuotedRegistry = Layer.mock(ProjectStore.ProjectStoreV2)({
+        list: () =>
+          Effect.succeed([
+            {
+              projectId: nativeQuotedBase.thread.projectId,
+              workspaceRoot: root,
+            } as ProjectStore.ProjectRow,
+          ]),
+        get: (id) =>
+          Effect.succeed(
+            id === nativeQuotedBase.thread.projectId
+              ? Option.some({
+                  projectId: nativeQuotedBase.thread.projectId,
+                  workspaceRoot: root,
+                } as ProjectStore.ProjectRow)
+              : Option.none(),
+          ),
+      });
+      const nativeQuotedStore = yield* WorkspaceRunState.pipe(
+        Effect.provide(WorkspaceRunState.layerTest()),
+      );
+      yield* nativeQuotedHarness.start.pipe(
+        Effect.provide(
+          Layer.mergeAll(nativeQuotedRegistry, Layer.succeed(WorkspaceRunState, nativeQuotedStore)),
+        ),
+      );
+      const nativeQuotedSent = nativeQuotedHarness.startTurn.mock.calls[0]![0].message.text;
+      expect(nativeQuotedSent).toBe(quotedBareText);
+      const nativeQuotedLessonRead = yield* callLessonRead({
+        store: nativeQuotedStore,
+        callerThreadId: nativeQuotedBase.thread.id,
+        activeProviderThreadId: nativeQuotedBase.providerThreads[0]!.id,
+        callerProjectId: nativeQuotedBase.thread.projectId,
+        runs: [nativeQuotedRun],
+      });
+      expect(nativeQuotedLessonRead.deduplicated).not.toBe(true);
+
+      // Tight budget (insufficient for workspace/lessons) with exact copied real lesson block must NOT false-seed dedup
+      const tightQuotedHarness = makeLocalCommandHarness({
+        text: quotedBareText,
+        fileSystem: countingFs,
+        path,
+        workspaceRoot: root,
+        worktreesDir: path.join(stateDir, "worktrees"),
+        stateDir,
+        serverSettings: {
+          adaptiveExecution: { executionMode: "auto" },
+          usageSaver: {
+            mode: "custom",
+            preserveVerificationQuality: true,
+            customBudget: { maxInputTokens: 100 },
+          },
+        },
+      });
+      const tightQuotedBase = tightQuotedHarness.projection();
+      const tightQuotedRun = {
+        ...tightQuotedBase.runs[0]!,
+        workspacePreparation: { type: "root" as const, root },
+        lessonRootBinding: { projectId: tightQuotedBase.thread.projectId, root },
+      };
+      tightQuotedHarness.setProjection({
+        ...tightQuotedBase,
+        runs: [tightQuotedRun],
+        messages: [{ ...tightQuotedBase.messages[0]!, teamSlot: null }],
+        providerThreads: tightQuotedBase.providerThreads.map((pt) => ({
+          ...pt,
+          nativeThreadRef: null,
+          status: "not_loaded" as const,
+        })),
+      });
+      const tightQuotedStore = yield* WorkspaceRunState.pipe(
+        Effect.provide(WorkspaceRunState.layerTest()),
+      );
+      const tightQuotedRegistry = Layer.mock(ProjectStore.ProjectStoreV2)({
+        list: () =>
+          Effect.succeed([
+            {
+              projectId: tightQuotedBase.thread.projectId,
+              workspaceRoot: root,
+            } as ProjectStore.ProjectRow,
+          ]),
+        get: (id) =>
+          Effect.succeed(
+            id === tightQuotedBase.thread.projectId
+              ? Option.some({
+                  projectId: tightQuotedBase.thread.projectId,
+                  workspaceRoot: root,
+                } as ProjectStore.ProjectRow)
+              : Option.none(),
+          ),
+      });
+      yield* tightQuotedHarness.start.pipe(
+        Effect.provide(
+          Layer.mergeAll(tightQuotedRegistry, Layer.succeed(WorkspaceRunState, tightQuotedStore)),
+        ),
+      );
+      const tightQuotedSent = tightQuotedHarness.startTurn.mock.calls[0]![0].message.text;
+      expect(tightQuotedSent).toBe(quotedBareText);
+      const tightQuotedLessonRead = yield* callLessonRead({
+        store: tightQuotedStore,
+        callerThreadId: tightQuotedBase.thread.id,
+        activeProviderThreadId: tightQuotedBase.providerThreads[0]!.id,
+        callerProjectId: tightQuotedBase.thread.projectId,
+        runs: [tightQuotedRun],
+      });
+      expect(tightQuotedLessonRead.deduplicated).not.toBe(true);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "solo-cache-e2e-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+);
+
+effectIt.effect(
+  "strips stale /prior and revoked-capability inline handoff blocks while preserving history, user text, budget, and accepted-only lesson seeding",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "solo-handoff-policy-" });
+      yield* fileSystem.writeFileString(
+        path.join(root, "AGENTS.md"),
+        "# Current Bound Rules\nAlways follow current workspace policy.\n",
+      );
+      yield* fileSystem.makeDirectory(path.join(root, ".agents"), { recursive: true });
+      yield* fileSystem.writeFileString(
+        path.join(root, ".agents", "lessons.md"),
+        "## 2026-04-01\n- [7777aaaa] Verify auth boundaries before shipping.\n",
+      );
+
+      // 1) Partial revocation (scratchpad disabled, checklist enabled): stale handoff with scratchpad + /prior cannot displace current state
+      const partialHarness = makeLocalCommandHarness({
+        text: "Fix auth validation in apps/server/src/auth.ts",
+        fileSystem,
+        path,
+        workspaceRoot: root,
+        stateDir,
+        hostEnvironmentXml:
+          '<host_environment os="win32" arch="x64">shell: powershell</host_environment>',
+        serverSettings: {
+          adaptiveExecution: {
+            executionMode: "auto",
+            capabilities: {
+              scratchpadPolicy: "disabled",
+              checklistPolicy: "enabled",
+              teamPolicy: "disabled",
+            },
+          },
+        },
+      });
+      const partialBase = partialHarness.projection();
+      const partialProjectId = partialBase.thread.projectId;
+      const partialRun = {
+        ...partialBase.runs[0]!,
+        workspacePreparation: { type: "root" as const, root },
+        lessonRootBinding: { projectId: partialProjectId, root },
+      };
+      const partialScope = yield* teamScratchpadScope(partialBase.thread.id);
+      yield* mutateTeamChecklist(partialScope, {
+        action: "add_item",
+        text: "Bound checklist item",
+        owner: "solo",
+        root,
+        files: ["apps/server/src/auth.ts"],
+      });
+      partialHarness.setProjection({
+        ...partialBase,
+        runs: [partialRun],
+        messages: [{ ...partialBase.messages[0]!, teamSlot: null }],
+        providerThreads: partialBase.providerThreads.map((pt) => ({
+          ...pt,
+          nativeThreadRef: null,
+          status: "not_loaded" as const,
+          contextUsage: {
+            usedTokens: 0,
+            maxTokens: 200_000,
+            updatedAt: partialBase.thread.createdAt,
+          },
+        })),
+        contextHandoffs: [
+          {
+            id: ContextHandoffId.make("solo-handoff-partial-revoked"),
+            transferId: null,
+            threadId: partialBase.thread.id,
+            targetRunId: partialRun.id,
+            fromProviderThreadIds: [],
+            toProviderThreadId: partialBase.providerThreads[0]!.id,
+            coveredRunOrdinals: { from: 1, to: 1 },
+            strategy: "full_thread_summary",
+            status: "ready",
+            summaryMessageId: null,
+            summaryText: [
+              "Earlier turn audited login endpoints.",
+              '<host_environment os="linux" arch="x64">shell: bash</host_environment>',
+              '<preinjected_workspace_context root="/prior">\n### AGENTS.md\nStale prior rules\n</preinjected_workspace_context>',
+              '<preinjected_team_state mode="augmented" capabilities="scratchpad,checklist,review">\nCurrent thread context:\n- Bound workspace: /prior\n\nScratchpad:\n- Revoked scratchpad entry\n</preinjected_team_state>',
+            ].join("\n\n"),
+            createdByProviderInstanceId: null,
+            createdAt: partialBase.thread.createdAt,
+            updatedAt: partialBase.thread.createdAt,
+          },
+        ],
+      });
+      const partialRegistry = Layer.mock(ProjectStore.ProjectStoreV2)({
+        list: () =>
+          Effect.succeed([
+            { projectId: partialProjectId, workspaceRoot: root } as ProjectStore.ProjectRow,
+          ]),
+        get: (id) =>
+          Effect.succeed(
+            id === partialProjectId
+              ? Option.some({
+                  projectId: partialProjectId,
+                  workspaceRoot: root,
+                } as ProjectStore.ProjectRow)
+              : Option.none(),
+          ),
+      });
+      yield* partialHarness.start.pipe(Effect.provide(partialRegistry));
+      const partialSent = partialHarness.startTurn.mock.calls[0]![0].message.text;
+      expect(partialSent).toContain("Earlier turn audited login endpoints.");
+      expect(partialSent).toContain("Fix auth validation in apps/server/src/auth.ts");
+      expect(partialSent).toContain('os="win32"');
+      expect(partialSent).not.toContain('os="linux"');
+      expect(partialSent).toContain(`<preinjected_workspace_context root="${root}">`);
+      expect(partialSent).toContain("# Current Bound Rules");
+      expect(partialSent).not.toContain("Stale prior rules");
+      expect(partialSent).toContain(`- Bound workspace: ${root}`);
+      expect(partialSent).toContain("Bound checklist item");
+      expect(partialSent).not.toContain("/prior");
+      expect(partialSent).not.toContain("Revoked scratchpad entry");
+      expect(partialSent).not.toMatch(/<preinjected_team_state[^>]*capabilities="[^"]*scratchpad/);
+      expect(partialSent.match(/<host_environment /g)).toHaveLength(1);
+      expect(partialSent.match(/<preinjected_workspace_context /g)).toHaveLength(1);
+      expect(partialSent.match(/<preinjected_team_state /g)).toHaveLength(1);
+
+      // 2) Full revocation / explicit Native opt-out: stale handoff blocks are stripped while preserving history and user text
+      const nativeHarness = makeLocalCommandHarness({
+        text: "Answer a quick question about apps/server/src/auth.ts",
+        fileSystem,
+        path,
+        workspaceRoot: root,
+        stateDir,
+        hostEnvironmentXml:
+          '<host_environment os="win32" arch="x64">shell: powershell</host_environment>',
+        serverSettings: {
+          adaptiveExecution: {
+            executionMode: "native",
+            capabilities: {
+              scratchpadPolicy: "disabled",
+              checklistPolicy: "disabled",
+              teamPolicy: "disabled",
+            },
+          },
+        },
+      });
+      const nativeBase = nativeHarness.projection();
+      const nativeRun = {
+        ...nativeBase.runs[0]!,
+        workspacePreparation: { type: "root" as const, root },
+        lessonRootBinding: { projectId: nativeBase.thread.projectId, root },
+      };
+      nativeHarness.setProjection({
+        ...nativeBase,
+        runs: [nativeRun],
+        messages: [{ ...nativeBase.messages[0]!, teamSlot: null }],
+        providerThreads: nativeBase.providerThreads.map((pt) => ({
+          ...pt,
+          nativeThreadRef: null,
+          status: "not_loaded" as const,
+          contextUsage: {
+            usedTokens: 0,
+            maxTokens: 200_000,
+            updatedAt: nativeBase.thread.createdAt,
+          },
+        })),
+        contextHandoffs: [
+          {
+            id: ContextHandoffId.make("solo-handoff-native-revoked"),
+            transferId: null,
+            threadId: nativeBase.thread.id,
+            targetRunId: nativeRun.id,
+            fromProviderThreadIds: [],
+            toProviderThreadId: nativeBase.providerThreads[0]!.id,
+            coveredRunOrdinals: { from: 1, to: 1 },
+            strategy: "full_thread_summary",
+            status: "ready",
+            summaryMessageId: null,
+            summaryText: [
+              "Prior native handoff note.",
+              '<host_environment os="linux" arch="x64">shell: bash</host_environment>',
+              '<preinjected_workspace_context root="/prior">\n### AGENTS.md\nStale prior rules\n</preinjected_workspace_context>',
+              '<preinjected_team_state mode="augmented" capabilities="scratchpad,checklist">\nCurrent thread context:\n- Bound workspace: /prior\n</preinjected_team_state>',
+            ].join("\n\n"),
+            createdByProviderInstanceId: null,
+            createdAt: nativeBase.thread.createdAt,
+            updatedAt: nativeBase.thread.createdAt,
+          },
+        ],
+      });
+      yield* nativeHarness.start.pipe(Effect.provide(partialRegistry));
+      const nativeSent = nativeHarness.startTurn.mock.calls[0]![0].message.text;
+      expect(nativeSent).toContain("Prior native handoff note.");
+      expect(nativeSent).toContain("Answer a quick question about apps/server/src/auth.ts");
+      expect(nativeSent).toContain('os="win32"');
+      expect(nativeSent).not.toContain('os="linux"');
+      expect(nativeSent).not.toContain("<preinjected_workspace_context");
+      expect(nativeSent).not.toContain("<preinjected_team_state");
+      expect(nativeSent).not.toContain("/prior");
+      expect(nativeSent.match(/<host_environment /g)).toHaveLength(1);
+
+      // 3) Tight budget: unbudgeted stale inline workspace/team-state blocks do not bypass budget even when root matches
+      const budgetHarness = makeLocalCommandHarness({
+        text: "Continue tightening auth checks in apps/server/src/auth.ts",
+        fileSystem,
+        path,
+        workspaceRoot: root,
+        stateDir,
+        hostEnvironmentXml:
+          '<host_environment os="win32" arch="x64">shell: powershell</host_environment>',
+        serverSettings: {
+          adaptiveExecution: {
+            executionMode: "auto",
+            capabilities: {
+              scratchpadPolicy: "disabled",
+              checklistPolicy: "enabled",
+              teamPolicy: "disabled",
+            },
+          },
+          usageSaver: {
+            mode: "custom",
+            preserveVerificationQuality: true,
+            customBudget: { maxInputTokens: 100 },
+          },
+        },
+      });
+      const budgetBase = budgetHarness.projection();
+      const budgetRun = {
+        ...budgetBase.runs[0]!,
+        workspacePreparation: { type: "root" as const, root },
+        lessonRootBinding: { projectId: budgetBase.thread.projectId, root },
+      };
+      budgetHarness.setProjection({
+        ...budgetBase,
+        runs: [budgetRun],
+        messages: [{ ...budgetBase.messages[0]!, teamSlot: null }],
+        providerThreads: budgetBase.providerThreads.map((pt) => ({
+          ...pt,
+          nativeThreadRef: null,
+          status: "not_loaded" as const,
+          contextUsage: {
+            usedTokens: 0,
+            maxTokens: 200_000,
+            updatedAt: budgetBase.thread.createdAt,
+          },
+        })),
+        contextHandoffs: [
+          {
+            id: ContextHandoffId.make("solo-handoff-tight-budget"),
+            transferId: null,
+            threadId: budgetBase.thread.id,
+            targetRunId: budgetRun.id,
+            fromProviderThreadIds: [],
+            toProviderThreadId: budgetBase.providerThreads[0]!.id,
+            coveredRunOrdinals: { from: 1, to: 1 },
+            strategy: "full_thread_summary",
+            status: "ready",
+            summaryMessageId: null,
+            summaryText: [
+              "Tight budget history line.",
+              `<preinjected_workspace_context root="${root}">\n### AGENTS.md\nStale unbudgeted workspace copy\n</preinjected_workspace_context>`,
+              `<preinjected_team_state mode="augmented" capabilities="checklist">\nCurrent thread context:\n- Bound workspace: ${root}\n</preinjected_team_state>`,
+            ].join("\n\n"),
+            createdByProviderInstanceId: null,
+            createdAt: budgetBase.thread.createdAt,
+            updatedAt: budgetBase.thread.createdAt,
+          },
+        ],
+      });
+      yield* budgetHarness.start.pipe(Effect.provide(partialRegistry));
+      const budgetSent = budgetHarness.startTurn.mock.calls[0]![0].message.text;
+      expect(budgetSent).toContain("Tight budget history line.");
+      expect(budgetSent).toContain("Continue tightening auth checks in apps/server/src/auth.ts");
+      expect(budgetSent).not.toContain("Stale unbudgeted workspace copy");
+      expect(budgetSent).not.toContain("<preinjected_workspace_context");
+      expect(budgetSent).not.toContain("<preinjected_team_state");
+
+      // 4) CRLF + unrelated paragraph spacing, associated generated guidance, malformed/quoted/fenced examples,
+      //    and durable persisted summaryText + delivery receipt preservation
+      const boundaryHarness = makeLocalCommandHarness({
+        text: "Continue fixing auth validation in apps/server/src/auth.ts",
+        fileSystem,
+        path,
+        workspaceRoot: root,
+        stateDir,
+        hostEnvironmentXml:
+          '<host_environment os="win32" arch="x64">\nshell: powershell\n</host_environment>',
+        serverSettings: {
+          adaptiveExecution: {
+            executionMode: "auto",
+            capabilities: {
+              scratchpadPolicy: "disabled",
+              checklistPolicy: "enabled",
+              teamPolicy: "disabled",
+            },
+          },
+        },
+      });
+      const boundaryBase = boundaryHarness.projection();
+      const boundaryRun = {
+        ...boundaryBase.runs[0]!,
+        workspacePreparation: { type: "root" as const, root },
+        lessonRootBinding: { projectId: boundaryBase.thread.projectId, root },
+      };
+      const crlfLegacySummary = [
+        "Paragraph A.",
+        "",
+        "",
+        'Paragraph B with inline `<preinjected_team_state mode="augmented" />` mention.',
+        "",
+        HOST_ENVIRONMENT_GUIDANCE,
+        "",
+        '<host_environment os="linux" arch="x64">',
+        "shell: bash",
+        "</host_environment>",
+        "",
+        PREINJECTED_ROOT_CONTEXT_GUIDANCE,
+        "",
+        '<preinjected_workspace_context root="/prior" />',
+        "",
+        "Decision between self-closing and paired workspace blocks.",
+        "",
+        '<preinjected_workspace_context root="/prior">',
+        "### AGENTS.md",
+        "Stale CRLF workspace block",
+        "</preinjected_workspace_context>",
+        "",
+        PREINJECTED_TEAM_GUIDANCE.standard,
+        "",
+        '<preinjected_team_state checklist="empty" scratchpad="empty" />',
+        "",
+        "Decision between self-closing and paired team blocks.",
+        "",
+        '<preinjected_team_state mode="augmented" capabilities="scratchpad,checklist">',
+        "Current thread context:",
+        "- Bound workspace: /prior",
+        "</preinjected_team_state>",
+        "",
+        "```xml",
+        '<preinjected_workspace_context root="/fenced">',
+        "Fenced workspace example",
+        "</preinjected_workspace_context>",
+        '<preinjected_team_state mode="augmented" capabilities="scratchpad">',
+        "Fenced team example",
+        "</preinjected_team_state>",
+        '<host_environment os="linux" arch="x64">fenced host example</host_environment>',
+        "```",
+        "",
+        '<preinjected_workspace_context root="/unclosed">',
+        "Malformed unclosed example stays intact.",
+      ].join("\r\n");
+      const boundaryNativeThreadId = "native-boundary-1";
+      boundaryHarness.setProjection({
+        ...boundaryBase,
+        runs: [boundaryRun],
+        messages: [{ ...boundaryBase.messages[0]!, teamSlot: null }],
+        providerThreads: boundaryBase.providerThreads.map((pt) => ({
+          ...pt,
+          nativeThreadRef: {
+            driver: pt.driver,
+            nativeId: boundaryNativeThreadId,
+            strength: "strong" as const,
+          },
+          status: "not_loaded" as const,
+          contextUsage: {
+            usedTokens: 0,
+            maxTokens: 200_000,
+            updatedAt: boundaryBase.thread.createdAt,
+          },
+        })),
+        contextHandoffs: [
+          {
+            id: ContextHandoffId.make("solo-handoff-crlf-boundaries"),
+            transferId: null,
+            threadId: boundaryBase.thread.id,
+            targetRunId: boundaryRun.id,
+            fromProviderThreadIds: [],
+            toProviderThreadId: boundaryBase.providerThreads[0]!.id,
+            coveredRunOrdinals: { from: 1, to: 1 },
+            strategy: "full_thread_summary",
+            status: "ready",
+            summaryMessageId: null,
+            summaryText: crlfLegacySummary,
+            createdByProviderInstanceId: null,
+            createdAt: boundaryBase.thread.createdAt,
+            updatedAt: boundaryBase.thread.createdAt,
+          },
+          {
+            id: ContextHandoffId.make("solo-handoff-already-delivered"),
+            transferId: null,
+            threadId: boundaryBase.thread.id,
+            targetRunId: boundaryRun.id,
+            fromProviderThreadIds: [],
+            toProviderThreadId: boundaryBase.providerThreads[0]!.id,
+            coveredRunOrdinals: { from: 1, to: 1 },
+            strategy: "full_thread_summary",
+            status: "ready",
+            summaryMessageId: null,
+            summaryText: "Already delivered handoff must not resend.",
+            delivery: {
+              nativeThreadId: boundaryNativeThreadId,
+              status: "inline",
+              itemIds: [],
+            },
+            createdByProviderInstanceId: null,
+            createdAt: boundaryBase.thread.createdAt,
+            updatedAt: boundaryBase.thread.createdAt,
+          },
+        ],
+      });
+      yield* boundaryHarness.start.pipe(Effect.provide(partialRegistry));
+      const boundarySent = boundaryHarness.startTurn.mock.calls[0]![0].message.text;
+      // Unrelated CRLF triple-newline paragraph spacing is preserved verbatim
+      expect(boundarySent).toContain(
+        'Paragraph A.\r\n\r\n\r\nParagraph B with inline `<preinjected_team_state mode="augmented" />` mention.',
+      );
+      // Intervening prose between self-closing and paired blocks is preserved
+      expect(boundarySent).toContain("Decision between self-closing and paired workspace blocks.");
+      expect(boundarySent).toContain("Decision between self-closing and paired team blocks.");
+      // Fenced XML examples and malformed unclosed blocks are preserved
+      expect(boundarySent).toContain("Fenced workspace example");
+      expect(boundarySent).toContain("Fenced team example");
+      expect(boundarySent).toContain("fenced host example");
+      expect(boundarySent).toContain('<preinjected_workspace_context root="/unclosed">');
+      expect(boundarySent).toContain("Malformed unclosed example stays intact.");
+      // Stale standalone blocks and their directly associated generated guidance are stripped
+      expect(boundarySent).not.toContain("Stale CRLF workspace block");
+      expect(boundarySent).not.toContain("/prior");
+      expect(boundarySent).not.toContain(PREINJECTED_TEAM_GUIDANCE.standard);
+      expect(boundarySent).not.toContain("Already delivered handoff must not resend.");
+      expect(countOccurrences(boundarySent, HOST_ENVIRONMENT_GUIDANCE)).toBe(1);
+      expect(countOccurrences(boundarySent, PREINJECTED_ROOT_CONTEXT_GUIDANCE)).toBe(1);
+      // Durable handoff history keeps original summaryText and records inline delivery receipt
+      const persistedHandoffEvents = boundaryHarness.events.filter(
+        (event) =>
+          event.type === "context-handoff.updated" &&
+          event.payload.id === ContextHandoffId.make("solo-handoff-crlf-boundaries"),
+      );
+      expect(persistedHandoffEvents.length).toBeGreaterThanOrEqual(1);
+      const latestPersisted = persistedHandoffEvents.at(-1)!;
+      if (latestPersisted.type === "context-handoff.updated") {
+        expect(latestPersisted.payload.summaryText).toBe(crlfLegacySummary);
+        expect(latestPersisted.payload.delivery?.nativeThreadId).toBe(boundaryNativeThreadId);
+        expect(latestPersisted.payload.delivery?.status).toBe("inline");
+      }
+
+      // 5) Structured history messages containing literal user markup are never rewritten
+      const structuredHarness = makeLocalCommandHarness({
+        text: "Continue fixing auth validation in apps/server/src/auth.ts",
+        fileSystem,
+        path,
+        workspaceRoot: root,
+        stateDir,
+        hostEnvironmentXml:
+          '<host_environment os="win32" arch="x64">shell: powershell</host_environment>',
+        serverSettings: {
+          adaptiveExecution: {
+            executionMode: "native",
+            capabilities: {
+              scratchpadPolicy: "disabled",
+              checklistPolicy: "disabled",
+              teamPolicy: "disabled",
+            },
+          },
+        },
+      });
+      const structuredBase = structuredHarness.projection();
+      const structuredRun = {
+        ...structuredBase.runs[0]!,
+        workspacePreparation: { type: "root" as const, root },
+        lessonRootBinding: { projectId: structuredBase.thread.projectId, root },
+      };
+      const userLiteralMarkup = [
+        "User quoted an example from a bug report:",
+        "",
+        '<preinjected_workspace_context root="/prior">',
+        "### AGENTS.md",
+        "Literal user-pasted workspace block",
+        "</preinjected_workspace_context>",
+        "",
+        '<preinjected_team_state mode="augmented" capabilities="scratchpad">',
+        "Literal user-pasted team block",
+        "</preinjected_team_state>",
+      ].join("\n");
+      structuredHarness.setProjection({
+        ...structuredBase,
+        runs: [structuredRun],
+        messages: [{ ...structuredBase.messages[0]!, teamSlot: null }],
+        providerThreads: structuredBase.providerThreads.map((pt) => ({
+          ...pt,
+          nativeThreadRef: null,
+          status: "not_loaded" as const,
+          contextUsage: {
+            usedTokens: 0,
+            maxTokens: 200_000,
+            updatedAt: structuredBase.thread.createdAt,
+          },
+        })),
+        contextHandoffs: [
+          {
+            id: ContextHandoffId.make("solo-handoff-structured-user-markup"),
+            transferId: null,
+            threadId: structuredBase.thread.id,
+            targetRunId: structuredRun.id,
+            fromProviderThreadIds: [],
+            toProviderThreadId: structuredBase.providerThreads[0]!.id,
+            coveredRunOrdinals: { from: 1, to: 1 },
+            strategy: "full_thread_summary",
+            status: "ready",
+            summaryMessageId: null,
+            summaryText: "Unused legacy summary when structured history exists.",
+            history: {
+              coverage: "From thread structured, runs 1-1.",
+              messages: [
+                {
+                  role: "user",
+                  text: userLiteralMarkup,
+                  threadId: structuredBase.thread.id,
+                  runId: null,
+                  itemId: TurnItemId.make("item-structured-user-markup"),
+                  providerThreadId: null,
+                  status: "completed",
+                  kind: "user_message",
+                },
+              ],
+              omittedItems: 0,
+              omittedItemIds: [],
+            },
+            createdByProviderInstanceId: null,
+            createdAt: structuredBase.thread.createdAt,
+            updatedAt: structuredBase.thread.createdAt,
+          },
+        ],
+      });
+      yield* structuredHarness.start.pipe(Effect.provide(partialRegistry));
+      const structuredSent = structuredHarness.startTurn.mock.calls[0]![0].message.text;
+      expect(structuredSent).toContain("Literal user-pasted workspace block");
+      expect(structuredSent).toContain("Literal user-pasted team block");
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "solo-handoff-reconcile-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+);
+
+effectIt.effect(
+  "ProviderPromptDelivery settles handoff and direct delivery wrappers once across refused, uncertain, and deferred claimed adapters",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const serverConfig = yield* ServerConfig.ServerConfig;
+      const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-delivery-receipt-" });
+      yield* fileSystem.writeFileString(path.join(root, "AGENTS.md"), "# Guide\nRun tests.");
+
+      const makeHandoffReadyHarness = (
+        stateDir: string,
+        idSuffix: string,
+        adaptiveMode: "augmented" | "auto" = "augmented",
+      ) => {
+        const harness = makeLocalCommandHarness({
+          text: "1. Update module.\n2. Run check.\n3. Confirm result.",
+          fileSystem,
+          path,
+          workspaceRoot: root,
+          stateDir,
+          turnStartHistory: [],
+          serverSettings: {
+            adaptiveExecution: {
+              ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+              executionMode: adaptiveMode,
+              capabilities: {
+                ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS.capabilities,
+                scratchpadPolicy: "auto",
+                checklistPolicy: "auto",
+                teamPolicy: "disabled",
+              },
+            },
+          },
+        });
+        const base = harness.projection();
+        const run = {
+          ...base.runs[0]!,
+          workspacePreparation: { type: "root" as const, root },
+          lessonRootBinding: { projectId: base.thread.projectId, root },
+        };
+        harness.setProjection({
+          ...base,
+          runs: [run],
+          messages: [{ ...base.messages[0]!, teamSlot: null }],
+          providerThreads: base.providerThreads.map((pt) => ({
+            ...pt,
+            nativeThreadRef: {
+              driver: pt.driver,
+              nativeId: `native-receipt-${idSuffix}`,
+              strength: "strong" as const,
+            },
+            status: "idle" as const,
+          })),
+          contextHandoffs: [
+            {
+              id: ContextHandoffId.make(`handoff-receipt-${idSuffix}`),
+              transferId: null,
+              threadId: base.thread.id,
+              targetRunId: run.id,
+              fromProviderThreadIds: [],
+              toProviderThreadId: base.providerThreads[0]!.id,
+              coveredRunOrdinals: { from: 1, to: 1 },
+              strategy: "full_thread_summary",
+              status: "ready",
+              summaryMessageId: null,
+              summaryText: "Prior context to carry forward.",
+              createdByProviderInstanceId: null,
+              createdAt: base.thread.createdAt,
+              updatedAt: base.thread.createdAt,
+            },
+          ],
+        });
+        return harness;
+      };
+
+      const readScratchpadAt = (
+        targetStateDir: string,
+        harness: ReturnType<typeof makeLocalCommandHarness>,
+      ) =>
+        readTeamScratchpad(harness.projection().thread.id).pipe(
+          Effect.provideService(ServerConfig.ServerConfig, {
+            ...serverConfig,
+            stateDir: targetStateDir,
+          }),
+          Effect.provideService(ThreadManagementService.ThreadManagementService, {
+            getThreadShell: () =>
+              Effect.succeed({ ...harness.projection().thread, deletedAt: null }),
+          } as never),
+        );
+
+      // 1) Handoff wrapper: claimed resolved refusal ("unsent") restores handoffs and skips adaptive commit; retry commits once
+      const refusedStateDir = path.join(serverConfig.stateDir, "refused-handoff");
+      yield* fileSystem.makeDirectory(refusedStateDir, { recursive: true });
+      const refusedHarness = makeHandoffReadyHarness(refusedStateDir, "refused");
+      refusedHarness.startTurn.mockImplementation(() =>
+        Effect.gen(function* () {
+          const delivery = yield* ProviderAdapter.ProviderPromptDelivery;
+          expect(delivery).toBeDefined();
+          const settle = delivery!.claim();
+          const secondClaim = delivery!.claim();
+          // Second claim must be a strict no-op and never override the first claim
+          yield* secondClaim("accepted");
+          yield* settle("unsent");
+        }),
+      );
+      yield* refusedHarness.start;
+      const refusedHandoff = refusedHarness.projection().contextHandoffs[0]!;
+      expect(refusedHandoff.delivery).toBeUndefined();
+      const scratchpadAfterRefused = yield* readScratchpadAt(refusedStateDir, refusedHarness);
+      expect(scratchpadAfterRefused.adaptiveDecision).toBeUndefined();
+
+      // Accepted retry on same stateDir commits adaptive decision and marks handoff inline once
+      const retryHarness = makeHandoffReadyHarness(refusedStateDir, "refused");
+      retryHarness.startTurn.mockImplementation(() =>
+        Effect.gen(function* () {
+          const delivery = yield* ProviderAdapter.ProviderPromptDelivery;
+          expect(delivery).toBeDefined();
+          const settle = delivery!.claim();
+          yield* settle("accepted");
+          // Duplicate settle call is a no-op
+          yield* settle("unsent");
+        }),
+      );
+      yield* retryHarness.start;
+      expect(retryHarness.projection().contextHandoffs[0]!.delivery?.status).toBe("inline");
+      const scratchpadAfterAccepted = yield* readScratchpadAt(refusedStateDir, retryHarness);
+      expect(scratchpadAfterAccepted.adaptiveDecision?.resolvedMode).toBe("augmented");
+
+      // 2) Handoff wrapper: claimed uncertain delivery skips acceptance AND preserves pending recovery marker
+      const uncertainStateDir = path.join(serverConfig.stateDir, "uncertain-handoff");
+      yield* fileSystem.makeDirectory(uncertainStateDir, { recursive: true });
+      const uncertainHarness = makeHandoffReadyHarness(uncertainStateDir, "uncertain");
+      uncertainHarness.startTurn.mockImplementation(() =>
+        Effect.gen(function* () {
+          const delivery = yield* ProviderAdapter.ProviderPromptDelivery;
+          expect(delivery).toBeDefined();
+          const settle = delivery!.claim();
+          yield* settle("uncertain");
+          return yield* new ProviderAdapter.ProviderAdapterTurnStartError({
+            driver: ProviderDriverKind.make("codex"),
+            threadId: uncertainHarness.projection().thread.id,
+            providerThreadId: uncertainHarness.projection().providerThreads[0]!.id,
+            runId: uncertainHarness.projection().runs[0]!.id,
+            cause: new Error("gateway timeout"),
+          });
+        }),
+      );
+      yield* uncertainHarness.start.pipe(Effect.ignore);
+      expect(uncertainHarness.projection().contextHandoffs[0]!.delivery?.status).toBe("pending");
+      const scratchpadAfterUncertain = yield* readScratchpadAt(uncertainStateDir, uncertainHarness);
+      expect(scratchpadAfterUncertain.adaptiveDecision).toBeUndefined();
+
+      // 3) Handoff wrapper: claimed deferred adapter returns without waiting; commits only when settled later
+      const deferredStateDir = path.join(serverConfig.stateDir, "deferred-handoff");
+      yield* fileSystem.makeDirectory(deferredStateDir, { recursive: true });
+      const deferredHarness = makeHandoffReadyHarness(deferredStateDir, "deferred");
+      let deferredSettle: ProviderAdapter.ProviderPromptDeliverySettle | undefined;
+      deferredHarness.startTurn.mockImplementation(() =>
+        Effect.gen(function* () {
+          const delivery = yield* ProviderAdapter.ProviderPromptDelivery;
+          expect(delivery).toBeDefined();
+          deferredSettle = delivery!.claim();
+        }),
+      );
+      yield* deferredHarness.start;
+      expect(deferredSettle).toBeDefined();
+      expect(deferredHarness.projection().contextHandoffs[0]!.delivery?.status).toBe("pending");
+      const scratchpadBeforeDeferredSettle = yield* readScratchpadAt(
+        deferredStateDir,
+        deferredHarness,
+      );
+      expect(scratchpadBeforeDeferredSettle.adaptiveDecision).toBeUndefined();
+
+      yield* deferredSettle!("accepted");
+      expect(deferredHarness.projection().contextHandoffs[0]!.delivery?.status).toBe("inline");
+      const scratchpadAfterDeferredSettle = yield* readScratchpadAt(
+        deferredStateDir,
+        deferredHarness,
+      );
+      expect(scratchpadAfterDeferredSettle.adaptiveDecision?.resolvedMode).toBe("augmented");
+
+      // 4) Direct wrapper (warm native session, no handoffs/notes): claimed unsent skips commit; deferred settles once
+      const directStateDir = path.join(serverConfig.stateDir, "direct-receipt");
+      yield* fileSystem.makeDirectory(directStateDir, { recursive: true });
+      const makeDirectWarmHarness = () => {
+        const harness = makeLocalCommandHarness({
+          text: "1. Add a file.\n2. Fix the title.\n3. Test it.",
+          fileSystem,
+          path,
+          workspaceRoot: root,
+          stateDir: directStateDir,
+          turnStartHistory: [],
+          serverSettings: {
+            adaptiveExecution: {
+              ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+              executionMode: "augmented",
+              capabilities: {
+                ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS.capabilities,
+                scratchpadPolicy: "auto",
+                checklistPolicy: "auto",
+                teamPolicy: "disabled",
+              },
+            },
+          },
+        });
+        const base = harness.projection();
+        const prevRunId = RunId.make("run-direct-prev");
+        const prevAttemptId = RunAttemptId.make("attempt-direct-prev");
+        const prevTurnId = ProviderTurnId.make("turn-direct-prev");
+        const pt = base.providerThreads[0]!;
+        harness.setProjection({
+          ...base,
+          runs: [
+            {
+              ...base.runs[0]!,
+              id: prevRunId,
+              ordinal: 1,
+              activeAttemptId: prevAttemptId,
+              status: "completed",
+              completedAt: base.thread.createdAt,
+            },
+            { ...base.runs[0]!, ordinal: 2 },
+          ],
+          attempts: [
+            {
+              ...base.attempts[0]!,
+              id: prevAttemptId,
+              runId: prevRunId,
+              providerTurnId: prevTurnId,
+              nativeThreadId: "native-direct-warm",
+              status: "completed",
+              completedAt: base.thread.createdAt,
+            },
+            base.attempts[0]!,
+          ],
+          providerThreads: [
+            {
+              ...pt,
+              nativeThreadRef: {
+                driver: pt.driver,
+                nativeId: "native-direct-warm",
+                strength: "strong" as const,
+              },
+              status: "idle" as const,
+            },
+          ],
+          providerTurns: [
+            {
+              id: prevTurnId,
+              providerThreadId: pt.id,
+              nodeId: base.nodes[0]!.id,
+              runAttemptId: prevAttemptId,
+              ordinal: 1,
+              nativeTurnRef: null,
+              status: "completed",
+              startedAt: base.thread.createdAt,
+              completedAt: base.thread.createdAt,
+            },
+          ],
+          messages: [
+            {
+              ...base.messages[0]!,
+              id: MessageId.make("msg-direct-prev"),
+              runId: prevRunId,
+              text: "Hello",
+              teamSlot: null,
+            },
+            { ...base.messages[0]!, teamSlot: null },
+          ],
+        });
+        return harness;
+      };
+
+      const directRefused = makeDirectWarmHarness();
+      directRefused.startTurn.mockImplementation(() =>
+        Effect.gen(function* () {
+          const delivery = yield* ProviderAdapter.ProviderPromptDelivery;
+          expect(delivery).toBeDefined();
+          yield* delivery!.claim()("unsent");
+        }),
+      );
+      yield* directRefused.start;
+      const directAfterRefused = yield* readScratchpadAt(directStateDir, directRefused);
+      expect(directAfterRefused.adaptiveDecision).toBeUndefined();
+
+      const directDeferred = makeDirectWarmHarness();
+      let directSettle: ProviderAdapter.ProviderPromptDeliverySettle | undefined;
+      directDeferred.startTurn.mockImplementation(() =>
+        Effect.gen(function* () {
+          const delivery = yield* ProviderAdapter.ProviderPromptDelivery;
+          expect(delivery).toBeDefined();
+          directSettle = delivery!.claim();
+        }),
+      );
+      yield* directDeferred.start;
+      const directBeforeSettle = yield* readScratchpadAt(directStateDir, directDeferred);
+      expect(directBeforeSettle.adaptiveDecision).toBeUndefined();
+
+      yield* directSettle!("accepted");
+      const directAfterSettle = yield* readScratchpadAt(directStateDir, directDeferred);
+      expect(directAfterSettle.adaptiveDecision?.resolvedMode).toBe("augmented");
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "delivery-receipt-wrappers-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+);
+
+it("unsentManualContinuationSource treats a marked unsent OpenCode2 provider turn as unsent while respecting accepted turns", () => {
+  const sourceRunId = RunId.make("run:manual-source");
+  const contRunId = RunId.make("run:manual-cont");
+  const unsentAttemptId = RunAttemptId.make("attempt:manual-unsent");
+  const acceptedAttemptId = RunAttemptId.make("attempt:manual-accepted");
+  const sourceRun = {
+    id: sourceRunId,
+    ordinal: 1,
+    status: "failed",
+    activeAttemptId: unsentAttemptId,
+  } as unknown as OrchestrationV2ThreadProjection["runs"][number];
+  const continuationRun = {
+    id: contRunId,
+    ordinal: 2,
+    status: "starting",
+    manualContinuationOfRunId: sourceRunId,
+  } as unknown as OrchestrationV2ThreadProjection["runs"][number];
+
+  const unsentTurn = ProviderAdapter.markPromptUnsent({
+    id: ProviderTurnId.make("turn:manual-unsent"),
+    providerThreadId: ProviderThreadId.make("pt:manual"),
+    nodeId: NodeId.make("node:manual"),
+    runAttemptId: unsentAttemptId,
+    nativeTurnRef: {
+      driver: ProviderDriverKind.make("opencode"),
+      nativeId: `msg_ec_turn_ses_manual:${unsentAttemptId}`,
+      strength: "weak" as const,
+    },
+    ordinal: 1,
+    status: "failed" as const,
+    startedAt: DateTime.makeUnsafe("2026-04-01T12:00:00.000Z"),
+    completedAt: DateTime.makeUnsafe("2026-04-01T12:00:01.000Z"),
+  });
+  const acceptedTurn = {
+    ...unsentTurn,
+    id: ProviderTurnId.make("turn:manual-accepted"),
+    runAttemptId: acceptedAttemptId,
+    nativeTurnRef: {
+      driver: ProviderDriverKind.make("opencode"),
+      nativeId: `msg_ec_turn_ses_manual:${acceptedAttemptId}`,
+      strength: "weak" as const,
+    },
+    status: "completed" as const,
+  };
+
+  expect(
+    unsentManualContinuationSource(continuationRun, {
+      runs: [sourceRun, continuationRun],
+      attempts: [
+        { id: unsentAttemptId, runId: sourceRunId, attemptOrdinal: 1, reason: "initial" } as never,
+      ],
+      providerTurns: [unsentTurn],
+    })?.id,
+  ).toBe(sourceRunId);
+
+  expect(
+    unsentManualContinuationSource(continuationRun, {
+      runs: [sourceRun, continuationRun],
+      attempts: [
+        { id: unsentAttemptId, runId: sourceRunId, attemptOrdinal: 1, reason: "initial" } as never,
+        {
+          id: acceptedAttemptId,
+          runId: sourceRunId,
+          attemptOrdinal: 2,
+          reason: "initial",
+        } as never,
+      ],
+      providerTurns: [unsentTurn, acceptedTurn],
+    }),
+  ).toBeUndefined();
+});
+
+effectIt.effect(
+  "reconciles pending structured handoffs transiently on inline and native injection while preserving durable payloads and excluding manual resume original",
+  () =>
+    Effect.gen(function* () {
+      const roster = "You are leading an agent team.\n\nTeammates:\n- coder\n\nUser request:";
+      const firstOriginal = "First team request.";
+      const firstWrapped = `${roster}\n\n${firstOriginal}`;
+      const quotedUntagged = `User pasted literally:\n${roster}\n\nKeep me.`;
+
+      const runStructuredCase = (mode: "inline" | "native" | "resume-only") =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({
+            prefix: `ec-struct-reconcile-${mode}-`,
+          });
+          const injectedHistories: Array<ProviderAdapter.ProviderAdapterV2HistoricalContext> = [];
+          const persistedHandoffs: Array<
+            OrchestrationV2ThreadProjection["contextHandoffs"][number]
+          > = [];
+          const harness = makeLocalCommandHarness({
+            text: mode === "resume-only" ? "" : "Current solo request.",
+            stateDir,
+            allowRecoveryHandoff: true,
+            ...(mode === "native"
+              ? {
+                  injectHistory: (history) =>
+                    Effect.sync(() => {
+                      injectedHistories.push(history);
+                      return true;
+                    }),
+                }
+              : {}),
+          });
+          const base = harness.projection();
+          const pt = base.providerThreads[0]!;
+          const now = base.thread.createdAt;
+          const run1Id = RunId.make(`run-struct-1-${mode}`);
+          const run2Id = RunId.make(`run-struct-2-${mode}`);
+          const attempt1Id = RunAttemptId.make(`att-struct-1-${mode}`);
+          const attempt2Id = RunAttemptId.make(`att-struct-2-${mode}`);
+          const msg1Id = MessageId.make(`msg-struct-1-${mode}`);
+          const msg2Id = MessageId.make(`msg-struct-2-${mode}`);
+          const item1Id = TurnItemId.make(`turn-item:user:${msg1Id}`);
+          const item2Id = TurnItemId.make(`turn-item:user:${msg2Id}`);
+          const handoffId = ContextHandoffId.make(`handoff-struct-${mode}`);
+
+          const msg1 = {
+            ...base.messages[0]!,
+            id: msg1Id,
+            runId: run1Id,
+            text: firstWrapped,
+            teamRequestText: firstOriginal,
+            teamSlot: "team1",
+          };
+          const msg2 = {
+            ...base.messages[0]!,
+            id: msg2Id,
+            runId: run2Id,
+            text: quotedUntagged,
+            teamSlot: null,
+          };
+          const currentMsg = {
+            ...base.messages[0]!,
+            text: mode === "resume-only" ? "" : "Current solo request.",
+            teamSlot: null,
+          };
+          const item1: OrchestrationV2TurnItem = {
+            id: item1Id,
+            threadId: base.thread.id,
+            runId: run1Id,
+            nodeId: base.nodes[0]!.id,
+            providerThreadId: pt.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "user_message",
+            messageId: msg1Id,
+            inputIntent: "turn_start",
+            text: firstWrapped,
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          };
+          const item2: OrchestrationV2TurnItem = {
+            ...item1,
+            id: item2Id,
+            runId: run2Id,
+            ordinal: 2,
+            messageId: msg2Id,
+            text: quotedUntagged,
+          };
+
+          const originalHistoryMessages =
+            mode === "resume-only"
+              ? [
+                  {
+                    role: "user" as const,
+                    text: firstWrapped,
+                    threadId: base.thread.id,
+                    runId: run1Id,
+                    itemId: item1Id,
+                    providerThreadId: pt.id,
+                    status: "completed",
+                    kind: "user_message",
+                  },
+                ]
+              : [
+                  {
+                    role: "user" as const,
+                    text: firstWrapped,
+                    threadId: base.thread.id,
+                    runId: run1Id,
+                    itemId: item1Id,
+                    providerThreadId: pt.id,
+                    status: "completed",
+                    kind: "user_message",
+                  },
+                  {
+                    role: "user" as const,
+                    text: quotedUntagged,
+                    threadId: base.thread.id,
+                    runId: run2Id,
+                    itemId: item2Id,
+                    providerThreadId: pt.id,
+                    status: "completed",
+                    kind: "user_message",
+                  },
+                ];
+
+          const persistedHandoff: OrchestrationV2ThreadProjection["contextHandoffs"][number] = {
+            id: handoffId,
+            transferId: null,
+            threadId: base.thread.id,
+            targetRunId: base.runs[0]!.id,
+            fromProviderThreadIds: [pt.id],
+            toProviderThreadId: pt.id,
+            coveredRunOrdinals: { from: 1, to: mode === "resume-only" ? 1 : 2 },
+            strategy: "delta_since_target_last_seen",
+            status: "ready",
+            summaryMessageId: null,
+            summaryText: firstWrapped,
+            history: {
+              messages: originalHistoryMessages,
+              coverage: `From thread ${base.thread.id}, runs 1-${mode === "resume-only" ? 1 : 2}.`,
+              omittedItems: 0,
+            },
+            createdByProviderInstanceId: base.runs[0]!.providerInstanceId,
+            createdAt: now,
+            updatedAt: now,
+          };
+
+          const unsentTurn1 = ProviderAdapter.markPromptUnsent({
+            id: ProviderTurnId.make(`pturn-struct-1-${mode}`),
+            providerThreadId: pt.id,
+            nodeId: base.nodes[0]!.id,
+            runAttemptId: attempt1Id,
+            nativeTurnRef: {
+              driver: ProviderDriverKind.make("opencode"),
+              nativeId: `msg_ec_turn_struct:${attempt1Id}`,
+              strength: "weak" as const,
+            },
+            ordinal: 1,
+            status: "failed" as const,
+            startedAt: now,
+            completedAt: now,
+          });
+
+          harness.setProjection({
+            ...base,
+            providerThreads: [
+              {
+                ...pt,
+                nativeThreadRef: {
+                  driver: pt.driver,
+                  nativeId: `native-struct-${mode}`,
+                  strength: "strong" as const,
+                },
+                status: "idle" as const,
+              },
+            ],
+            runs: [
+              {
+                ...base.runs[0]!,
+                id: run1Id,
+                ordinal: 1,
+                userMessageId: msg1Id,
+                activeAttemptId: attempt1Id,
+                status: mode === "resume-only" ? "interrupted" : "failed",
+                completedAt: now,
+              },
+              ...(mode === "resume-only"
+                ? []
+                : [
+                    {
+                      ...base.runs[0]!,
+                      id: run2Id,
+                      ordinal: 2,
+                      userMessageId: msg2Id,
+                      activeAttemptId: attempt2Id,
+                      status: "failed" as const,
+                      completedAt: now,
+                    },
+                  ]),
+              {
+                ...base.runs[0]!,
+                ordinal: mode === "resume-only" ? 2 : 3,
+                ...(mode === "resume-only" ? { manualContinuationOfRunId: run1Id } : {}),
+              },
+            ],
+            attempts: [
+              {
+                ...base.attempts[0]!,
+                id: attempt1Id,
+                runId: run1Id,
+                status: mode === "resume-only" ? "interrupted" : "failed",
+                completedAt: now,
+              },
+              ...(mode === "resume-only"
+                ? []
+                : [
+                    {
+                      ...base.attempts[0]!,
+                      id: attempt2Id,
+                      runId: run2Id,
+                      status: "failed" as const,
+                      completedAt: now,
+                    },
+                  ]),
+              base.attempts[0]!,
+            ],
+            providerTurns: [unsentTurn1],
+            messages: mode === "resume-only" ? [msg1, currentMsg] : [msg1, msg2, currentMsg],
+            turnItems: mode === "resume-only" ? [item1] : [item1, item2],
+            contextHandoffs: [persistedHandoff],
+          });
+
+          yield* harness.start;
+          for (const event of harness.events) {
+            if (event.type === "context-handoff.updated") {
+              persistedHandoffs.push(event.payload);
+            }
+          }
+          return {
+            startedText: harness.startTurn.mock.calls[0]?.[0]?.message.text ?? "",
+            injectedHistories,
+            persistedHandoffs,
+            firstWrapped,
+            firstOriginal,
+            quotedUntagged,
+            handoffId,
+          };
+        });
+
+      const inlineRes = yield* runStructuredCase("inline");
+      expect(inlineRes.startedText).toContain(inlineRes.firstOriginal);
+      expect(inlineRes.startedText).toContain(inlineRes.quotedUntagged);
+      // Only the untagged literal user quote remains; server-wrapped roster on msg1 was stripped
+      expect(inlineRes.startedText.split("You are leading an agent team.").length - 1).toBe(1);
+      // Durable handoff history preserved verbatim on persist
+      const inlinePersisted = inlineRes.persistedHandoffs.find(
+        (h) => h.id === inlineRes.handoffId && h.delivery?.status === "inline",
+      );
+      expect(inlinePersisted?.history?.messages[0]?.text).toBe(inlineRes.firstWrapped);
+
+      const nativeRes = yield* runStructuredCase("native");
+      expect(nativeRes.injectedHistories.length).toBe(1);
+      expect(nativeRes.injectedHistories[0]?.messages[0]?.text).toBe(nativeRes.firstOriginal);
+      expect(nativeRes.injectedHistories[0]?.messages[1]?.text).toBe(nativeRes.quotedUntagged);
+      const nativePersisted = nativeRes.persistedHandoffs.find(
+        (h) => h.id === nativeRes.handoffId && h.delivery?.status === "injected",
+      );
+      expect(nativePersisted?.history?.messages[0]?.text).toBe(nativeRes.firstWrapped);
+
+      const resumeRes = yield* runStructuredCase("resume-only");
+      expect(resumeRes.startedText).not.toContain("You are leading an agent team.");
+      expect(resumeRes.startedText).not.toContain("Context handoff (");
+      expect(resumeRes.startedText.split(resumeRes.firstOriginal).length - 1).toBe(1);
+      const resumePersisted = resumeRes.persistedHandoffs.find(
+        (h) => h.id === resumeRes.handoffId && h.delivery?.status === "inline",
+      );
+      expect(resumePersisted?.history?.messages[0]?.text).toBe(resumeRes.firstWrapped);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "covers exact source item for a steered accepted empty manual resume while keeping distinct identical-text inputs, replaced sessions, and /compact-deferred switch attachments intact",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+
+      // 1) Accepted empty manual resume whose run was later steered still covers run1 (identical text in run2 remains missed)
+      const stateDir1 = yield* fs.makeTempDirectoryScoped({ prefix: "ec-steered-resume-cov-" });
+      const run1Id = RunId.make("run-cov-1");
+      const run2Id = RunId.make("run-cov-2-same-text");
+      const run3Id = RunId.make("run-cov-3-resume-steered");
+      const att1Id = RunAttemptId.make("att-cov-1");
+      const att2Id = RunAttemptId.make("att-cov-2");
+      const att3aId = RunAttemptId.make("att-cov-3a-empty-resume");
+      const att3bId = RunAttemptId.make("att-cov-3b-steer-restart");
+      const node3aId = NodeId.make("node-cov-3a");
+      const node3bId = NodeId.make("node-cov-3b");
+      const msg1Id = MessageId.make("msg-cov-1");
+      const msg2Id = MessageId.make("msg-cov-2-same-text");
+      const msg3EmptyId = MessageId.make("msg-cov-3-empty");
+      const msg3SteerId = MessageId.make("msg-cov-3-steer");
+      const identicalText = "Please inspect the shared file.";
+      const item1Id = TurnItemId.make(`turn-item:user:${msg1Id}`);
+      const item2Id = TurnItemId.make(`turn-item:user:${msg2Id}`);
+      const item3EmptyId = TurnItemId.make(`turn-item:user:${msg3EmptyId}`);
+      const historyItems1: Array<OrchestrationV2TurnItem> = [];
+      const harness1 = makeLocalCommandHarness({
+        text: "Follow-up request.",
+        stateDir: stateDir1,
+        allowRecoveryHandoff: true,
+        turnStartHistory: historyItems1,
+      });
+      const base1 = harness1.projection();
+      const pt1 = base1.providerThreads[0]!;
+      const now = base1.thread.createdAt;
+      const nativeId = "native-steered-resume-cov";
+      historyItems1.push(
+        {
+          id: item1Id,
+          threadId: base1.thread.id,
+          runId: run1Id,
+          nodeId: base1.runs[0]!.rootNodeId,
+          providerThreadId: pt1.id,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "completed",
+          title: null,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          type: "user_message",
+          messageId: msg1Id,
+          createdBy: "user",
+          creationSource: "web",
+          inputIntent: "turn_start",
+          text: identicalText,
+          attachments: [],
+        },
+        {
+          id: item2Id,
+          threadId: base1.thread.id,
+          runId: run2Id,
+          nodeId: base1.runs[0]!.rootNodeId,
+          providerThreadId: pt1.id,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 2,
+          status: "completed",
+          title: null,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          type: "user_message",
+          messageId: msg2Id,
+          createdBy: "user",
+          creationSource: "web",
+          inputIntent: "turn_start",
+          text: identicalText,
+          attachments: [],
+        },
+        {
+          id: item3EmptyId,
+          threadId: base1.thread.id,
+          runId: run3Id,
+          nodeId: node3aId,
+          providerThreadId: pt1.id,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 3,
+          status: "completed",
+          title: null,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          type: "user_message",
+          messageId: msg3EmptyId,
+          createdBy: "user",
+          creationSource: "web",
+          inputIntent: "turn_start",
+          text: "",
+          attachments: [],
+        },
+      );
+
+      harness1.setProjection({
+        ...base1,
+        providerThreads: [
+          {
+            ...pt1,
+            nativeThreadRef: { driver: pt1.driver, nativeId, strength: "strong" },
+            status: "idle",
+          },
+        ],
+        runs: [
+          {
+            ...base1.runs[0]!,
+            id: run1Id,
+            ordinal: 1,
+            userMessageId: msg1Id,
+            activeAttemptId: att1Id,
+            status: "interrupted",
+            completedAt: now,
+          },
+          {
+            ...base1.runs[0]!,
+            id: run2Id,
+            ordinal: 2,
+            userMessageId: msg2Id,
+            activeAttemptId: att2Id,
+            status: "failed",
+            completedAt: now,
+          },
+          {
+            ...base1.runs[0]!,
+            id: run3Id,
+            ordinal: 3,
+            // Subsequent steering restart replaced userMessageId and rootNodeId on run3!
+            userMessageId: msg3SteerId,
+            rootNodeId: node3bId,
+            activeAttemptId: att3bId,
+            manualContinuationOfRunId: run1Id,
+            status: "completed",
+            completedAt: now,
+          },
+          {
+            ...base1.runs[0]!,
+            ordinal: 4,
+          },
+        ],
+        attempts: [
+          {
+            ...base1.attempts[0]!,
+            id: att1Id,
+            runId: run1Id,
+            status: "interrupted",
+            completedAt: now,
+          },
+          {
+            ...base1.attempts[0]!,
+            id: att2Id,
+            runId: run2Id,
+            status: "failed",
+            completedAt: now,
+          },
+          {
+            ...base1.attempts[0]!,
+            id: att3aId,
+            runId: run3Id,
+            attemptOrdinal: 1,
+            rootNodeId: node3aId,
+            nativeThreadId: nativeId,
+            reason: "initial",
+            status: "superseded",
+            completedAt: now,
+          },
+          {
+            ...base1.attempts[0]!,
+            id: att3bId,
+            runId: run3Id,
+            attemptOrdinal: 2,
+            rootNodeId: node3bId,
+            nativeThreadId: nativeId,
+            reason: "steering_restart",
+            status: "completed",
+            completedAt: now,
+          },
+          base1.attempts[0]!,
+        ],
+        providerTurns: [
+          ProviderAdapter.markPromptUnsent({
+            id: ProviderTurnId.make("turn-cov-1"),
+            providerThreadId: pt1.id,
+            nodeId: base1.runs[0]!.rootNodeId!,
+            runAttemptId: att1Id,
+            nativeTurnRef: {
+              driver: ProviderDriverKind.make("opencode"),
+              nativeId: `msg_ec_turn_cov:${att1Id}`,
+              strength: "weak",
+            },
+            ordinal: 1,
+            status: "failed",
+            startedAt: now,
+            completedAt: now,
+          }),
+          ProviderAdapter.markPromptUnsent({
+            id: ProviderTurnId.make("turn-cov-2"),
+            providerThreadId: pt1.id,
+            nodeId: base1.runs[0]!.rootNodeId!,
+            runAttemptId: att2Id,
+            nativeTurnRef: {
+              driver: ProviderDriverKind.make("opencode"),
+              nativeId: `msg_ec_turn_cov:${att2Id}`,
+              strength: "weak",
+            },
+            ordinal: 2,
+            status: "failed",
+            startedAt: now,
+            completedAt: now,
+          }),
+          {
+            id: ProviderTurnId.make("turn-cov-3a"),
+            providerThreadId: pt1.id,
+            nodeId: node3aId,
+            runAttemptId: att3aId,
+            nativeTurnRef: {
+              driver: ProviderDriverKind.make("opencode"),
+              nativeId: `msg_ec_turn_cov:${att3aId}`,
+              strength: "weak",
+            },
+            ordinal: 3,
+            status: "interrupted",
+            startedAt: now,
+            completedAt: now,
+          },
+          {
+            id: ProviderTurnId.make("turn-cov-3b"),
+            providerThreadId: pt1.id,
+            nodeId: node3bId,
+            runAttemptId: att3bId,
+            nativeTurnRef: {
+              driver: ProviderDriverKind.make("opencode"),
+              nativeId: `msg_ec_turn_cov:${att3bId}`,
+              strength: "weak",
+            },
+            ordinal: 4,
+            status: "completed",
+            startedAt: now,
+            completedAt: now,
+          },
+        ],
+        messages: [
+          { ...base1.messages[0]!, id: msg1Id, runId: run1Id, text: identicalText },
+          { ...base1.messages[0]!, id: msg2Id, runId: run2Id, text: identicalText },
+          { ...base1.messages[0]!, id: msg3EmptyId, runId: run3Id, text: "" },
+          { ...base1.messages[0]!, id: msg3SteerId, runId: run3Id, text: "Steer replacement" },
+          base1.messages[0]!,
+        ],
+        turnItems: [
+          {
+            id: item1Id,
+            threadId: base1.thread.id,
+            runId: run1Id,
+            nodeId: base1.runs[0]!.rootNodeId,
+            providerThreadId: pt1.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "user_message",
+            messageId: msg1Id,
+            createdBy: "user",
+            creationSource: "web",
+            inputIntent: "turn_start",
+            text: identicalText,
+            attachments: [],
+          },
+          {
+            id: item2Id,
+            threadId: base1.thread.id,
+            runId: run2Id,
+            nodeId: base1.runs[0]!.rootNodeId,
+            providerThreadId: pt1.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 2,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "user_message",
+            messageId: msg2Id,
+            createdBy: "user",
+            creationSource: "web",
+            inputIntent: "turn_start",
+            text: identicalText,
+            attachments: [],
+          },
+          {
+            id: item3EmptyId,
+            threadId: base1.thread.id,
+            runId: run3Id,
+            nodeId: node3aId,
+            providerThreadId: pt1.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 3,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "user_message",
+            messageId: msg3EmptyId,
+            createdBy: "user",
+            creationSource: "web",
+            inputIntent: "turn_start",
+            text: "",
+            attachments: [],
+          },
+        ],
+      });
+
+      yield* harness1.start;
+      // run1 was covered by run3's accepted empty attempt 3a; distinct run2 with identical text MUST remain!
+      const preparedItems = harness1.prepareProviderHandoff.mock.calls[0]?.[0]?.items ?? [];
+      expect(preparedItems.map((item) => item.id)).toEqual([item2Id]);
+      expect(preparedItems.map((item) => item.runId)).toEqual([run2Id]);
+
+      // 2) /compact defers authorized switch missed attachments without persisting retryAttachmentsAcceptedByAttemptId
+      const stateDir2 = yield* fs.makeTempDirectoryScoped({ prefix: "ec-compact-defer-att-" });
+      const historyItems2: Array<OrchestrationV2TurnItem> = [];
+      const harness2 = makeLocalCommandHarness({
+        text: "/compact",
+        stateDir: stateDir2,
+        allowRecoveryHandoff: true,
+        turnStartHistory: historyItems2,
+      });
+      const base2 = harness2.projection();
+      const ptDest = base2.providerThreads[0]!;
+      const ptSourceId = ProviderThreadId.make("pt-source-compact");
+      const transferId = ContextTransferId.make("transfer-compact-switch");
+      const srcRunId = RunId.make("run-src-compact");
+      const srcAttId = RunAttemptId.make("att-src-compact");
+      const srcMsgId = MessageId.make("msg-src-compact");
+      const srcItemId = TurnItemId.make(`turn-item:user:${srcMsgId}`);
+      const missedImage = {
+        type: "image" as const,
+        id: ChatAttachmentId.make("att-compact-missed-img"),
+        name: "missed-before-compact.png",
+        mimeType: "image/png",
+        sizeBytes: 128,
+      };
+      historyItems2.push({
+        id: srcItemId,
+        threadId: base2.thread.id,
+        runId: srcRunId,
+        nodeId: base2.runs[0]!.rootNodeId,
+        providerThreadId: ptSourceId,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "completed",
+        title: null,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        type: "user_message",
+        messageId: srcMsgId,
+        createdBy: "user",
+        creationSource: "web",
+        inputIntent: "turn_start",
+        text: "Missed image request",
+        attachments: [missedImage],
+      });
+      harness2.setProjection({
+        ...base2,
+        providerThreads: [
+          {
+            ...ptDest,
+            id: ptSourceId,
+            providerInstanceId: ProviderInstanceId.make("opencode"),
+            driver: ProviderDriverKind.make("opencode"),
+            status: "idle",
+          },
+          ptDest,
+        ],
+        runs: [
+          {
+            ...base2.runs[0]!,
+            id: srcRunId,
+            ordinal: 1,
+            providerInstanceId: ProviderInstanceId.make("opencode"),
+            providerThreadId: ptSourceId,
+            userMessageId: srcMsgId,
+            activeAttemptId: srcAttId,
+            status: "failed",
+            completedAt: now,
+          },
+          { ...base2.runs[0]!, ordinal: 2 },
+        ],
+        attempts: [
+          {
+            ...base2.attempts[0]!,
+            id: srcAttId,
+            runId: srcRunId,
+            providerInstanceId: ProviderInstanceId.make("opencode"),
+            providerThreadId: ptSourceId,
+            status: "failed",
+            completedAt: now,
+          },
+          base2.attempts[0]!,
+        ],
+        providerTurns: [
+          ProviderAdapter.markPromptUnsent({
+            id: ProviderTurnId.make("turn-src-compact"),
+            providerThreadId: ptSourceId,
+            nodeId: base2.runs[0]!.rootNodeId!,
+            runAttemptId: srcAttId,
+            nativeTurnRef: {
+              driver: ProviderDriverKind.make("opencode"),
+              nativeId: `msg_ec_turn_compact:${srcAttId}`,
+              strength: "weak",
+            },
+            ordinal: 1,
+            status: "failed",
+            startedAt: now,
+            completedAt: now,
+          }),
+        ],
+        contextTransfers: [
+          {
+            id: transferId,
+            type: "provider_handoff",
+            sourceThreadId: base2.thread.id,
+            targetThreadId: base2.thread.id,
+            sourcePoint: { threadId: base2.thread.id },
+            basePoint: null,
+            sourceProviderInstanceId: ProviderInstanceId.make("opencode"),
+            targetProviderInstanceId: base2.runs[0]!.providerInstanceId,
+            targetRunId: base2.runs[0]!.id,
+            status: "resolved_portable",
+            resolution: {
+              strategy: "portable_context",
+              contextHandoffId: ContextHandoffId.make("handoff-compact-switch"),
+            },
+            createdBy: "system",
+            error: null,
+            createdAt: now,
+            updatedAt: now,
+            consumedAt: null,
+          },
+        ],
+        contextHandoffs: [
+          {
+            id: ContextHandoffId.make("handoff-compact-switch"),
+            transferId,
+            threadId: base2.thread.id,
+            targetRunId: base2.runs[0]!.id,
+            fromProviderThreadIds: [ptSourceId],
+            toProviderThreadId: ptDest.id,
+            coveredRunOrdinals: { from: 1, to: 1 },
+            strategy: "full_thread_summary",
+            status: "ready",
+            summaryMessageId: null,
+            summaryText: "",
+            history: {
+              messages: [
+                {
+                  role: "user",
+                  kind: "user_message",
+                  threadId: base2.thread.id,
+                  runId: srcRunId,
+                  providerThreadId: ptSourceId,
+                  itemId: srcItemId,
+                  status: "completed",
+                  runStatus: "failed",
+                  text: "Missed image request",
+                },
+              ],
+              coverage: "Prior run 1.",
+              omittedItems: 0,
+              omittedItemIds: [],
+            },
+            createdByProviderInstanceId: ProviderInstanceId.make("opencode"),
+            createdAt: now,
+            updatedAt: now,
+          },
+        ],
+        messages: [
+          {
+            ...base2.messages[0]!,
+            id: srcMsgId,
+            runId: srcRunId,
+            text: "Missed image request",
+            attachments: [missedImage],
+          },
+          base2.messages[0]!,
+        ],
+        turnItems: [
+          {
+            id: srcItemId,
+            threadId: base2.thread.id,
+            runId: srcRunId,
+            nodeId: base2.runs[0]!.rootNodeId,
+            providerThreadId: ptSourceId,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "user_message",
+            messageId: srcMsgId,
+            createdBy: "user",
+            creationSource: "web",
+            inputIntent: "turn_start",
+            text: "Missed image request",
+            attachments: [missedImage],
+          },
+        ],
+      });
+
+      yield* harness2.start;
+      const compactCall = harness2.startTurn.mock.calls[0]?.[0];
+      expect(compactCall?.message.attachments ?? []).toEqual([]);
+      // /compact MUST NOT persist retryAttachmentsAcceptedByAttemptId on srcItemId.
+      const receiptEvent = harness2.events.find(
+        (event) =>
+          event.type === "turn-item.updated" &&
+          event.payload.id === srcItemId &&
+          event.payload.type === "user_message" &&
+          event.payload.retryAttachmentsAcceptedByAttemptId !== undefined,
+      );
+      expect(receiptEvent).toBeUndefined();
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "excludes stopped unsent inputs for request-only settlement, pre-start Force stop, and active parent Stop while keeping no-Stop and settled-parent-task recovery eligible",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const now = DateTime.makeUnsafe("2026-04-06T12:00:00.000Z");
+
+      const runCase = (options: {
+        readonly name: string;
+        readonly runStatus: "interrupted" | "failed" | "cancelled";
+        readonly localStopReason?: string;
+        readonly parentStop?: { readonly taskSettled: boolean };
+        readonly expectRecovered: boolean;
+      }) =>
+        Effect.gen(function* () {
+          const stateDir = yield* fs.makeTempDirectoryScoped({
+            prefix: `ec-stop-${options.name}-`,
+          });
+          const parentThreadId = ThreadId.make("side-chat-parent");
+          const parentRunId = RunId.make("side-chat-parent-run");
+          const taskId = NodeId.make(`task-${options.name}`);
+          const historyItems: Array<OrchestrationV2TurnItem> = [];
+          const harness = makeLocalCommandHarness({
+            text: "Next ordinary message",
+            stateDir,
+            allowRecoveryHandoff: true,
+            turnStartHistory: historyItems,
+            ...(options.parentStop === undefined
+              ? {}
+              : {
+                  parentRecordsOverride: {
+                    subagents: [
+                      {
+                        id: taskId,
+                        parentThreadId,
+                        runId: parentRunId,
+                        childThreadId: ThreadId.make("thread-native-account-command"),
+                        providerInstanceId: ProviderInstanceId.make("codex"),
+                        providerThreadId: null,
+                        origin: "app_owned",
+                        role: "coder",
+                        title: "Child task",
+                        status: options.parentStop.taskSettled ? "completed" : "running",
+                        result: options.parentStop.taskSettled ? "done" : null,
+                        createdAt: now,
+                        updatedAt: now,
+                        completedAt: options.parentStop.taskSettled ? now : null,
+                      } as never,
+                    ],
+                    turnItems: [
+                      {
+                        id: TurnItemId.make(`turn-item:parent-stop:${options.name}`),
+                        threadId: parentThreadId,
+                        runId: parentRunId,
+                        nodeId: NodeId.make("node-parent-root"),
+                        providerThreadId: ProviderThreadId.make("side-chat-parent-provider-thread"),
+                        providerTurnId: null,
+                        nativeItemRef: null,
+                        parentItemId: null,
+                        ordinal: 1,
+                        status: "completed",
+                        title: "Interrupt requested",
+                        startedAt: now,
+                        completedAt: now,
+                        updatedAt: now,
+                        type: "run_interrupt_request",
+                        message: "Stopped by user",
+                      },
+                    ],
+                  },
+                }),
+          });
+          const base = harness.projection();
+          const pt = base.providerThreads[0]!;
+          const run1Id = RunId.make(`run-1-${options.name}`);
+          const att1Id = RunAttemptId.make(`att-1-${options.name}`);
+          const node1Id = NodeId.make(`node-1-${options.name}`);
+          const msg1Id = MessageId.make(`msg-1-${options.name}`);
+          const item1Id = TurnItemId.make(`turn-item:user:${msg1Id}`);
+          const img1 = {
+            type: "image" as const,
+            id: ChatAttachmentId.make(`img-${options.name}`),
+            name: `img-${options.name}.png`,
+            mimeType: "image/png",
+            sizeBytes: 64,
+          };
+          const userItem1: OrchestrationV2TurnItem = {
+            id: item1Id,
+            threadId: base.thread.id,
+            runId: run1Id,
+            nodeId: node1Id,
+            providerThreadId: pt.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "user_message",
+            messageId: msg1Id,
+            createdBy: "user",
+            creationSource: "web",
+            inputIntent: "turn_start",
+            text: `Unsent prompt ${options.name}`,
+            attachments: [img1],
+          };
+          historyItems.push(userItem1);
+          const localStopItems: Array<OrchestrationV2TurnItem> =
+            options.localStopReason === undefined
+              ? []
+              : [
+                  {
+                    id: TurnItemId.make(`turn-item:stop:${options.name}`),
+                    threadId: base.thread.id,
+                    runId: run1Id,
+                    nodeId: node1Id,
+                    providerThreadId: pt.id,
+                    providerTurnId: null,
+                    nativeItemRef: null,
+                    parentItemId: null,
+                    ordinal: 2,
+                    status: "completed",
+                    title: "Interrupt requested",
+                    startedAt: now,
+                    completedAt: now,
+                    updatedAt: now,
+                    type: "run_interrupt_request",
+                    message: options.localStopReason,
+                  },
+                ];
+          harness.setProjection({
+            ...base,
+            thread:
+              options.parentStop === undefined
+                ? base.thread
+                : {
+                    ...base.thread,
+                    lineage: {
+                      parentThreadId,
+                      relationshipToParent: "subagent",
+                      rootThreadId: parentThreadId,
+                    },
+                  },
+            runs: [
+              {
+                ...base.runs[0]!,
+                id: run1Id,
+                ordinal: 1,
+                userMessageId: msg1Id,
+                rootNodeId: node1Id,
+                activeAttemptId: att1Id,
+                status: options.runStatus,
+                ...(options.parentStop === undefined ? {} : { delegatedTaskId: taskId }),
+              },
+              { ...base.runs[0]!, ordinal: 2 },
+            ],
+            attempts: [
+              {
+                ...base.attempts[0]!,
+                id: att1Id,
+                runId: run1Id,
+                rootNodeId: node1Id,
+                status: options.runStatus,
+              },
+              base.attempts[0]!,
+            ],
+            messages: [
+              {
+                ...base.messages[0]!,
+                id: msg1Id,
+                runId: run1Id,
+                text: `Unsent prompt ${options.name}`,
+                attachments: [img1],
+              },
+              base.messages[0]!,
+            ],
+            turnItems: [userItem1, ...localStopItems],
+          });
+          yield* harness.start;
+          const call = harness.startTurn.mock.calls[0]?.[0];
+          const names = (call?.message.attachments ?? []).map((a) => a.name);
+          const preparedIds = (harness.prepareProviderHandoff.mock.calls[0]?.[0]?.items ?? []).map(
+            (item) => item.id,
+          );
+          if (options.expectRecovered) {
+            expect(names, options.name).toContain(`img-${options.name}.png`);
+            expect(preparedIds, options.name).toContain(item1Id);
+          } else {
+            expect(names, options.name).toEqual([]);
+            expect(preparedIds, options.name).toEqual([]);
+          }
+        });
+
+      // Request-only settlement (no run_interrupt_result) -> excluded
+      yield* runCase({
+        name: "request-only",
+        runStatus: "failed",
+        localStopReason: "Stopped by user",
+        expectRecovered: false,
+      });
+      // Pre-start Force stop -> excluded
+      yield* runCase({
+        name: "force-stop",
+        runStatus: "interrupted",
+        localStopReason: "Force stopped by user",
+        expectRecovered: false,
+      });
+      // Active parent Stop -> excluded
+      yield* runCase({
+        name: "parent-stop-active",
+        runStatus: "interrupted",
+        parentStop: { taskSettled: false },
+        expectRecovered: false,
+      });
+      // Settled parent task no longer owns child -> recovered
+      yield* runCase({
+        name: "parent-stop-settled-task",
+        runStatus: "interrupted",
+        parentStop: { taskSettled: true },
+        expectRecovered: true,
+      });
+      // No-Stop interruption control -> recovered
+      yield* runCase({
+        name: "no-stop-control",
+        runStatus: "interrupted",
+        expectRecovered: true,
+      });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "restricts ordinal attachment retirement to legacy attempts using source-bound capabilities and targeted empty-resume lookup, while honoring unsupported /goal, rollback, and fresh boundaries",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const now = DateTime.makeUnsafe("2026-04-06T12:00:00.000Z");
+
+      // 1) Legacy OpenCode2 /goal attempt (no retryAttachmentPolicy) with bound session supportsNativeGoals=true does NOT retire earlier refused image
+      {
+        const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-legacy-oc-goal-" });
+        const historyItems: Array<OrchestrationV2TurnItem> = [];
+        const harness = makeLocalCommandHarness({
+          text: "Follow up after switch",
+          stateDir,
+          allowRecoveryHandoff: true,
+          turnStartHistory: historyItems,
+        });
+        const base = harness.projection();
+        const ptDest = base.providerThreads[0]!;
+        const ptSourceId = ProviderThreadId.make("pt-legacy-oc-source");
+        const sourceSessionId = ProviderSessionId.make("sess-legacy-oc-source");
+        const transferId = ContextTransferId.make("transfer-legacy-oc-goal");
+        const run1Id = RunId.make("run-legacy-oc-1");
+        const att1Id = RunAttemptId.make("att-legacy-oc-1");
+        const msg1Id = MessageId.make("msg-legacy-oc-1");
+        const item1Id = TurnItemId.make(`turn-item:user:${msg1Id}`);
+        const run2Id = RunId.make("run-legacy-oc-2");
+        const att2Id = RunAttemptId.make("att-legacy-oc-2");
+        const msg2Id = MessageId.make("msg-legacy-oc-2");
+        const img = {
+          type: "image" as const,
+          id: ChatAttachmentId.make("img-legacy-oc-goal"),
+          name: "legacy-oc-goal.png",
+          mimeType: "image/png",
+          sizeBytes: 64,
+        };
+        const userItem1: OrchestrationV2TurnItem = {
+          id: item1Id,
+          threadId: base.thread.id,
+          runId: run1Id,
+          nodeId: base.runs[0]!.rootNodeId,
+          providerThreadId: ptSourceId,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "completed",
+          title: null,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          type: "user_message",
+          messageId: msg1Id,
+          createdBy: "user",
+          creationSource: "web",
+          inputIntent: "turn_start",
+          text: "Refused image on OpenCode2",
+          attachments: [img],
+        };
+        historyItems.push(userItem1);
+        harness.setProjection({
+          ...base,
+          providerSessions: [
+            ...base.providerSessions,
+            {
+              id: sourceSessionId,
+              driver: ProviderDriverKind.make("opencode"),
+              providerInstanceId: ProviderInstanceId.make("opencode"),
+              status: "ready",
+              cwd: "/tmp/native-account-project",
+              model: null,
+              capabilities: {
+                ...CodexProviderCapabilitiesV2,
+                turns: {
+                  ...CodexProviderCapabilitiesV2.turns,
+                  supportsNativeGoals: true,
+                },
+              },
+              createdAt: now,
+              updatedAt: now,
+              lastError: null,
+            },
+          ],
+          providerThreads: [
+            {
+              ...ptDest,
+              id: ptSourceId,
+              driver: ProviderDriverKind.make("opencode"),
+              providerInstanceId: ProviderInstanceId.make("opencode"),
+              providerSessionId: sourceSessionId,
+            },
+            ptDest,
+          ],
+          runs: [
+            {
+              ...base.runs[0]!,
+              id: run1Id,
+              ordinal: 1,
+              providerThreadId: ptSourceId,
+              userMessageId: msg1Id,
+              activeAttemptId: att1Id,
+              status: "failed",
+            },
+            {
+              ...base.runs[0]!,
+              id: run2Id,
+              ordinal: 2,
+              providerThreadId: ptSourceId,
+              userMessageId: msg2Id,
+              activeAttemptId: att2Id,
+              status: "completed",
+            },
+            { ...base.runs[0]!, ordinal: 3 },
+          ],
+          attempts: [
+            {
+              ...base.attempts[0]!,
+              id: att1Id,
+              runId: run1Id,
+              providerThreadId: ptSourceId,
+              status: "failed",
+            },
+            {
+              ...base.attempts[0]!,
+              id: att2Id,
+              runId: run2Id,
+              providerThreadId: ptSourceId,
+              status: "completed",
+            },
+            base.attempts[0]!,
+          ],
+          providerTurns: [
+            {
+              id: ProviderTurnId.make("pturn-legacy-oc-2"),
+              providerThreadId: ptSourceId,
+              nodeId: base.runs[0]!.rootNodeId!,
+              runAttemptId: att2Id,
+              ordinal: 1,
+              nativeTurnRef: null,
+              status: "completed",
+              startedAt: now,
+              completedAt: now,
+            },
+          ],
+          contextTransfers: [
+            {
+              id: transferId,
+              type: "provider_handoff",
+              sourceThreadId: base.thread.id,
+              targetThreadId: base.thread.id,
+              sourcePoint: { threadId: base.thread.id, runId: run2Id },
+              basePoint: null,
+              sourceProviderInstanceId: ProviderInstanceId.make("opencode"),
+              targetProviderInstanceId: ptDest.providerInstanceId,
+              targetRunId: base.runs[0]!.id,
+              status: "consumed",
+              resolution: null,
+              createdBy: "system",
+              error: null,
+              createdAt: now,
+              updatedAt: now,
+              consumedAt: now,
+            },
+          ],
+          contextHandoffs: [
+            {
+              id: ContextHandoffId.make("handoff-legacy-oc-goal"),
+              transferId,
+              threadId: base.thread.id,
+              targetRunId: base.runs[0]!.id,
+              fromProviderThreadIds: [ptSourceId],
+              toProviderThreadId: ptDest.id,
+              coveredRunOrdinals: { from: 1, to: 2 },
+              strategy: "delta_since_target_last_seen",
+              status: "ready",
+              summaryMessageId: null,
+              summaryText: "",
+              history: {
+                messages: [
+                  {
+                    role: "user",
+                    kind: "user_message",
+                    threadId: base.thread.id,
+                    runId: run1Id,
+                    providerThreadId: ptSourceId,
+                    itemId: item1Id,
+                    status: "completed",
+                    runStatus: "failed",
+                    text: "Refused image on OpenCode2",
+                  },
+                ],
+                coverage: "Prior runs 1-2.",
+                omittedItems: 0,
+                omittedItemIds: [],
+              },
+              createdByProviderInstanceId: ProviderInstanceId.make("opencode"),
+              createdAt: now,
+              updatedAt: now,
+            },
+          ],
+          messages: [
+            {
+              ...base.messages[0]!,
+              id: msg1Id,
+              runId: run1Id,
+              text: "Refused image on OpenCode2",
+              attachments: [img],
+            },
+            {
+              ...base.messages[0]!,
+              id: msg2Id,
+              runId: run2Id,
+              text: "/goal",
+              attachments: [],
+            },
+            base.messages[0]!,
+          ],
+          turnItems: [userItem1],
+        });
+        yield* harness.start;
+        const call = harness.startTurn.mock.calls[0]?.[0];
+        expect((call?.message.attachments ?? []).map((a) => a.name)).toEqual([
+          "legacy-oc-goal.png",
+        ]);
+      }
+
+      // 2) Legacy empty promptless resume (looked up via getMessagesById) does NOT retire refused image,
+      // while legacy non-empty manual continuation DOES retire it.
+      const runLegacyResumeCase = (continuationText: string, expectImageCarried: boolean) =>
+        Effect.gen(function* () {
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-legacy-resume-" });
+          const historyItems: Array<OrchestrationV2TurnItem> = [];
+          const harness = makeLocalCommandHarness({
+            text: "Next ordinary turn",
+            stateDir,
+            allowRecoveryHandoff: true,
+            turnStartHistory: historyItems,
+          });
+          const base = harness.projection();
+          const pt = base.providerThreads[0]!;
+          const run0Id = RunId.make("run-legacy-res-0");
+          const att0Id = RunAttemptId.make("att-legacy-res-0");
+          const msg0Id = MessageId.make("msg-legacy-res-0");
+          const run1Id = RunId.make("run-legacy-res-1");
+          const att1Id = RunAttemptId.make("att-legacy-res-1");
+          const msg1Id = MessageId.make("msg-legacy-res-1");
+          const item1Id = TurnItemId.make(`turn-item:user:${msg1Id}`);
+          const run2Id = RunId.make("run-legacy-res-2");
+          const att2Id = RunAttemptId.make("att-legacy-res-2");
+          const msg2Id = MessageId.make("msg-legacy-res-2");
+          const img = {
+            type: "image" as const,
+            id: ChatAttachmentId.make("img-legacy-res"),
+            name: "legacy-res.png",
+            mimeType: "image/png",
+            sizeBytes: 64,
+          };
+          const userItem1: OrchestrationV2TurnItem = {
+            id: item1Id,
+            threadId: base.thread.id,
+            runId: run1Id,
+            nodeId: base.runs[0]!.rootNodeId,
+            providerThreadId: pt.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 2,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "user_message",
+            messageId: msg1Id,
+            createdBy: "user",
+            creationSource: "web",
+            inputIntent: "turn_start",
+            text: "Refused image before resume",
+            attachments: [img],
+          };
+          historyItems.push(userItem1);
+          harness.setProjection({
+            ...base,
+            runs: [
+              {
+                ...base.runs[0]!,
+                id: run0Id,
+                ordinal: 1,
+                userMessageId: msg0Id,
+                activeAttemptId: att0Id,
+                status: "completed",
+              },
+              {
+                ...base.runs[0]!,
+                id: run1Id,
+                ordinal: 2,
+                userMessageId: msg1Id,
+                activeAttemptId: att1Id,
+                status: "failed",
+              },
+              {
+                ...base.runs[0]!,
+                id: run2Id,
+                ordinal: 3,
+                userMessageId: msg2Id,
+                activeAttemptId: att2Id,
+                manualContinuationOfRunId: run0Id,
+                status: "completed",
+              },
+              { ...base.runs[0]!, ordinal: 4 },
+            ],
+            attempts: [
+              { ...base.attempts[0]!, id: att0Id, runId: run0Id, status: "completed" },
+              { ...base.attempts[0]!, id: att1Id, runId: run1Id, status: "failed" },
+              { ...base.attempts[0]!, id: att2Id, runId: run2Id, status: "completed" },
+              base.attempts[0]!,
+            ],
+            providerTurns: [
+              {
+                id: ProviderTurnId.make("pturn-legacy-res-0"),
+                providerThreadId: pt.id,
+                nodeId: base.runs[0]!.rootNodeId!,
+                runAttemptId: att0Id,
+                ordinal: 1,
+                nativeTurnRef: null,
+                status: "completed",
+                startedAt: now,
+                completedAt: now,
+              },
+              {
+                id: ProviderTurnId.make("pturn-legacy-res-2"),
+                providerThreadId: pt.id,
+                nodeId: base.runs[0]!.rootNodeId!,
+                runAttemptId: att2Id,
+                ordinal: 2,
+                nativeTurnRef: null,
+                status: "completed",
+                startedAt: now,
+                completedAt: now,
+              },
+            ],
+            messages: [
+              { ...base.messages[0]!, id: msg0Id, runId: run0Id, text: "Initial accepted" },
+              {
+                ...base.messages[0]!,
+                id: msg1Id,
+                runId: run1Id,
+                text: "Refused image before resume",
+                attachments: [img],
+              },
+              {
+                ...base.messages[0]!,
+                id: msg2Id,
+                runId: run2Id,
+                text: continuationText,
+                attachments: [],
+              },
+              base.messages[0]!,
+            ],
+            turnItems: [userItem1],
+          });
+          yield* harness.start;
+          const call = harness.startTurn.mock.calls[0]?.[0];
+          expect((call?.message.attachments ?? []).map((a) => a.name)).toEqual(
+            expectImageCarried ? ["legacy-res.png"] : [],
+          );
+        });
+
+      yield* runLegacyResumeCase("", true);
+      yield* runLegacyResumeCase("User typed follow-up on continuation", false);
+
+      // 3) Rollback of accepted attempt restores image; deferred attempt receipt does NOT retire image;
+      // prompted resume with pending image records retryAttachmentPolicy: "per_item" and delivers image once.
+      const runReceiptStateCase = (options: {
+        readonly name: string;
+        readonly receiptStatus: "completed" | "rolled_back";
+        readonly receiptPolicy: "per_item" | "deferred";
+        readonly currentIsPromptedResume?: boolean;
+        readonly expectImageCarried: boolean;
+      }) =>
+        Effect.gen(function* () {
+          const stateDir = yield* fs.makeTempDirectoryScoped({
+            prefix: `ec-receipt-${options.name}-`,
+          });
+          const historyItems: Array<OrchestrationV2TurnItem> = [];
+          const harness = makeLocalCommandHarness({
+            text: options.currentIsPromptedResume ? "" : "Ordinary follow-up",
+            stateDir,
+            allowRecoveryHandoff: true,
+            turnStartHistory: historyItems,
+          });
+          const base = harness.projection();
+          const pt = base.providerThreads[0]!;
+          const run0Id = RunId.make(`run-rcpt-0-${options.name}`);
+          const att0Id = RunAttemptId.make(`att-rcpt-0-${options.name}`);
+          const msg0Id = MessageId.make(`msg-rcpt-0-${options.name}`);
+          const run1Id = RunId.make(`run-rcpt-1-${options.name}`);
+          const att1Id = RunAttemptId.make(`att-rcpt-1-${options.name}`);
+          const msg1Id = MessageId.make(`msg-rcpt-1-${options.name}`);
+          const item1Id = TurnItemId.make(`turn-item:user:${msg1Id}`);
+          const run2Id = RunId.make(`run-rcpt-2-${options.name}`);
+          const att2Id = RunAttemptId.make(`att-rcpt-2-${options.name}`);
+          const msg2Id = MessageId.make(`msg-rcpt-2-${options.name}`);
+          const img = {
+            type: "image" as const,
+            id: ChatAttachmentId.make(`img-rcpt-${options.name}`),
+            name: `rcpt-${options.name}.png`,
+            mimeType: "image/png",
+            sizeBytes: 64,
+          };
+          const userItem1: OrchestrationV2TurnItem = {
+            id: item1Id,
+            threadId: base.thread.id,
+            runId: run1Id,
+            nodeId: base.runs[0]!.rootNodeId,
+            providerThreadId: pt.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 2,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "user_message",
+            messageId: msg1Id,
+            createdBy: "user",
+            creationSource: "web",
+            inputIntent: "turn_start",
+            text: "Refused image",
+            attachments: [img],
+            retryAttachmentsAcceptedByAttemptId: att2Id,
+          };
+          historyItems.push(userItem1);
+          harness.setProjection({
+            ...base,
+            runs: [
+              {
+                ...base.runs[0]!,
+                id: run0Id,
+                ordinal: 1,
+                userMessageId: msg0Id,
+                activeAttemptId: att0Id,
+                status: "interrupted",
+              },
+              {
+                ...base.runs[0]!,
+                id: run1Id,
+                ordinal: 2,
+                userMessageId: msg1Id,
+                activeAttemptId: att1Id,
+                status: "failed",
+              },
+              {
+                ...base.runs[0]!,
+                id: run2Id,
+                ordinal: 3,
+                userMessageId: msg2Id,
+                activeAttemptId: att2Id,
+                status: options.receiptStatus,
+              },
+              {
+                ...base.runs[0]!,
+                ordinal: 4,
+                ...(options.currentIsPromptedResume ? { manualContinuationOfRunId: run0Id } : {}),
+              },
+            ],
+            attempts: [
+              { ...base.attempts[0]!, id: att0Id, runId: run0Id, status: "interrupted" },
+              { ...base.attempts[0]!, id: att1Id, runId: run1Id, status: "failed" },
+              {
+                ...base.attempts[0]!,
+                id: att2Id,
+                runId: run2Id,
+                status: "completed",
+                retryAttachmentPolicy: options.receiptPolicy,
+              },
+              base.attempts[0]!,
+            ],
+            providerTurns: [
+              {
+                id: ProviderTurnId.make(`pturn-rcpt-0-${options.name}`),
+                providerThreadId: pt.id,
+                nodeId: base.runs[0]!.rootNodeId!,
+                runAttemptId: att0Id,
+                ordinal: 1,
+                nativeTurnRef: null,
+                status: "interrupted",
+                startedAt: now,
+                completedAt: now,
+              },
+              {
+                id: ProviderTurnId.make(`pturn-rcpt-2-${options.name}`),
+                providerThreadId: pt.id,
+                nodeId: base.runs[0]!.rootNodeId!,
+                runAttemptId: att2Id,
+                ordinal: 2,
+                nativeTurnRef: null,
+                status: "completed",
+                startedAt: now,
+                completedAt: now,
+              },
+            ],
+            messages: [
+              { ...base.messages[0]!, id: msg0Id, runId: run0Id, text: "Accepted interrupted run" },
+              {
+                ...base.messages[0]!,
+                id: msg1Id,
+                runId: run1Id,
+                text: "Refused image",
+                attachments: [img],
+              },
+              { ...base.messages[0]!, id: msg2Id, runId: run2Id, text: "Prior attempt" },
+              base.messages[0]!,
+            ],
+            turnItems: [userItem1],
+          });
+          yield* harness.start;
+          const call = harness.startTurn.mock.calls[0]?.[0];
+          expect(
+            (call?.message.attachments ?? []).map((a) => a.name),
+            options.name,
+          ).toEqual(options.expectImageCarried ? [`rcpt-${options.name}.png`] : []);
+          if (options.currentIsPromptedResume) {
+            const runningAttemptEvent = harness.events.find(
+              (event) =>
+                event.type === "run-attempt.updated" &&
+                event.payload.id === base.attempts[0]!.id &&
+                event.payload.status === "running",
+            );
+            expect(
+              runningAttemptEvent?.type === "run-attempt.updated"
+                ? runningAttemptEvent.payload.retryAttachmentPolicy
+                : undefined,
+              options.name,
+            ).toBe("per_item");
+          }
+        });
+
+      yield* runReceiptStateCase({
+        name: "accepted-per-item-retires",
+        receiptStatus: "completed",
+        receiptPolicy: "per_item",
+        expectImageCarried: false,
+      });
+      yield* runReceiptStateCase({
+        name: "rolled-back-restores",
+        receiptStatus: "rolled_back",
+        receiptPolicy: "per_item",
+        expectImageCarried: true,
+      });
+      yield* runReceiptStateCase({
+        name: "deferred-receipt-rejected-and-prompted-resume-carries",
+        receiptStatus: "completed",
+        receiptPolicy: "deferred",
+        currentIsPromptedResume: true,
+        expectImageCarried: true,
+      });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "declined native injection on a nominally promptless resume persists actual per_item policy before start, updates getAttempt, honors prompt receipts, and keeps accepted injection deferred without extra reads on ordinary turns",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const now = DateTime.makeUnsafe("2026-04-01T12:00:00.000Z");
+
+      const runInjectionCase = (options: {
+        readonly name: string;
+        readonly acceptInjection: boolean;
+        readonly receiptOutcome?: "accepted" | "unsent" | "uncertain";
+      }) =>
+        Effect.gen(function* () {
+          const stateDir = yield* fs.makeTempDirectoryScoped({
+            prefix: `ec-inject-policy-${options.name}-`,
+          });
+          let observedReceipt: ProviderAdapter.ProviderPromptDeliveryReceipt | undefined;
+          let policyEventsBeforeStart = 0;
+          let capturedRunInput:
+            | RunExecutionService.RunExecutionServiceV2StartRootRunInput
+            | undefined;
+          let outerOutcome: ProviderAdapter.ProviderPromptDeliveryOutcome | undefined;
+
+          const harness = makeLocalCommandHarness({
+            text: "",
+            stateDir,
+            turnStartHistory: [],
+            injectHistory: () => Effect.succeed(options.acceptInjection),
+          });
+          const base = harness.projection();
+          const pt = base.providerThreads[0]!;
+          const run0Id = RunId.make(`run-inj-0-${options.name}`);
+          const att0Id = RunAttemptId.make(`att-inj-0-${options.name}`);
+          const msg0Id = MessageId.make(`msg-inj-0-${options.name}`);
+          const item0Id = TurnItemId.make(`turn-item:user:${msg0Id}`);
+          const handoffId = ContextHandoffId.make(`handoff-inj-${options.name}`);
+
+          harness.setProjection({
+            ...base,
+            providerThreads: [
+              {
+                ...pt,
+                nativeThreadRef: {
+                  driver: pt.driver,
+                  nativeId: "native-thread-1",
+                  strength: "strong",
+                },
+              },
+            ],
+            runs: [
+              {
+                ...base.runs[0]!,
+                id: run0Id,
+                ordinal: 1,
+                status: "interrupted",
+                activeAttemptId: att0Id,
+                userMessageId: msg0Id,
+                startedAt: now,
+                completedAt: now,
+              },
+              {
+                ...base.runs[0]!,
+                ordinal: 2,
+                manualContinuationOfRunId: run0Id,
+                contextHandoffId: handoffId,
+              },
+            ],
+            attempts: [
+              {
+                ...base.attempts[0]!,
+                id: att0Id,
+                runId: run0Id,
+                attemptOrdinal: 1,
+                providerThreadId: pt.id,
+                nativeThreadId: pt.nativeThreadRef?.nativeId ?? "native-thread-1",
+                status: "interrupted",
+                startedAt: now,
+                completedAt: now,
+              },
+              base.attempts[0]!,
+            ],
+            providerTurns: [
+              {
+                id: ProviderTurnId.make(`pturn-inj-0-${options.name}`),
+                providerThreadId: pt.id,
+                nodeId: base.runs[0]!.rootNodeId!,
+                runAttemptId: att0Id,
+                ordinal: 1,
+                nativeTurnRef: null,
+                status: "interrupted",
+                startedAt: now,
+                completedAt: now,
+              },
+            ],
+            contextHandoffs: [
+              {
+                id: handoffId,
+                threadId: base.thread.id,
+                targetRunId: base.runs[0]!.id,
+                transferId: null,
+                fromProviderThreadIds: [ProviderThreadId.make(`pt-other-${options.name}`)],
+                toProviderThreadId: pt.id,
+                createdByProviderInstanceId: base.thread.providerInstanceId,
+                coveredRunOrdinals: { from: 1, to: 1 },
+                strategy: "delta_since_target_last_seen",
+                status: "ready",
+                summaryMessageId: null,
+                summaryText: "Earlier history",
+                history: {
+                  coverage: "Prior turns",
+                  messages: [
+                    {
+                      itemId: item0Id,
+                      threadId: base.thread.id,
+                      runId: run0Id,
+                      providerThreadId: pt.id,
+                      status: "completed",
+                      role: "user",
+                      kind: "user_message",
+                      text: "Earlier accepted prompt",
+                    },
+                  ],
+                  omittedItems: 0,
+                  omittedItemIds: [],
+                },
+                createdAt: now,
+                updatedAt: now,
+              },
+            ],
+            messages: [
+              { ...base.messages[0]!, id: msg0Id, runId: run0Id, text: "Earlier accepted prompt" },
+              base.messages[0]!,
+            ],
+          });
+
+          harness.startRootRun.mockImplementation((runInput) => {
+            capturedRunInput = runInput;
+            const outerReceipt: ProviderAdapter.ProviderPromptDeliveryReceipt = {
+              claim: () => {
+                let settled = false;
+                return (outcome) =>
+                  Effect.sync(() => {
+                    if (settled) return;
+                    settled = true;
+                    outerOutcome = outcome;
+                  });
+              },
+            };
+            const provideOuter =
+              runInput.allowPromptedResumeFallback === true ? outerReceipt : undefined;
+            return (
+              runInput.resume
+                ? runInput.session.resumeTurn!({
+                    ...runInput,
+                    messageId: runInput.message.messageId,
+                  } as never)
+                : runInput.session.startTurn(runInput as never)
+            ).pipe(
+              Effect.provideService(ProviderAdapter.ProviderPromptDelivery, provideOuter),
+              Effect.ignore,
+            );
+          });
+
+          harness.startTurn.mockImplementation(() =>
+            Effect.gen(function* () {
+              observedReceipt = yield* ProviderAdapter.ProviderPromptDelivery;
+              policyEventsBeforeStart = harness.events.filter(
+                (event) =>
+                  event.type === "run-attempt.updated" && event.payload.id === base.attempts[0]!.id,
+              ).length;
+              const settle = observedReceipt?.claim();
+              if (settle !== undefined && options.receiptOutcome !== undefined) {
+                yield* settle(options.receiptOutcome);
+              }
+              if (options.receiptOutcome === "unsent" || options.receiptOutcome === "uncertain") {
+                return yield* new ProviderAdapter.ProviderAdapterTurnStartError({
+                  driver: pt.driver,
+                  threadId: base.thread.id,
+                  providerThreadId: pt.id,
+                  runId: base.runs[0]!.id,
+                  cause: new Error(`simulated-${options.receiptOutcome}`),
+                });
+              }
+            }),
+          );
+
+          yield* harness.start;
+
+          const attemptEvents = harness.events.filter(
+            (
+              event,
+            ): event is Extract<OrchestrationV2DomainEvent, { type: "run-attempt.updated" }> =>
+              event.type === "run-attempt.updated" && event.payload.id === base.attempts[0]!.id,
+          );
+          if (options.acceptInjection) {
+            expect(harness.startTurn).toHaveBeenCalledTimes(1);
+            expect(attemptEvents.map((e) => e.payload.retryAttachmentPolicy)).toEqual(["deferred"]);
+            expect(capturedRunInput?.getAttempt?.().retryAttachmentPolicy).toBe("deferred");
+            expect(observedReceipt).toBeUndefined();
+            expect(outerOutcome).toBeUndefined();
+          } else {
+            expect(policyEventsBeforeStart).toBe(2);
+            expect(attemptEvents.map((e) => e.payload.retryAttachmentPolicy)).toEqual([
+              "deferred",
+              "per_item",
+            ]);
+            expect(capturedRunInput?.allowPromptedResumeFallback).toBe(true);
+            expect(capturedRunInput?.getAttempt?.().retryAttachmentPolicy).toBe("per_item");
+            expect(observedReceipt).toBeDefined();
+            expect(outerOutcome).toBe(options.receiptOutcome);
+            const handoffEvents = harness.events.filter(
+              (
+                event,
+              ): event is Extract<
+                OrchestrationV2DomainEvent,
+                { type: "context-handoff.updated" }
+              > => event.type === "context-handoff.updated" && event.payload.id === handoffId,
+            );
+            const finalDeliveryStatus = handoffEvents.at(-1)?.payload.delivery?.status;
+            if (options.receiptOutcome === "accepted") {
+              expect(finalDeliveryStatus).toBe("inline");
+            } else if (options.receiptOutcome === "unsent") {
+              expect(finalDeliveryStatus).toBeUndefined();
+            } else {
+              expect(finalDeliveryStatus).toBe("pending");
+            }
+          }
+        });
+
+      yield* runInjectionCase({ name: "accepted-injection", acceptInjection: true });
+      yield* runInjectionCase({
+        name: "declined-accepted",
+        acceptInjection: false,
+        receiptOutcome: "accepted",
+      });
+      yield* runInjectionCase({
+        name: "declined-unsent",
+        acceptInjection: false,
+        receiptOutcome: "unsent",
+      });
+      yield* runInjectionCase({
+        name: "declined-uncertain",
+        acceptInjection: false,
+        receiptOutcome: "uncertain",
+      });
+
+      // Ordinary turn with no manual continuations performs zero extra getThreadRecords message queries.
+      const ordinaryStateDir = yield* fs.makeTempDirectoryScoped({
+        prefix: "ec-ordinary-no-extra-reads-",
+      });
+      const ordinaryHarness = makeLocalCommandHarness({
+        text: "Ordinary question",
+        stateDir: ordinaryStateDir,
+      });
+      yield* ordinaryHarness.start;
+      const messageRecordReads = ordinaryHarness.getThreadRecords.mock.calls.filter(([, fields]) =>
+        fields.includes("messages"),
+      );
+      expect(messageRecordReads).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "accepted Resume of a stopped Team prompt restores sanitized teamRequestText on cold switch without stale roster and excludes it when the Resume run is rolled back",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const now = DateTime.makeUnsafe("2026-04-01T12:00:00.000Z");
+
+      const runCase = (options: {
+        readonly name: string;
+        readonly resumeRunStatus: "completed" | "rolled_back";
+      }) =>
+        Effect.gen(function* () {
+          const stateDir = yield* fs.makeTempDirectoryScoped({
+            prefix: `ec-res-sanitize-${options.name}-`,
+          });
+          const harness = makeLocalCommandHarness({
+            text: "Cold switch follow-up",
+            stateDir,
+            turnStartHistory: [],
+          });
+          const base = harness.projection();
+          const ptDest = base.providerThreads[0]!;
+          const ptSourceId = ProviderThreadId.make(`pt-src-${options.name}`);
+          const run1Id = RunId.make(`run-stop-team-1-${options.name}`);
+          const att1Id = RunAttemptId.make(`att-stop-team-1-${options.name}`);
+          const root1Id = NodeId.make(`node-stop-team-1-${options.name}`);
+          const msg1Id = MessageId.make(`msg-stop-team-1-${options.name}`);
+          const item1Id = TurnItemId.make(`turn-item:user:${msg1Id}`);
+          const run2Id = RunId.make(`run-res-team-2-${options.name}`);
+          const att2Id = RunAttemptId.make(`att-res-team-2-${options.name}`);
+          const root2Id = NodeId.make(`node-res-team-2-${options.name}`);
+          const msg2Id = MessageId.make(`msg-res-team-2-${options.name}`);
+          const handoffId = ContextHandoffId.make(`handoff-res-team-${options.name}`);
+          const staleRoster =
+            "[Team Lead Roster: STALE_ROSTER_MARKER]\n\nSanitized Team B request.";
+
+          const userItem1: OrchestrationV2TurnItem = {
+            id: item1Id,
+            threadId: base.thread.id,
+            runId: run1Id,
+            nodeId: root1Id,
+            providerThreadId: ptSourceId,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "user_message",
+            messageId: msg1Id,
+            createdBy: "user",
+            creationSource: "web",
+            inputIntent: "turn_start",
+            text: staleRoster,
+            attachments: [],
+          };
+          const stopItem: OrchestrationV2TurnItem = {
+            id: TurnItemId.make(`stop-req-${options.name}`),
+            threadId: base.thread.id,
+            runId: run1Id,
+            nodeId: root1Id,
+            providerThreadId: ptSourceId,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 2,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "run_interrupt_request",
+            message: "Stopped by the user",
+          };
+
+          harness.setProjection({
+            ...base,
+            runs: [
+              {
+                ...base.runs[0]!,
+                id: run1Id,
+                ordinal: 1,
+                status: "interrupted",
+                providerThreadId: ptSourceId,
+                activeAttemptId: att1Id,
+                rootNodeId: root1Id,
+                userMessageId: msg1Id,
+                startedAt: null,
+                completedAt: now,
+              },
+              {
+                ...base.runs[0]!,
+                id: run2Id,
+                ordinal: 2,
+                status: options.resumeRunStatus,
+                providerThreadId: ptSourceId,
+                activeAttemptId: att2Id,
+                rootNodeId: root2Id,
+                userMessageId: msg2Id,
+                manualContinuationOfRunId: run1Id,
+                startedAt: now,
+                completedAt: now,
+              },
+              {
+                ...base.runs[0]!,
+                ordinal: 3,
+                contextHandoffId: handoffId,
+              },
+            ],
+            attempts: [
+              {
+                ...base.attempts[0]!,
+                id: att1Id,
+                runId: run1Id,
+                rootNodeId: root1Id,
+                providerThreadId: ptSourceId,
+                status: "interrupted",
+              },
+              {
+                ...base.attempts[0]!,
+                id: att2Id,
+                runId: run2Id,
+                rootNodeId: root2Id,
+                providerThreadId: ptSourceId,
+                nativeThreadId: `native-src-${options.name}`,
+                status: "completed",
+              },
+              base.attempts[0]!,
+            ],
+            providerTurns: [
+              {
+                id: ProviderTurnId.make(`pturn-res-team-2-${options.name}`),
+                providerThreadId: ptSourceId,
+                nodeId: root2Id,
+                runAttemptId: att2Id,
+                ordinal: 1,
+                nativeTurnRef: null,
+                status: "completed",
+                startedAt: now,
+                completedAt: now,
+              },
+            ],
+            contextHandoffs: [
+              {
+                id: handoffId,
+                threadId: base.thread.id,
+                targetRunId: base.runs[0]!.id,
+                transferId: null,
+                fromProviderThreadIds: [ptSourceId],
+                toProviderThreadId: ptDest.id,
+                createdByProviderInstanceId: base.thread.providerInstanceId,
+                coveredRunOrdinals: { from: 1, to: 2 },
+                strategy: "full_thread_summary",
+                status: "ready",
+                summaryMessageId: null,
+                summaryText: "Switch history",
+                history: {
+                  coverage: "Prior turns",
+                  messages: [
+                    {
+                      itemId: item1Id,
+                      threadId: base.thread.id,
+                      runId: run1Id,
+                      providerThreadId: ptSourceId,
+                      status: "completed",
+                      role: "user",
+                      kind: "user_message",
+                      text: staleRoster,
+                    },
+                  ],
+                  omittedItems: 0,
+                  omittedItemIds: [],
+                },
+                createdAt: now,
+                updatedAt: now,
+              },
+            ],
+            messages: [
+              {
+                ...base.messages[0]!,
+                id: msg1Id,
+                runId: run1Id,
+                nodeId: root1Id,
+                text: staleRoster,
+                teamRequestText: "Sanitized Team B request.",
+              },
+              {
+                ...base.messages[0]!,
+                id: msg2Id,
+                runId: run2Id,
+                nodeId: root2Id,
+                text: "",
+              },
+              base.messages[0]!,
+            ],
+            turnItems: [userItem1, stopItem],
+          });
+
+          yield* harness.start;
+          const deliveredText = harness.startTurn.mock.calls[0]?.[0]?.message.text ?? "";
+          if (options.resumeRunStatus === "completed") {
+            expect(deliveredText).toContain("Sanitized Team B request.");
+            expect(deliveredText).not.toContain("STALE_ROSTER_MARKER");
+          } else {
+            expect(deliveredText).not.toContain("Sanitized Team B request.");
+            expect(deliveredText).not.toContain("STALE_ROSTER_MARKER");
+          }
+        });
+
+      yield* runCase({ name: "accepted-sanitized", resumeRunStatus: "completed" });
+      yield* runCase({ name: "rolled-back-excluded", resumeRunStatus: "rolled_back" });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

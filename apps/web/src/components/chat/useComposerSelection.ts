@@ -30,10 +30,13 @@ import {
   useComposerDraftStore,
 } from "../../composerDraftStore";
 import {
+  getExplicitBillingModelBlockReason,
   getStartedThreadModelChangeBlockReason,
   deriveLockedProvider,
   makeModelDisabledReason,
 } from "../ChatView.logic";
+import { providerInstanceEntriesFor } from "../../providerInstances";
+import { isExplicitBillingAccountRequiredInstanceId } from "@egresscode/shared/usageLimits";
 interface ComposerSelectionInput {
   readonly environmentId: EnvironmentId;
   readonly composerDraftTarget: ComposerThreadTarget;
@@ -105,6 +108,9 @@ export function useComposerSelection(input: ComposerSelectionInput) {
   const handleRuntimeModeChangeStable = useStableCallback(handleRuntimeModeChange);
 
   const openProviderSetup = (instanceId: ProviderInstanceId) => {
+    if (isExplicitBillingAccountRequiredInstanceId(instanceId)) {
+      return;
+    }
     void navigate({
       to: "/settings/providers",
       search: { environmentId, instanceId },
@@ -117,7 +123,13 @@ export function useComposerSelection(input: ComposerSelectionInput) {
   const hasStartedSession = activeRuntime !== null;
   const runtimeProviderInstanceId = activeRuntime?.providerInstanceId ?? null;
   const currentModelSelection = activeThread?.modelSelection ?? null;
-  const getModelDisabledReason = makeModelDisabledReason(
+  const activeProjectId = activeThread?.projectId ?? draftThread?.projectId ?? null;
+  const providerInstanceEntries = providerInstanceEntriesFor(
+    providerStatuses,
+    settings,
+    activeProjectId,
+  );
+  const baseGetModelDisabledReason = makeModelDisabledReason(
     currentModelSelection
       ? {
           hasStartedSession,
@@ -128,6 +140,16 @@ export function useComposerSelection(input: ComposerSelectionInput) {
       : null,
     messages,
   );
+  const getModelDisabledReason = (instanceId: ProviderInstanceId, model: string): string | null =>
+    baseGetModelDisabledReason(instanceId, model) ??
+    getExplicitBillingModelBlockReason({
+      instanceId,
+      model,
+      entries: providerInstanceEntries,
+      settings,
+      projectId: activeProjectId,
+      resolve: messages,
+    });
 
   const onProviderModelSelect = (
     instanceId: ProviderInstanceId,
@@ -135,6 +157,23 @@ export function useComposerSelection(input: ComposerSelectionInput) {
     options?: { focusComposer?: boolean },
   ) => {
     if (!activeThread) return;
+    if (isExplicitBillingAccountRequiredInstanceId(instanceId)) {
+      if (options?.focusComposer !== false) scheduleComposerFocus();
+      return;
+    }
+    if (
+      getExplicitBillingModelBlockReason({
+        instanceId,
+        model,
+        entries: providerInstanceEntries,
+        settings,
+        projectId: activeProjectId,
+        resolve: messages,
+      }) !== null
+    ) {
+      if (options?.focusComposer !== false) scheduleComposerFocus();
+      return;
+    }
     const entry = providerStatuses.find((snapshot) => snapshot.instanceId === instanceId);
     const resolvedDriverKind = entry?.driver ?? null;
     if (
@@ -184,6 +223,14 @@ export function useComposerSelection(input: ComposerSelectionInput) {
       draft?.modelSelectionByProvider[shownInstanceId] ?? activeThread.modelSelection;
     if (
       !resolvedModel ||
+      getExplicitBillingModelBlockReason({
+        instanceId,
+        model: resolvedModel,
+        entries: providerInstanceEntries,
+        settings,
+        projectId: activeProjectId,
+        resolve: messages,
+      }) !== null ||
       (instanceId === shownInstanceId &&
         shownSelection.instanceId === instanceId &&
         shownSelection.model === resolvedModel)
@@ -233,7 +280,7 @@ export function useComposerSelection(input: ComposerSelectionInput) {
       explicit: true,
       replaceOptions: true,
     });
-    setStickyComposerModelSelection(nextModelSelection);
+    setStickyComposerModelSelection(nextModelSelection, environmentId);
     if (!isLocalDraftThread) applyThreadModelPick(threadRef);
     if (options?.focusComposer !== false) scheduleComposerFocus();
   };

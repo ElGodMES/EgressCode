@@ -12,6 +12,7 @@ import {
 } from "@egresscode/contracts";
 import { formatHostForUrl, isWildcardHost } from "@egresscode/shared/hostClassification";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
+import { canAutomaticallySelectProvider } from "@egresscode/shared/usageLimits";
 import * as Cause from "effect/Cause";
 import * as Console from "effect/Console";
 import * as Context from "effect/Context";
@@ -283,38 +284,54 @@ const resolveAutoBootstrapWelcomeTargets = Effect.gen(function* () {
     if (existingThread === undefined) {
       const serverSettings = yield* ServerSettings.ServerSettingsService;
       const settings = yield* serverSettings.getSettings;
-      const launched = yield* threadLaunch
-        .launch({
-          commandId: CommandId.make(yield* randomUUID),
-          projectId: project.id,
-          title: "New thread",
-          modelSelection:
-            resolveProjectSettings(settings, project.id, project).settings.defaultModelSelection ??
-            threadModelSelection,
-          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-          runtimeMode: resolveProjectSettings(settings, project.id, project).settings
-            .defaultRuntimeMode,
-          workspaceStrategy: { type: "root" },
-          createdBy: "system",
-          creationSource: "server",
-        })
-        .pipe(
-          // The bootstrap thread is optional; its launch must not prevent opening the app.
-          Effect.catchTags({
-            ThreadManagementProviderInstanceDisabledError: (error) =>
-              Effect.logInfo("Skipped bootstrap thread because its provider instance is disabled", {
-                projectId: project.id,
-                instanceId: error.instanceId,
-              }).pipe(Effect.as(undefined)),
-            ThreadLaunchError: (error) =>
-              Effect.logWarning("Failed to launch bootstrap thread", {
-                projectId: project.id,
-                operation: error.operation,
-              }).pipe(Effect.as(undefined)),
-          }),
+      const resolvedSettings = resolveProjectSettings(settings, project.id, project).settings;
+      const effectiveDefault = resolvedSettings.defaultModelSelection;
+      if (
+        effectiveDefault === null &&
+        !canAutomaticallySelectProvider(threadModelSelection, { settings })
+      ) {
+        yield* Effect.logInfo(
+          "Skipped bootstrap thread because its automatic provider requires explicit billing selection",
+          {
+            projectId: project.id,
+            instanceId: threadModelSelection.instanceId,
+          },
         );
-      bootstrapProjectId = project.id;
-      bootstrapThreadId = launched?.threadId;
+        bootstrapProjectId = project.id;
+      } else {
+        const launched = yield* threadLaunch
+          .launch({
+            commandId: CommandId.make(yield* randomUUID),
+            projectId: project.id,
+            title: "New thread",
+            modelSelection: effectiveDefault ?? threadModelSelection,
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: resolvedSettings.defaultRuntimeMode,
+            workspaceStrategy: { type: "root" },
+            createdBy: "system",
+            creationSource: "server",
+          })
+          .pipe(
+            // The bootstrap thread is optional; its launch must not prevent opening the app.
+            Effect.catchTags({
+              ThreadManagementProviderInstanceDisabledError: (error) =>
+                Effect.logInfo(
+                  "Skipped bootstrap thread because its provider instance is disabled",
+                  {
+                    projectId: project.id,
+                    instanceId: error.instanceId,
+                  },
+                ).pipe(Effect.as(undefined)),
+              ThreadLaunchError: (error) =>
+                Effect.logWarning("Failed to launch bootstrap thread", {
+                  projectId: project.id,
+                  operation: error.operation,
+                }).pipe(Effect.as(undefined)),
+            }),
+          );
+        bootstrapProjectId = project.id;
+        bootstrapThreadId = launched?.threadId;
+      }
     } else {
       bootstrapProjectId = project.id;
       bootstrapThreadId = existingThread.id;

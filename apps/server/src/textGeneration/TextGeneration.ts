@@ -8,7 +8,11 @@ import {
   resolveProjectProviderInstanceEnabled,
 } from "@egresscode/contracts";
 import * as DateTime from "effect/DateTime";
-import { exhaustedUsageWindow } from "@egresscode/shared/usageLimits";
+import {
+  canAutomaticallySubstituteProvider,
+  exhaustedUsageWindow,
+  requiresExplicitBillingSelection,
+} from "@egresscode/shared/usageLimits";
 import { fallbackTextGenerationModelSelection } from "@egresscode/shared/serverSettings";
 import * as ServerSettings from "../serverSettings.ts";
 import type { ProviderTextGeneration } from "@egresscode/provider-core/server/textGeneration";
@@ -104,6 +108,9 @@ export const make = Effect.gen(function* () {
     );
     const now = DateTime.toEpochMillis(yield* DateTime.now);
     const selected = snapshots.find((provider) => provider.instanceId === selection.instanceId);
+    const isExplicitOpenAISelection =
+      !textGeneratorCannotRun &&
+      requiresExplicitBillingSelection(selection, { providers: snapshots });
     // Only a failed probe counts: a pending one is also not installed yet.
     const unusable =
       textGeneratorCannotRun ||
@@ -113,7 +120,10 @@ export const make = Effect.gen(function* () {
             ?.supportsTextGeneration === false ||
           (selected.status === "error" &&
             (!selected.installed || selected.auth.status === "unauthenticated"))));
-    if (unusable || exhaustedUsageWindow(selected, now, selection.model)) {
+    if (
+      !isExplicitOpenAISelection &&
+      (unusable || exhaustedUsageWindow(selected, now, selection.model))
+    ) {
       const settings = yield* serverSettings.getSettings.pipe(
         Effect.mapError(
           (cause) =>
@@ -124,26 +134,33 @@ export const make = Effect.gen(function* () {
             }),
         ),
       );
-      selection =
-        fallbackTextGenerationModelSelection(
-          settings.providerInstances,
-          (instanceId, driver, model) => {
-            const provider = snapshots.find((candidate) => candidate.instanceId === instanceId);
-            return (
-              instanceId !== selection.instanceId &&
-              provider?.enabled === true &&
-              resolveProjectProviderInstanceEnabled(settings, projectId ?? null, instanceId) &&
-              provider.installed &&
-              provider.auth.status !== "unauthenticated" &&
-              provider.status !== "error" &&
-              isProviderAvailable(provider) &&
-              isProviderTextGenerationCapable(provider) &&
-              (operation !== "generateReviewGuide" || INVESTIGATING_DRIVERS.has(driver)) &&
-              !exhaustedUsageWindow(provider, now, model)
-            );
-          },
-          { defaultModelSelection: settings.defaultModelSelection },
-        ) ?? selection;
+      const billingSources = { providers: snapshots, settings };
+      const substitutionFrom = textGeneratorCannotRun ? null : selection;
+      if (textGeneratorCannotRun || !requiresExplicitBillingSelection(selection, billingSources)) {
+        selection =
+          fallbackTextGenerationModelSelection(
+            settings.providerInstances,
+            (instanceId, _driver, model) => {
+              const provider = snapshots.find((candidate) => candidate.instanceId === instanceId);
+              return (
+                instanceId !== selection.instanceId &&
+                provider !== undefined &&
+                canAutomaticallySubstituteProvider(substitutionFrom, provider, billingSources) &&
+                provider.enabled &&
+                resolveProjectProviderInstanceEnabled(settings, projectId ?? null, instanceId) &&
+                provider.installed &&
+                provider.auth.status !== "unauthenticated" &&
+                provider.status !== "error" &&
+                isProviderAvailable(provider) &&
+                isProviderTextGenerationCapable(provider) &&
+                (operation !== "generateReviewGuide" ||
+                  INVESTIGATING_DRIVERS.has(provider.driver)) &&
+                !exhaustedUsageWindow(provider, now, model)
+              );
+            },
+            { defaultModelSelection: settings.defaultModelSelection },
+          ) ?? selection;
+      }
     }
     if (textGeneratorCannotRun && selection.instanceId === textGeneratorId) {
       return yield* new TextGenerationError({

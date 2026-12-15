@@ -1,16 +1,20 @@
 import { assert, it } from "@effect/vitest";
 import {
   MessageId,
+  ProviderDriverKind,
   ProviderThreadId,
   RunAttemptId,
   RunId,
   type OrchestrationV2Run,
 } from "@egresscode/contracts";
+import * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";
 
 import {
   cancelledRosterTaskWork,
   cancelledTurnItemWork,
+  continuationFailedBeforePrompt,
+  continuationStartRetryDelayMs,
   isAwaitedWork,
   isRestartNoteContinuation,
   pendingRestartCancelledBackgroundWork,
@@ -275,5 +279,49 @@ it("counts a prompted mid-turn or chained continuation as delivering the note", 
       attempts,
     }),
     [],
+  );
+});
+
+it("treats marked unsent OpenCode2 provider turns as failed before prompt for continuation retry", () => {
+  const source = run(1, codexThread, { status: "cancelled" });
+  const failedContinuation = run(2, codexThread, {
+    status: "failed",
+    restartContinuationOfRunId: source.id,
+  });
+  const unsentTurn = ProviderAdapter.markPromptUnsent({
+    runAttemptId: failedContinuation.activeAttemptId!,
+    nativeTurnRef: {
+      driver: ProviderDriverKind.make("opencode"),
+      nativeId: `msg_ec_turn_ses_1:${failedContinuation.activeAttemptId}`,
+      strength: "weak" as const,
+    },
+    status: "failed" as const,
+  });
+  const acceptedTurn = {
+    runAttemptId: failedContinuation.activeAttemptId!,
+    nativeTurnRef: {
+      driver: ProviderDriverKind.make("opencode"),
+      nativeId: `msg_ec_turn_ses_1:${failedContinuation.activeAttemptId}`,
+      strength: "weak" as const,
+    },
+    status: "failed" as const,
+  };
+
+  assert.isTrue(continuationFailedBeforePrompt(failedContinuation, [unsentTurn]));
+  assert.equal(
+    continuationStartRetryDelayMs(failedContinuation, {
+      runs: [source, failedContinuation],
+      providerTurns: [unsentTurn],
+      turnItems: [],
+    }),
+    60_000,
+  );
+  assert.isFalse(continuationFailedBeforePrompt(failedContinuation, [acceptedTurn]));
+  assert.isUndefined(
+    continuationStartRetryDelayMs(failedContinuation, {
+      runs: [source, failedContinuation],
+      providerTurns: [acceptedTurn],
+      turnItems: [],
+    }),
   );
 });

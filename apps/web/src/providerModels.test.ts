@@ -1,11 +1,18 @@
 import {
   ProviderDriverKind,
+  ProviderInstanceId,
   type ModelCapabilities,
+  type ServerProvider,
   type ServerProviderModel,
 } from "@egresscode/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { getProviderModelCapabilities } from "./providerModels";
+import {
+  getProviderModelCapabilities,
+  hasRuntimeModelCatalog,
+  keepsUnavailableModelOptions,
+  resolveSelectableProvider,
+} from "./providerModels";
 
 const PROVIDER = ProviderDriverKind.make("claudeAgent");
 
@@ -60,5 +67,29 @@ describe("getProviderModelCapabilities", () => {
     expect(getProviderModelCapabilities(models, " custom-model ", PROVIDER)).toEqual(
       customCapabilities,
     );
+  });
+});
+
+describe("native OpenAI model catalog and provider fallback guards", () => {
+  it("preserves unavailable models for native OpenAI and never switches into OpenAI on fallback", () => {
+    const openAi = ProviderDriverKind.make("openai");
+    const codex = ProviderDriverKind.make("codex");
+    expect(hasRuntimeModelCatalog(openAi)).toBe(true);
+    expect(keepsUnavailableModelOptions(openAi, "gpt-6-luna")).toBe(true);
+
+    const openAiProvider = {
+      instanceId: ProviderInstanceId.make("openai-work"),
+      driver: openAi,
+      enabled: true,
+    } as ServerProvider;
+    const disabledCodex = {
+      instanceId: ProviderInstanceId.make("codex"),
+      driver: codex,
+      enabled: false,
+    } as ServerProvider;
+
+    expect(
+      resolveSelectableProvider([openAiProvider, disabledCodex], disabledCodex.instanceId),
+    ).toBe(codex);
   });
 });

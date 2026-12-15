@@ -10,6 +10,7 @@ import type {
   OrchestrationV2Subagent,
   OrchestrationV2TurnItem,
 } from "@egresscode/contracts";
+import * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
 import { subagentHoldsCompletion } from "@egresscode/provider-core/server/subagentProjection";
 import { backgroundWorkHoldsCompletion } from "@egresscode/shared/orchestrationV2PendingBackgroundWork";
 import {
@@ -149,7 +150,9 @@ export function restartCancelledBackgroundWorkNote(work: ReadonlyArray<Work>): s
 type ProviderTurnState = Pick<
   OrchestrationV2ProviderTurn,
   "runAttemptId" | "providerThreadId" | "status"
->;
+> & {
+  readonly nativeTurnRef?: OrchestrationV2ProviderTurn["nativeTurnRef"] | undefined;
+};
 
 export function isRestartNoteSource(
   source: Pick<OrchestrationV2Run, "status" | "activeAttemptId" | "restartCancelledBackgroundWork">,
@@ -279,12 +282,14 @@ export function delegatedTaskResultRun(
 /** The provider never accepted this continuation's prompt, so starting it again repeats nothing. */
 export function continuationFailedBeforePrompt(
   run: Pick<OrchestrationV2Run, "status" | "activeAttemptId" | "restartContinuationOfRunId">,
-  providerTurns: ReadonlyArray<Pick<ProviderTurnState, "runAttemptId">>,
+  providerTurns: ReadonlyArray<Pick<ProviderTurnState, "runAttemptId" | "nativeTurnRef">>,
 ): boolean {
   return (
     run.status === "failed" &&
     run.restartContinuationOfRunId !== undefined &&
-    !providerTurns.some((turn) => turn.runAttemptId === run.activeAttemptId)
+    !providerTurns.some(
+      (turn) => turn.runAttemptId === run.activeAttemptId && !ProviderAdapter.isPromptUnsent(turn),
+    )
   );
 }
 
@@ -295,7 +300,9 @@ export function continuationStartRetryDelayMs(
   run: OrchestrationV2Run,
   projection: {
     readonly runs: ReadonlyArray<OrchestrationV2Run>;
-    readonly providerTurns: ReadonlyArray<Pick<ProviderTurnState, "runAttemptId">>;
+    readonly providerTurns: ReadonlyArray<
+      Pick<ProviderTurnState, "runAttemptId" | "nativeTurnRef">
+    >;
     readonly turnItems: Parameters<typeof latestRootProviderFailure>[1];
   },
 ): number | undefined {

@@ -8,6 +8,7 @@ import {
   type ProjectSettingsOverrides,
   resolveProjectProviderInstanceEnabled,
   resolveTextGenerationSelectionEnabled,
+  textGeneratorForSelection,
   type ResolvedServerSettings,
   type ServerSettings,
   type EcProjectFile,
@@ -17,6 +18,10 @@ import {
 import { readCustomModelEntries } from "./model.ts";
 import { normalizeProjectPathForComparison } from "./path.ts";
 import { fallbackTextGenerationModelSelection } from "./serverSettings.ts";
+import {
+  canAutomaticallySelectProvider,
+  canAutomaticallySubstituteProvider,
+} from "./usageLimits.ts";
 
 export type ProjectSettingSource = "environment" | "project" | "ec.json";
 
@@ -137,6 +142,8 @@ function resolveProjectOverrides(
     const value = overrides[key];
     // Forward-compatible decoding can leave a present undefined, which is not an override.
     if (value === undefined) continue;
+    const billingSources = { settings };
+    let skipSelectionOverride = false;
     if (
       (key === "textGenerationModelSelection" || key === "defaultModelSelection") &&
       value !== undefined &&
@@ -147,12 +154,12 @@ function resolveProjectOverrides(
           : resolveProjectProviderInstanceEnabled
       )(settings, projectId, (value as ModelSelection).instanceId)
     ) {
-      continue;
+      skipSelectionOverride = true;
     }
     // Clients resolve a hidden model to the catalog's first visible one, so a
     // hidden project default would silently pick a model nobody chose.
     // Custom models stay visible even when listed as hidden, as in the clients.
-    if (key === "defaultModelSelection" && value !== null) {
+    if (!skipSelectionOverride && key === "defaultModelSelection" && value !== null) {
       const { instanceId, model } = value as ModelSelection;
       const config = settings.providerInstances[instanceId]?.config as
         | { customModels?: unknown }
@@ -161,17 +168,54 @@ function resolveProjectOverrides(
         settings.providerModelPreferences?.[instanceId]?.hiddenModels.includes(model) &&
         !readCustomModelEntries(config?.customModels).some((entry) => entry.slug === model)
       ) {
+        skipSelectionOverride = true;
+      }
+    }
+    if (skipSelectionOverride) {
+      const overrideSelection = value as ModelSelection;
+      const overrideIsTextGenerator =
+        key === "textGenerationModelSelection" &&
+        textGeneratorForSelection(settings, overrideSelection.instanceId) !== undefined;
+      if (
+        !overrideIsTextGenerator &&
+        !canAutomaticallySelectProvider(overrideSelection, billingSources)
+      ) {
+        effective[key] = value;
+        sources[key] = "project";
         continue;
       }
+      const envSelection = effective[key] as ModelSelection | null;
+      const envIsTextGenerator =
+        key === "textGenerationModelSelection" &&
+        envSelection !== null &&
+        textGeneratorForSelection(settings, envSelection.instanceId) !== undefined;
+      const fromTarget = overrideIsTextGenerator ? null : overrideSelection;
+      if (
+        envSelection !== null &&
+        !envIsTextGenerator &&
+        !canAutomaticallySubstituteProvider(fromTarget, envSelection, billingSources)
+      ) {
+        effective[key] = value;
+        sources[key] = "project";
+      }
+      continue;
     }
     effective[key] = value;
     sources[key] = "project";
   }
   const textGeneration = effective.textGenerationModelSelection as ModelSelection;
-  if (!resolveTextGenerationSelectionEnabled(settings, projectId, textGeneration.instanceId)) {
+  const textGenerationIsTextGenerator =
+    textGeneratorForSelection(settings, textGeneration.instanceId) !== undefined;
+  if (
+    !resolveTextGenerationSelectionEnabled(settings, projectId, textGeneration.instanceId) &&
+    (textGenerationIsTextGenerator || canAutomaticallySelectProvider(textGeneration, { settings }))
+  ) {
+    const fromTarget = textGenerationIsTextGenerator ? null : textGeneration;
     const fallback = fallbackTextGenerationModelSelection(
       settings.providerInstances,
-      (instanceId) => resolveProjectProviderInstanceEnabled(settings, projectId, instanceId),
+      (instanceId) =>
+        canAutomaticallySubstituteProvider(fromTarget, instanceId, { settings }) &&
+        resolveProjectProviderInstanceEnabled(settings, projectId, instanceId),
       { defaultModelSelection: effective.defaultModelSelection as ModelSelection | null },
     );
     if (fallback !== null) effective.textGenerationModelSelection = fallback;

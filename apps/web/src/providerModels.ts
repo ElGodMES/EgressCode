@@ -4,17 +4,22 @@ import {
   defaultInstanceIdForDriver,
   ProviderDriverKind,
   type ModelCapabilities,
-  type ProviderInstanceId,
+  ProviderInstanceId,
   type ServerProvider,
   type ServerProviderModel,
 } from "@egresscode/contracts";
 import { createModelCapabilities, resolveSelectableModel } from "@egresscode/shared/model";
+import {
+  canAutomaticallySelectProvider,
+  resolveProviderBillingDriver,
+} from "@egresscode/shared/usageLimits";
 
 const EMPTY_CAPABILITIES: ModelCapabilities = createModelCapabilities({
   optionDescriptors: [],
 });
 const DEFAULT_DRIVER_KIND = ProviderDriverKind.make("codex");
 const RUNTIME_MODEL_CATALOG_DRIVERS: ReadonlySet<string> = new Set([
+  "openai",
   "opencode",
   "antigravity",
   "cursor",
@@ -81,7 +86,20 @@ export function resolveSelectableProvider(
   if (requestedEntry?.enabled) {
     return requestedEntry.driver;
   }
-  return providers.find((candidate) => candidate.enabled)?.driver ?? DEFAULT_DRIVER_KIND;
+  if (
+    provider != null &&
+    !canAutomaticallySelectProvider(ProviderInstanceId.make(provider), { providers })
+  ) {
+    return (
+      resolveProviderBillingDriver(ProviderInstanceId.make(provider), { providers }) ??
+      DEFAULT_DRIVER_KIND
+    );
+  }
+  return (
+    providers.find(
+      (candidate) => candidate.enabled && canAutomaticallySelectProvider(candidate, { providers }),
+    )?.driver ?? DEFAULT_DRIVER_KIND
+  );
 }
 
 export function getProviderModelCapabilities(

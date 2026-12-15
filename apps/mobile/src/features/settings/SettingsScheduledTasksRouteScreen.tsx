@@ -31,6 +31,10 @@ import {
 } from "@egresscode/client-runtime/state/runtime";
 import { resolvePastedPath } from "@egresscode/shared/path";
 import {
+  canAutomaticallySelectProvider,
+  canAutomaticallySubstituteProvider,
+} from "@egresscode/shared/usageLimits";
+import {
   DEFAULT_WEBHOOK_PROMPT,
   emptyWebhookFilterDraft,
   parseMaxDeliveryAge,
@@ -760,7 +764,7 @@ function TaskForm({
   // Bound runs use the thread's current model, so the locked row shows that one.
   const shownSelection =
     draft.threadId === null ? draft.modelSelection : (boundThread?.modelSelection ?? null);
-  const modelOptions = buildModelOptions(config, null, undefined, draft.projectId);
+  const modelOptions = buildModelOptions(config, shownSelection, undefined, draft.projectId);
   // Existing webhook tasks keep the option so they can still switch to a timer.
   const webhookDenial = managedCapabilityDenial(config?.managedPolicy, "webhookTasks", m);
   const canOperate = useAtomValue(
@@ -981,20 +985,30 @@ function TaskForm({
               const project = projects.find((item) => item.id === id);
               if (!project) return;
               setEnvironmentDraft((current) => {
+                const billingSources = {
+                  providers: config?.providers,
+                  settings: config?.settings,
+                };
+                const nextDefault = scheduledTaskDefaultModel(config, project);
                 const keepsExplicitModel =
                   current.modelSelectionIsExplicit &&
                   (current.modelSelection === null ||
+                    !canAutomaticallySelectProvider(current.modelSelection, billingSources) ||
                     !config?.settings ||
                     resolveProjectProviderInstanceEnabled(
                       config.settings,
                       project.id,
                       current.modelSelection.instanceId,
-                    ));
+                    ) ||
+                    (nextDefault !== null &&
+                      !canAutomaticallySubstituteProvider(
+                        current.modelSelection,
+                        nextDefault,
+                        billingSources,
+                      )));
                 return {
                   ...changeDraftProject(current, project.id),
-                  modelSelection: keepsExplicitModel
-                    ? current.modelSelection
-                    : scheduledTaskDefaultModel(config, project),
+                  modelSelection: keepsExplicitModel ? current.modelSelection : nextDefault,
                   modelSelectionIsExplicit: keepsExplicitModel,
                 };
               });

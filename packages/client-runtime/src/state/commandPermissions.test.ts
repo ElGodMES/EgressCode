@@ -152,6 +152,50 @@ describe("command permissions", () => {
     }),
   );
 
+  it.effect.each([
+    WS_METHODS.providerAuthStart,
+    WS_METHODS.providerAuthRespond,
+    WS_METHODS.providerAuthComplete,
+    WS_METHODS.providerAuthCancel,
+    WS_METHODS.providerAuthLogout,
+  ])("requires the destination provider grant for %s", (method) =>
+    Effect.gen(function* () {
+      const registry = yield* setup;
+      registry.mount(sessions(other));
+      const command = createCommandPermissions(runtime, method);
+      registry.set(sessions(env), AsyncResult.success(grant(true)));
+      expect(registry.get(command.permissionAtom(env))).toBe(false);
+      expect(yield* command.authorize(registry, env).pipe(Effect.flip)).toMatchObject({
+        _tag: "EnvironmentAuthorizationError",
+        requiredPermission: AuthProvidersManageScope,
+        requiredScope: AuthOrchestrationOperateScope,
+      });
+
+      registry.set(
+        sessions(env),
+        AsyncResult.success({
+          ...grant(false),
+          scopes: [AuthProvidersManageScope],
+          permissions: [AuthProvidersManageScope],
+        }),
+      );
+      expect(registry.get(command.permissionAtom(env))).toBe(true);
+      yield* command.authorize(registry, env);
+
+      registry.set(sessions(other), AsyncResult.success(grant(false)));
+      expect(registry.get(command.permissionAtom(other))).toBe(false);
+      expect((yield* command.authorize(registry, other).pipe(Effect.flip))._tag).toBe(
+        "EnvironmentAuthorizationError",
+      );
+
+      registry.set(sessions(env), AsyncResult.success(grant(false)));
+      expect(registry.get(command.permissionAtom(env))).toBe(false);
+      expect((yield* command.authorize(registry, env).pipe(Effect.flip))._tag).toBe(
+        "EnvironmentAuthorizationError",
+      );
+    }),
+  );
+
   it.effect("requires the destination providers:manage grant to update a provider", () =>
     Effect.gen(function* () {
       const registry = yield* setup;

@@ -18,6 +18,7 @@ import {
 import { latestRootProviderFailure } from "@egresscode/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import {
+  canAutomaticallySubstituteProvider,
   createUsageLimitCircuitBreaker,
   isUsageLimitAlternateEligible,
   type UsageLimitCircuitBreaker,
@@ -216,6 +217,14 @@ export function resolveEligibleRoleFallbackSelection(input: {
     (provider) => provider.instanceId === fallback.instanceId,
   );
   if (targetProvider === undefined) {
+    return null;
+  }
+  if (
+    !canAutomaticallySubstituteProvider(input.limitedSelection, targetProvider, {
+      providers: input.providers,
+      settings: input.settings,
+    })
+  ) {
     return null;
   }
   const targetModel =

@@ -7,8 +7,11 @@ import {
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
   type VcsListRefsResult,
 } from "@egresscode/contracts";
+import { createExplicitBillingAccountRequiredSelection } from "@egresscode/shared/usageLimits";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
@@ -36,6 +39,8 @@ const mocks = vi.hoisted(() => ({
   serverConfig: vi.fn(),
   openScratch: vi.fn(),
   prepareTriage: vi.fn(),
+  setStickyModel: vi.fn(),
+  useStickyModel: vi.fn(() => null),
 }));
 vi.mock("../../state/atom-registry", () => ({
   appAtomRegistry: {
@@ -89,13 +94,13 @@ vi.mock("../../state/use-composer-drafts", () => ({
   retargetNewTaskDraft: mocks.retargetDraft,
   updateComposerDraftSettings: mocks.writeSettings,
   setComposerDraftText: mocks.writeText,
-  useStickyComposerModelSelection: () => null,
+  useStickyComposerModelSelection: mocks.useStickyModel,
   isNewTaskDraftKey: (key: string) => key.startsWith("new-task:"),
   clearComposerDraft: vi.fn(),
   appendComposerDraftAttachments: vi.fn(),
   removeComposerDraftAttachment: vi.fn(),
   replaceComposerDraftAttachments: vi.fn(),
-  setStickyComposerModelSelection: vi.fn(),
+  setStickyComposerModelSelection: mocks.setStickyModel,
   setComposerDraftContext: vi.fn(),
   scheduleUnusedComposerAttachmentCleanup: vi.fn(),
   isComposerDraftEmpty: (draft: ComposerDraft) =>
@@ -221,7 +226,6 @@ function setup() {
     // Mirrors the draft screen applying its route project on mount, before the provider's effects run.
     useEffect(() => {
       if (props.pickOnMount) value.setProject(props.pickOnMount);
-      // oxlint-disable-next-line react/exhaustive-effect-dependencies -- picks once on mount; setProject changes every render
     }, []);
     return null;
   }
@@ -461,3 +465,82 @@ it.each([
     expect(screen.current.selectedProject).toEqual(screen.projects[expectedProject]);
   },
 );
+
+it("passes explicit environmentId to mobile sticky writes, forwards billing lookup on retarget, and blocks placeholder outbox enqueue", async () => {
+  using screen = setup();
+  const workOpenAi = ProviderInstanceId.make("work-openai");
+  mocks.serverConfig.mockReturnValue({
+    providers: [
+      {
+        instanceId: workOpenAi,
+        driver: ProviderDriverKind.make("openai"),
+        displayName: "Work OpenAI",
+        enabled: true,
+        installed: true,
+        status: "ready",
+        availability: "available",
+        auth: { status: "authenticated" },
+        models: [
+          {
+            slug: "gpt-6-luna",
+            name: "GPT-6 Luna",
+            isCustom: false,
+            isDefault: true,
+            capabilities: null,
+          },
+        ],
+      },
+    ],
+    settings: {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: {
+        [workOpenAi]: { driver: ProviderDriverKind.make("openai"), enabled: true, config: {} },
+      },
+    },
+  });
+  await screen.render(true);
+
+  expect(mocks.useStickyModel).toHaveBeenCalledWith(
+    EnvironmentId.make("one"),
+    expect.any(Function),
+  );
+
+  // Native-only catalog with no default leaves selectedModel null so no account is auto-billed.
+  expect(screen.current.selectedModel).toBeNull();
+
+  // Explicit placeholder on draft cannot produce a queued outbox message.
+  const draftKey = screen.current.draftKey!;
+  act(() => {
+    screen.current.setPrompt("Blocked prompt");
+    mocks.writeSettings(draftKey, {
+      modelSelection: createExplicitBillingAccountRequiredSelection("gpt-5.4"),
+    });
+  });
+  expect(
+    screen.current.buildPendingTaskMessage({
+      threadId: "t-blocked",
+      messageId: "m-blocked",
+      commandId: "c-blocked",
+      createdAt: "2026-10-26T00:00:00Z",
+    }),
+  ).toBeNull();
+
+  // Picking a real OpenAI account stamps sticky state with explicit environmentId.
+  act(() => {
+    screen.current.setSelectedModelKey(`${workOpenAi}:gpt-6-luna`);
+  });
+  expect(mocks.setStickyModel).toHaveBeenCalledWith(
+    { instanceId: workOpenAi, model: "gpt-6-luna" },
+    EnvironmentId.make("one"),
+  );
+
+  // Switching environments forwards billingSourcesForEnvironment to retargetNewTaskDraft.
+  await act(async () => {
+    screen.current.selectEnvironment(EnvironmentId.make("two"));
+  });
+  expect(mocks.retargetDraft).toHaveBeenLastCalledWith(
+    draftKey,
+    { environmentId: EnvironmentId.make("two"), projectId: ProjectId.make("b") },
+    expect.objectContaining({ billingSourcesForEnvironment: expect.any(Function) }),
+  );
+});

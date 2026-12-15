@@ -1,4 +1,5 @@
 import type { OrchestrationV2Run, OrchestrationV2ThreadProjection } from "@egresscode/contracts";
+import * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
 
 export function unsentManualContinuationSource(
   run: OrchestrationV2Run | undefined,
@@ -7,7 +8,11 @@ export function unsentManualContinuationSource(
   let sourceId = run?.manualContinuationOfRunId;
   if (sourceId === undefined) return undefined;
   const runs = new Map(projection.runs.map((source) => [source.id, source]));
-  const acceptedAttempts = new Set(projection.providerTurns.map((turn) => turn.runAttemptId));
+  const acceptedAttempts = new Set(
+    projection.providerTurns
+      .filter((turn) => !ProviderAdapter.isPromptUnsent(turn))
+      .map((turn) => turn.runAttemptId),
+  );
   const latestAttempt = (
     runId: OrchestrationV2Run["id"],
     matches: (attempt: (typeof projection.attempts)[number]) => boolean,

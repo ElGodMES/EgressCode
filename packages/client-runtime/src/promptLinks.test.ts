@@ -169,4 +169,48 @@ describe("resolvePromptLinkModelSelection", () => {
       resolvePromptLinkModelSelection(providers, { provider: "cursor", model: null }),
     ).toBeNull();
   });
+
+  it("never automatically selects a native OpenAI account regardless of catalog order or model", () => {
+    const savedWork = {
+      instanceId: ProviderInstanceId.make("saved-work"),
+      driver: ProviderDriverKind.make("openai"),
+      enabled: true,
+      status: "ready" as const,
+      models: [{ slug: "gpt-6-luna", name: "GPT-6 Luna", isDefault: true }],
+    };
+    const personal = {
+      instanceId: ProviderInstanceId.make("private"),
+      driver: ProviderDriverKind.make("openai"),
+      enabled: true,
+      status: "ready" as const,
+      models: [{ slug: "gpt-6-luna", name: "GPT-6 Luna", isDefault: true }],
+    };
+
+    for (const ordered of [
+      [savedWork, personal],
+      [personal, savedWork],
+    ]) {
+      expect(
+        resolvePromptLinkModelSelection(ordered, { provider: "openai", model: null }),
+      ).toBeNull();
+      expect(
+        resolvePromptLinkModelSelection(ordered, { provider: "openai", model: "gpt-6-luna" }),
+      ).toBeNull();
+      expect(
+        resolvePromptLinkModelSelection(ordered, { provider: "OPENAI", model: "missing-model" }),
+      ).toBeNull();
+    }
+
+    // Normal non-native resolution remains unchanged alongside ready OpenAI accounts.
+    const claude = provider("work-claude", "claudeAgent");
+    expect(
+      resolvePromptLinkModelSelection([savedWork, claude, personal], {
+        provider: "claude",
+        model: "small",
+      }),
+    ).toEqual({
+      selection: { instanceId: "work-claude", model: "small" },
+      exact: true,
+    });
+  });
 });

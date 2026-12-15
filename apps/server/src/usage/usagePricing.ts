@@ -327,7 +327,14 @@ function resolveRate(table: RateTable, model: string): ModelRate | null {
 
 export type PricedRecord = Pick<
   UsageRecord,
-  "model" | "rateModel" | "totals" | "cacheCreation1hTokens" | "speed" | "reportedCostUsd"
+  | "model"
+  | "rateModel"
+  | "totals"
+  | "cacheCreation1hTokens"
+  | "speed"
+  | "reportedCostUsd"
+  | "estimatedCategoryCostUsd"
+  | "estimatedCacheSavingsUsd"
 >;
 
 function recordRate(table: RateTable, record: PricedRecord): ModelRate | null {
@@ -386,6 +393,27 @@ export function priceUsage(
     override === undefined && reportedCostUsd !== null && Number.isFinite(reportedCostUsd)
       ? reportedCostUsd
       : null;
+  if (
+    override === undefined &&
+    reported === null &&
+    record.estimatedCategoryCostUsd !== undefined
+  ) {
+    const category = record.estimatedCategoryCostUsd;
+    const costUsd = sumCategories(category);
+    if (Number.isFinite(costUsd)) {
+      return {
+        costUsd,
+        costSource: "modelPriced",
+        categoryCostUsd: category,
+        speedPremiumUsd: 0,
+        cacheSavingsUsd:
+          record.estimatedCacheSavingsUsd !== undefined &&
+          Number.isFinite(record.estimatedCacheSavingsUsd)
+            ? record.estimatedCacheSavingsUsd
+            : 0,
+      };
+    }
+  }
   const rate = override ?? recordRate(table, record);
   if (rate === null) {
     return reported === null

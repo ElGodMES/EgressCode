@@ -20,6 +20,11 @@ import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { OpenAIDriver, OpenAISdkTestTransport } from "@egresscode/provider-openai/server";
+import * as TestProviderHost from "@egresscode/provider-testing/TestProviderHost";
+import * as Option from "effect/Option";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import { AcpProviderCapabilitiesV2 } from "@egresscode/provider-acp/server/adapter";
@@ -893,4 +898,145 @@ it.effect.each(["selection", "drain"] as const)(
       assert.isFalse(harness.sessions.has(ThreadId.make("target-draining")));
       assert.include(harness.actions, "native-logout");
     }),
+);
+
+it.effect(
+  "routes OpenAI API credentials enrollment, session stops, and logout through ProviderAuthService",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const openaiId = ProviderInstanceId.make("openai");
+        const openaiDriverKind = ProviderDriverKind.make("openai");
+        const activeSession: OrchestrationV2ProviderSession = {
+          id: ProviderSessionId.make("openai-active"),
+          driver: openaiDriverKind,
+          providerInstanceId: openaiId,
+          status: "ready",
+          cwd: "/workspace",
+          model: "gpt-6.2-sol",
+          capabilities: AcpProviderCapabilitiesV2,
+          createdAt: nowUtc,
+          updatedAt: nowUtc,
+          lastError: null,
+        };
+        const sessions = new Map<ThreadId, ReadonlyArray<OrchestrationV2ProviderSession>>([
+          [ThreadId.make("openai-active"), [activeSession]],
+        ]);
+        const released: Array<ProviderSessionId> = [];
+
+        const customFetch: typeof globalThis.fetch = async () =>
+          new Response(
+            JSON.stringify({
+              object: "list",
+              data: [
+                {
+                  id: "gpt-6.2-sol",
+                  object: "model",
+                  created: 1790000000,
+                  owned_by: "openai",
+                  shutdown_date: null,
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+
+        const openaiInstance = yield* OpenAIDriver.create({
+          instanceId: openaiId,
+          displayName: undefined,
+          environment: [],
+          enabled: true,
+          config: { enabled: true, organizationId: "org-auth", projectId: "proj_auth" },
+        }).pipe(Effect.provideService(OpenAISdkTestTransport, { fetch: customFetch }));
+
+        const registryChanges = yield* PubSub.unbounded<void>();
+        const service = yield* ProviderAuthService.makeProviderAuthService.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+                getInstance: (requested) =>
+                  Effect.succeed(requested === openaiId ? openaiInstance : undefined),
+                listInstances: Effect.succeed([openaiInstance]),
+                subscribeChanges: PubSub.subscribe(registryChanges),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getRecoveryThreadIds: () => Effect.succeed([ThreadId.make("openai-active")]),
+                getThreadRecords: (threadId) =>
+                  Effect.sync(
+                    () =>
+                      ({
+                        providerSessions: sessions.get(threadId) ?? [],
+                      }) as never,
+                  ),
+              }),
+              Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+                release: ({ providerSessionId }) =>
+                  Effect.sync(() => {
+                    released.push(providerSessionId);
+                    for (const [threadId, list] of sessions) {
+                      const remaining = list.filter((session) => session.id !== providerSessionId);
+                      if (remaining.length === 0) sessions.delete(threadId);
+                      else sessions.set(threadId, remaining);
+                    }
+                  }),
+              }),
+            ),
+          ),
+        );
+
+        const waitingFiber = yield* service.subscribe({ instanceId: openaiId }, owner).pipe(
+          Stream.filter(
+            (state) => state.phase === "waiting" && state.interaction?.type === "credentials",
+          ),
+          Stream.take(1),
+          Stream.runHead,
+          Effect.forkChild,
+        );
+        const succeededFiber = yield* service.subscribe({ instanceId: openaiId }, owner).pipe(
+          Stream.filter((state) => state.phase === "succeeded"),
+          Stream.take(1),
+          Stream.runHead,
+          Effect.forkChild,
+        );
+
+        yield* service.start({ instanceId: openaiId }, owner);
+        const waiting = Option.getOrThrow(yield* Fiber.join(waitingFiber));
+        assert.deepEqual(released, [ProviderSessionId.make("openai-active")]);
+        assert.isFalse(sessions.has(ThreadId.make("openai-active")));
+        assert.strictEqual(waiting.interaction?.type, "credentials");
+
+        yield* service.respond(
+          {
+            instanceId: openaiId,
+            flowId: waiting.flowId!,
+            interactionId: waiting.interaction!.id,
+            response: {
+              type: "credentials",
+              values: { apiKey: "sk-auth-service-key" },
+            },
+          },
+          owner,
+        );
+        yield* Fiber.join(succeededFiber);
+
+        const readySnapshot = yield* openaiInstance.snapshot.getSnapshot;
+        assert.strictEqual(readySnapshot.status, "ready");
+        assert.strictEqual(readySnapshot.auth.status, "authenticated");
+        assert.deepEqual(
+          readySnapshot.models.map((model) => model.slug),
+          ["gpt-6.2-sol"],
+        );
+
+        yield* service.logout({ instanceId: openaiId });
+        const loggedOut = yield* openaiInstance.snapshot.getSnapshot;
+        assert.strictEqual(loggedOut.auth.status, "unauthenticated");
+        assert.deepEqual(loggedOut.models, []);
+      }),
+    ).pipe(
+      Effect.provide(
+        TestProviderHost.layer().pipe(
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
 );

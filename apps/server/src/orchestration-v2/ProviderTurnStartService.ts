@@ -1,17 +1,20 @@
 import { modelSelectionsEqual } from "@egresscode/shared/model";
 import { projectComposerContextForProvider } from "@egresscode/shared/composerContextReferences";
 import {
+  type AdaptiveCapability,
   type AdaptiveExecutionDecision,
   CommandId,
   type CompletionReceiptSummary,
   DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
   DEFAULT_AGENT_ROLES,
   DEFAULT_USAGE_SAVER_SETTINGS,
+  type UsageSaverSettings,
   type ExecutionModeTransition,
   type ExecutionTelemetrySnapshot,
   latestProviderTurnForAttempt,
   normalizeAgentRoles,
   withMessageSenderNote,
+  type OrchestrationV2ConversationMessage,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2ExecutionNode,
@@ -19,6 +22,7 @@ import {
   type OrchestrationV2ProviderThread,
   type OrchestrationV2Run,
   type OrchestrationV2RunAttempt,
+  type OrchestrationV2RunAttemptRetryAttachmentPolicy,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadScratchpad,
@@ -31,6 +35,7 @@ import {
   type TaskSignalProfile,
   isCompactionCommandMessage,
   isDelegatedAppThread,
+  isOrchestrationV2WorkActive,
   parseGoalCommand,
   RunId,
   RunAttemptId,
@@ -38,10 +43,16 @@ import {
   ThreadId,
 } from "@egresscode/contracts";
 import {
+  constrainSoloExecutionDecision,
   evaluateAdaptiveExecution,
   evaluateInFlightTransition,
   extractTaskSignalProfile,
+  HYSTERESIS_RISK_MARGIN,
   resolveAdaptiveContextByteBudget,
+  resolveAdaptiveContextCeilingBytes,
+  resolveSoloBaselineCapabilities,
+  resolveSoloExecutionSettings,
+  isSlashCommandPrompt,
   sanitizeRationaleSummary,
 } from "@egresscode/provider-core/adaptiveRouter";
 import type { AdaptiveInstructionOptions } from "@egresscode/provider-core/server/orchestrationInstructions";
@@ -54,6 +65,7 @@ import {
   normalizeDelegatedRole,
 } from "@egresscode/shared/delegatedPrompt";
 import * as HostProcess from "@egresscode/shared/HostProcess";
+import { normalizeProjectPathForComparison } from "@egresscode/shared/path";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import { MAX_LINEAGE_DEPTH, utf8ByteLength } from "@egresscode/shared/scratchpad";
 import { formatThreadLink } from "@egresscode/shared/threadLinks";
@@ -79,10 +91,12 @@ import {
   boundRunWorkspaceRoot,
   consumePersistedPendingPreinjectedLessonSeed,
   createDelegatedRootContextLoader,
+  DELEGATED_ROOT_CONTEXT_MAX_BYTES,
   earliestWorkspacePreparedRun,
   inferSimMemoryDomain,
   loadPreinjectedRootContextWithSelection,
   type PreinjectedLessons,
+  type PreinjectedRootContextSelection,
   readPendingPreinjectedLessonSeed,
   reconstructPreinjectedLessonsFromPrompt,
   resolveWorkspaceTargetRoot,
@@ -96,6 +110,7 @@ import {
   isIndependentReviewerTask,
   isLeafInspectorPrompt,
   PREINJECTED_ROOT_CONTEXT_GUIDANCE,
+  PREINJECTED_TEAM_GUIDANCE,
   reconcilePreinjectedStandingPreamble,
 } from "../mcp/delegatedTaskModes.ts";
 import {
@@ -279,7 +294,11 @@ const nativeSessionMissesKeptTurns = (
 ): boolean => {
   const nativeId = providerThread.nativeThreadRef?.nativeId;
   if (nativeId === undefined) return false;
-  const acceptedAttemptIds = new Set(projection.providerTurns.map((turn) => turn.runAttemptId));
+  const acceptedAttemptIds = new Set(
+    projection.providerTurns
+      .filter((turn) => !ProviderAdapter.isPromptUnsent(turn))
+      .map((turn) => turn.runAttemptId),
+  );
   const accepted = projection.attempts.filter((attempt) => acceptedAttemptIds.has(attempt.id));
   const runsById = new Map(projection.runs.map((source) => [source.id, source]));
   const ordinalOf = (attempt: OrchestrationV2RunAttempt) =>
@@ -312,22 +331,71 @@ const nativeSessionMissesKeptTurns = (
 };
 
 /**
- * A failover whose covered runs produced only user prompts and terminal
- * provider/rate-limit errors has no output worth summarizing. Replay the last
- * user prompt verbatim instead of wrapping it in a full_thread_summary.
+ * A failover whose covered runs produced only one distinct user prompt and
+ * terminal provider/rate-limit errors has no output worth summarizing. Replay
+ * that single user prompt verbatim instead of wrapping it in a full_thread_summary.
  */
 const zeroOutputReplayPrompt = (
   items: ReadonlyArray<OrchestrationV2TurnItem>,
-): string | undefined => {
-  let prompt: string | undefined;
+): { readonly itemId: OrchestrationV2TurnItem["id"]; readonly text: string } | undefined => {
+  let selected:
+    | { readonly itemId: OrchestrationV2TurnItem["id"]; readonly text: string }
+    | undefined;
   for (const item of items) {
     if (item.type === "user_message") {
-      prompt = item.text;
+      if (selected !== undefined) {
+        if (selected.itemId !== item.id) return undefined;
+        continue;
+      }
+      selected = { itemId: item.id, text: item.text };
       continue;
     }
     if (item.type !== "error") return undefined;
   }
-  return prompt;
+  return selected;
+};
+
+const extractServerTeamRosterPrefix = (
+  message: Pick<OrchestrationV2ConversationMessage, "text" | "teamRequestText"> | undefined,
+): string | undefined => {
+  if (message?.teamRequestText === undefined) return undefined;
+  const suffix = `\n\n${message.teamRequestText}`;
+  if (!message.text.endsWith(suffix)) return undefined;
+  const prefix = message.text.slice(0, message.text.length - suffix.length);
+  return prefix.length > 0 ? prefix : undefined;
+};
+
+const resolveRootOutboundMessageText = (input: {
+  readonly message: Pick<
+    OrchestrationV2ConversationMessage,
+    "text" | "teamRequestText" | "teamSlot"
+  >;
+  readonly authorizedTeamSlot: string | null;
+  readonly acceptedSteerRosterPrefix?: string | undefined;
+}): string => {
+  const { message, authorizedTeamSlot, acceptedSteerRosterPrefix } = input;
+  const originalText = message.teamRequestText ?? message.text;
+  if (message.teamRequestText !== undefined) {
+    if (authorizedTeamSlot !== null && message.teamSlot === authorizedTeamSlot) {
+      return message.text;
+    }
+    if (
+      authorizedTeamSlot !== null &&
+      acceptedSteerRosterPrefix !== undefined &&
+      !isSlashCommandPrompt(originalText)
+    ) {
+      return `${acceptedSteerRosterPrefix}\n\n${originalText}`;
+    }
+    return originalText;
+  }
+  if (
+    authorizedTeamSlot !== null &&
+    acceptedSteerRosterPrefix !== undefined &&
+    !isSlashCommandPrompt(message.text)
+  ) {
+    return `${acceptedSteerRosterPrefix}\n\n${message.text}`;
+  }
+  return message.text;
 };
 
 /** Missing execution records cannot be repaired by retrying a start. */
@@ -389,9 +457,7 @@ function delegatedInstructionOptions(
   };
 }
 
-export function isSlashCommandPrompt(text: string): boolean {
-  return text.trimStart().startsWith("/");
-}
+export { isSlashCommandPrompt };
 
 export function adaptiveInstructionOptionsFromDecision(
   decision: AdaptiveExecutionDecision,
@@ -410,14 +476,31 @@ export function adaptiveInstructionOptionsFromDecision(
 function formatAdaptiveModeTransitionNote(
   transition: ExecutionModeTransition,
   nextDecision: AdaptiveExecutionDecision,
-): string {
+  maxBytes?: number,
+): string | undefined {
   const safeRationale = sanitizeRationaleSummary(transition.rationaleSummary);
   const caps = nextDecision.activatedCapabilities.join(",");
   const rolesAttr =
     nextDecision.recommendedRoles !== undefined && nextDecision.recommendedRoles.length > 0
       ? ` roles="${nextDecision.recommendedRoles.join(",")}"`
       : "";
-  return `<adaptive_mode_transition from="${transition.fromMode}" to="${transition.toMode}" direction="${transition.direction}" capabilities="${caps}"${rolesAttr}>\n${safeRationale}\n</adaptive_mode_transition>`;
+  const openTag = `<adaptive_mode_transition from="${transition.fromMode}" to="${transition.toMode}" direction="${transition.direction}" capabilities="${caps}"${rolesAttr}>\n`;
+  const closeTag = "\n</adaptive_mode_transition>";
+  const full = `${openTag}${safeRationale}${closeTag}`;
+  if (maxBytes === undefined || utf8ByteLength(full) <= maxBytes) {
+    return full;
+  }
+  const rationaleBudget = maxBytes - (utf8ByteLength(openTag) + utf8ByteLength(closeTag));
+  if (rationaleBudget <= 0) {
+    return undefined;
+  }
+  let truncated = "";
+  for (const char of safeRationale) {
+    if (utf8ByteLength(`${truncated}${char}`) > rationaleBudget) break;
+    truncated += char;
+  }
+  const trimmed = truncated.trim();
+  return trimmed.length > 0 ? `${openTag}${trimmed}${closeTag}` : undefined;
 }
 
 const RISK_LEVEL_RANK = { low: 0, medium: 1, high: 2, critical: 3 } as const;
@@ -508,6 +591,499 @@ function mergeTelemetrySnapshots(
     verificationFailCount: Math.max(live.verificationFailCount, persisted.verificationFailCount),
     recoveryCount: Math.max(live.recoveryCount, persisted.recoveryCount),
   };
+}
+
+function mergeTelemetrySnapshotsWithDeltas(
+  live: ExecutionTelemetrySnapshot,
+  persisted: ExecutionTelemetrySnapshot | undefined,
+  deltas?: {
+    readonly repeatedFileReadCount: number;
+    readonly verificationFailCount: number;
+  },
+): ExecutionTelemetrySnapshot {
+  if (persisted === undefined) return live;
+  const merged = mergeTelemetrySnapshots(live, persisted);
+  if (deltas === undefined) return merged;
+  return {
+    ...merged,
+    repeatedFileReadCount: Math.max(
+      live.repeatedFileReadCount,
+      persisted.repeatedFileReadCount + Math.max(0, deltas.repeatedFileReadCount),
+    ),
+    verificationFailCount: Math.max(
+      live.verificationFailCount,
+      persisted.verificationFailCount + Math.max(0, deltas.verificationFailCount),
+    ),
+  };
+}
+
+interface PendingAdaptiveCommit {
+  readonly scopeKey: string;
+  readonly teamThreadId: ThreadId;
+  readonly decision: AdaptiveExecutionDecision;
+  readonly lastTransitionTurnCount: number;
+  readonly consecutiveCalmTurns: number;
+  readonly rawTelemetry: ExecutionTelemetrySnapshot;
+  readonly counterObservation: ExecutionTelemetryMonitor.AdaptiveCounterObservation;
+  readonly existingPersistedTelemetry: ExecutionTelemetrySnapshot | undefined;
+  readonly modeTransition?: ExecutionModeTransition | undefined;
+  readonly startTelemetryScope: boolean;
+  readonly persistScratchpad: boolean;
+  readonly hasPersistableState?: boolean;
+  readonly initialContextInjectionBytes: number;
+  readonly usageSaverSettings: typeof DEFAULT_USAGE_SAVER_SETTINGS;
+  readonly telemetryMonitor: ExecutionTelemetryMonitor.ExecutionTelemetryMonitor["Service"];
+}
+
+function unescapeXmlEntities(value: string): string {
+  return value
+    .replaceAll("&quot;", '"')
+    .replaceAll("&apos;", "'")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&amp;", "&");
+}
+
+function extractXmlAttribute(attrs: string, name: string): string | undefined {
+  const match = new RegExp(`(?:^|\\s)${name}=(?:"([^"]*)"|'([^']*)')`).exec(attrs);
+  const raw = match?.[1] ?? match?.[2];
+  return raw === undefined ? undefined : unescapeXmlEntities(raw);
+}
+
+function sameCapabilityList(
+  left: ReadonlyArray<AdaptiveCapability>,
+  right: ReadonlyArray<AdaptiveCapability>,
+): boolean {
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
+}
+
+const PREINJECTED_TEAM_STATE_GUIDANCE_LINES = new Set<string>([
+  ...Object.values(PREINJECTED_TEAM_GUIDANCE),
+  "Team state is included below. Read ec_checklist or ec_scratchpad again when you need updated or omitted entries.",
+]);
+
+const XML_ATTRIBUTE_LIST_RE = /^(?:[A-Za-z_][A-Za-z0-9_.:-]*=(?:"[^"<>]*"|'[^'<>]*')(?:\s+|$))*$/;
+const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/;
+const FENCE_CLOSE_RE = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/;
+const STANDALONE_SELF_CLOSING_RE =
+  /^<(preinjected_workspace_context|preinjected_team_state)(?:\s([^<>]*?))?\s*\/>$/;
+const STANDALONE_PAIRED_SINGLE_LINE_RE =
+  /^<(host_environment|preinjected_workspace_context|preinjected_team_state)(?:\s([^<>]*))?(?<!\/)>(.*)<\/(host_environment|preinjected_workspace_context|preinjected_team_state)>$/;
+const STANDALONE_PAIRED_OPEN_RE =
+  /^<(host_environment|preinjected_workspace_context|preinjected_team_state)(?:\s([^<>]*))?(?<!\/)>$/;
+
+type PreinjectedSummaryBlockKind =
+  | "host_environment"
+  | "preinjected_workspace_context"
+  | "preinjected_team_state";
+
+interface SummaryLine {
+  readonly text: string;
+  readonly eol: string;
+}
+
+interface MarkdownFence {
+  readonly char: "`" | "~";
+  readonly length: number;
+}
+
+function splitSummaryLines(value: string): ReadonlyArray<SummaryLine> {
+  const lines: Array<SummaryLine> = [];
+  let start = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    const ch = value[index];
+    if (ch === "\r" && value[index + 1] === "\n") {
+      lines.push({ text: value.slice(start, index), eol: "\r\n" });
+      index += 1;
+      start = index + 1;
+    } else if (ch === "\n") {
+      lines.push({ text: value.slice(start, index), eol: "\n" });
+      start = index + 1;
+    }
+  }
+  if (start < value.length) {
+    lines.push({ text: value.slice(start), eol: "" });
+  }
+  return lines;
+}
+
+function parseFenceOpen(line: string): MarkdownFence | null {
+  const match = FENCE_OPEN_RE.exec(line);
+  if (match === null) return null;
+  const marker = match[1]!;
+  const info = match[2]!;
+  const char = marker[0] as "`" | "~";
+  // Backtick info strings containing backticks are inline code spans, not fences.
+  if (char === "`" && info.includes("`")) return null;
+  return { char, length: marker.length };
+}
+
+function isFenceClose(line: string, fence: MarkdownFence): boolean {
+  const match = FENCE_CLOSE_RE.exec(line);
+  if (match === null) return false;
+  const marker = match[1]!;
+  return marker[0] === fence.char && marker.length >= fence.length;
+}
+
+function hasClosingFenceAfter(
+  lines: ReadonlyArray<SummaryLine>,
+  startIndex: number,
+  fence: MarkdownFence,
+): boolean {
+  for (let index = startIndex; index < lines.length; index += 1) {
+    if (isFenceClose(lines[index]!.text, fence)) return true;
+  }
+  return false;
+}
+
+function isValidXmlAttributeList(attrs: string): boolean {
+  const trimmed = attrs.trim();
+  return trimmed.length === 0 || XML_ATTRIBUTE_LIST_RE.test(trimmed);
+}
+
+function findStandaloneClosingLine(
+  lines: ReadonlyArray<SummaryLine>,
+  openIndex: number,
+  kind: PreinjectedSummaryBlockKind,
+): number | null {
+  const closeLine = `</${kind}>`;
+  let innerFence: MarkdownFence | null = null;
+  for (let index = openIndex + 1; index < lines.length; index += 1) {
+    const text = lines[index]!.text;
+    if (innerFence !== null) {
+      if (isFenceClose(text, innerFence)) {
+        innerFence = null;
+        continue;
+      }
+      // Truncated workspace docs can leave a fence unclosed before the real closing tag.
+      if (text === closeLine && !hasClosingFenceAfter(lines, index + 1, innerFence)) {
+        return index;
+      }
+      continue;
+    }
+    const openedFence = parseFenceOpen(text);
+    if (openedFence !== null) {
+      innerFence = openedFence;
+      continue;
+    }
+    if (text === closeLine) {
+      return index;
+    }
+    const nestedOpen = STANDALONE_PAIRED_OPEN_RE.exec(text);
+    if (
+      nestedOpen !== null &&
+      nestedOpen[1] === kind &&
+      isValidXmlAttributeList(nestedOpen[2] ?? "")
+    ) {
+      return null;
+    }
+  }
+  return null;
+}
+
+function isGuidanceLineForBlock(kind: PreinjectedSummaryBlockKind, text: string): boolean {
+  switch (kind) {
+    case "host_environment":
+      return text === HOST_ENVIRONMENT_GUIDANCE;
+    case "preinjected_workspace_context":
+      return text === PREINJECTED_ROOT_CONTEXT_GUIDANCE;
+    case "preinjected_team_state":
+      return PREINJECTED_TEAM_STATE_GUIDANCE_LINES.has(text);
+  }
+}
+
+function hasPreinjectedTeamStateTag(value: string): boolean {
+  return /^<preinjected_team_state(?:\s|>|\/>)/m.test(value);
+}
+
+function reconcileLegacyHandoffSummary(input: {
+  readonly summaryText: string;
+  readonly hasFreshHostEnvironment: boolean;
+  readonly hasFreshWorkspaceContext: boolean;
+  readonly hasFreshTeamState: boolean;
+  readonly boundWorkspaceRoot: string | undefined;
+  readonly adaptiveInstructionOptions: AdaptiveInstructionOptions | undefined;
+  readonly isSoloWorkspaceRoute: boolean;
+}): string {
+  if (input.summaryText.length === 0) return "";
+  if (
+    !input.summaryText.includes("<host_environment") &&
+    !input.summaryText.includes("<preinjected_workspace_context") &&
+    !input.summaryText.includes("<preinjected_team_state")
+  ) {
+    return input.summaryText;
+  }
+
+  const expectedRoot =
+    input.boundWorkspaceRoot === undefined
+      ? undefined
+      : normalizeProjectPathForComparison(input.boundWorkspaceRoot);
+  const resolvedMode = input.adaptiveInstructionOptions?.resolvedExecutionMode;
+  const activatedCapabilities = input.adaptiveInstructionOptions?.activatedCapabilities;
+  const allowedCapabilities =
+    activatedCapabilities === undefined
+      ? undefined
+      : new Set<AdaptiveCapability>(activatedCapabilities);
+
+  const shouldRemoveBlock = (
+    kind: PreinjectedSummaryBlockKind,
+    attrs: string,
+    body: string | undefined,
+  ): boolean => {
+    if (kind === "host_environment") {
+      return input.hasFreshHostEnvironment;
+    }
+    if (kind === "preinjected_workspace_context") {
+      if (input.hasFreshWorkspaceContext || input.isSoloWorkspaceRoute) {
+        return true;
+      }
+      if (expectedRoot !== undefined) {
+        const inlineRoot = extractXmlAttribute(attrs, "root");
+        if (
+          inlineRoot !== undefined &&
+          normalizeProjectPathForComparison(inlineRoot) !== expectedRoot
+        ) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (input.hasFreshTeamState || input.isSoloWorkspaceRoute) return true;
+    if (resolvedMode === "native") return true;
+    const inlineMode = extractXmlAttribute(attrs, "mode");
+    if (inlineMode !== undefined && resolvedMode !== undefined && inlineMode !== resolvedMode) {
+      return true;
+    }
+    const rawCaps = extractXmlAttribute(attrs, "capabilities");
+    if (allowedCapabilities !== undefined) {
+      if (rawCaps !== undefined) {
+        const inlineCaps = rawCaps
+          .split(",")
+          .map((cap) => cap.trim())
+          .filter(Boolean);
+        if (inlineCaps.some((cap) => !allowedCapabilities.has(cap as AdaptiveCapability))) {
+          return true;
+        }
+        if (inlineCaps.length === 0 && allowedCapabilities.size === 0) {
+          return true;
+        }
+      } else if (allowedCapabilities.size === 0) {
+        return true;
+      }
+      if (
+        extractXmlAttribute(attrs, "checklist") !== undefined &&
+        !allowedCapabilities.has("checklist")
+      ) {
+        return true;
+      }
+      if (
+        extractXmlAttribute(attrs, "scratchpad") !== undefined &&
+        !allowedCapabilities.has("scratchpad")
+      ) {
+        return true;
+      }
+      const content = body ?? "";
+      if (
+        (/(?:^|\n)Checklist:(?:\n|\s*\d+\/\d+\s+completed\b)/.test(content) ||
+          /(?:^|\n)- Active checklist(?::|\s+context\b)/.test(content) ||
+          /(?:^|\n)Unresolved blockers:\n-\s*\[(?:blocked|failed)\]\s+chk_/.test(content)) &&
+        !allowedCapabilities.has("checklist")
+      ) {
+        return true;
+      }
+      if (/(?:^|\n)Scratchpad:\n/.test(content) && !allowedCapabilities.has("scratchpad")) {
+        return true;
+      }
+    }
+    if (expectedRoot !== undefined && body !== undefined) {
+      const workspaceMatch = /(?:^|\n)- Bound workspace:\s*(.+)/.exec(body);
+      if (workspaceMatch?.[1] !== undefined) {
+        const inlineWorkspace = unescapeXmlEntities(workspaceMatch[1].trim());
+        if (normalizeProjectPathForComparison(inlineWorkspace) !== expectedRoot) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const lines = splitSummaryLines(input.summaryText);
+  const lineInFence = new Uint8Array(lines.length);
+  const removedSpans: Array<{ readonly start: number; readonly end: number }> = [];
+  let activeFence: MarkdownFence | null = null;
+  let lastReservedEnd = -1;
+
+  for (let index = 0; index < lines.length; index += 1) {
+    const text = lines[index]!.text;
+    if (activeFence !== null) {
+      lineInFence[index] = 1;
+      if (isFenceClose(text, activeFence)) {
+        activeFence = null;
+      }
+      continue;
+    }
+    const openedFence = parseFenceOpen(text);
+    if (openedFence !== null) {
+      lineInFence[index] = 1;
+      activeFence = openedFence;
+      continue;
+    }
+
+    let matched:
+      | {
+          readonly kind: PreinjectedSummaryBlockKind;
+          readonly attrs: string;
+          readonly body: string | undefined;
+          readonly endIndex: number;
+        }
+      | undefined;
+
+    const selfClosing = STANDALONE_SELF_CLOSING_RE.exec(text);
+    if (selfClosing !== null && isValidXmlAttributeList(selfClosing[2] ?? "")) {
+      matched = {
+        kind: selfClosing[1] as PreinjectedSummaryBlockKind,
+        attrs: selfClosing[2] ?? "",
+        body: undefined,
+        endIndex: index,
+      };
+    } else {
+      const singleLine = STANDALONE_PAIRED_SINGLE_LINE_RE.exec(text);
+      if (
+        singleLine !== null &&
+        singleLine[1] === singleLine[4] &&
+        isValidXmlAttributeList(singleLine[2] ?? "")
+      ) {
+        const kind = singleLine[1] as PreinjectedSummaryBlockKind;
+        const body = singleLine[3] ?? "";
+        if (!body.includes(`</${kind}>`) && !body.includes(`<${kind}`)) {
+          matched = { kind, attrs: singleLine[2] ?? "", body, endIndex: index };
+        }
+      } else {
+        const openMatch = STANDALONE_PAIRED_OPEN_RE.exec(text);
+        if (openMatch !== null && isValidXmlAttributeList(openMatch[2] ?? "")) {
+          const kind = openMatch[1] as PreinjectedSummaryBlockKind;
+          const closeIndex = findStandaloneClosingLine(lines, index, kind);
+          if (closeIndex !== null) {
+            const body = lines
+              .slice(index + 1, closeIndex)
+              .map((line) => line.text)
+              .join("\n");
+            matched = { kind, attrs: openMatch[2] ?? "", body, endIndex: closeIndex };
+          }
+        }
+      }
+    }
+
+    if (matched === undefined) {
+      continue;
+    }
+
+    if (shouldRemoveBlock(matched.kind, matched.attrs, matched.body)) {
+      let spanStart = index;
+      if (
+        index - 1 > lastReservedEnd &&
+        lineInFence[index - 1] === 0 &&
+        isGuidanceLineForBlock(matched.kind, lines[index - 1]!.text)
+      ) {
+        spanStart = index - 1;
+      } else if (
+        index - 2 > lastReservedEnd &&
+        lines[index - 1]!.text.length === 0 &&
+        lineInFence[index - 2] === 0 &&
+        isGuidanceLineForBlock(matched.kind, lines[index - 2]!.text)
+      ) {
+        spanStart = index - 2;
+      }
+      removedSpans.push({ start: spanStart, end: matched.endIndex });
+    }
+    lastReservedEnd = matched.endIndex;
+    index = matched.endIndex;
+  }
+
+  if (removedSpans.length === 0) return input.summaryText;
+
+  const groups: Array<{ start: number; end: number }> = [];
+  for (const span of removedSpans) {
+    const prev = groups.at(-1);
+    if (
+      prev !== undefined &&
+      (span.start === prev.end + 1 ||
+        (span.start === prev.end + 2 && lines[prev.end + 1]!.text.length === 0))
+    ) {
+      prev.end = span.end;
+    } else {
+      groups.push({ start: span.start, end: span.end });
+    }
+  }
+
+  const removedLine = new Uint8Array(lines.length);
+  for (const group of groups) {
+    let start = group.start;
+    let end = group.end;
+    const hasBefore = start > 0;
+    const hasAfter = end < lines.length - 1;
+    const prevIsBlank = hasBefore && lines[start - 1]!.text.length === 0;
+    const nextIsBlank = hasAfter && lines[end + 1]!.text.length === 0;
+
+    if (!hasBefore && nextIsBlank) {
+      end += 1;
+    } else if (!hasAfter && prevIsBlank) {
+      start -= 1;
+    } else if (prevIsBlank && nextIsBlank) {
+      end += 1;
+    }
+
+    for (let index = start; index <= end; index += 1) {
+      removedLine[index] = 1;
+    }
+  }
+
+  const keptIndices: Array<number> = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    if (removedLine[index] === 0) keptIndices.push(index);
+  }
+  if (keptIndices.length === 0) return "";
+
+  const lastLineRemoved = removedLine[lines.length - 1] === 1;
+  const originalHadNoTrailingEol = lines[lines.length - 1]!.eol === "";
+  let out = "";
+  for (let idx = 0; idx < keptIndices.length; idx += 1) {
+    const lineIndex = keptIndices[idx]!;
+    const line = lines[lineIndex]!;
+    const isLastKept = idx === keptIndices.length - 1;
+    if (isLastKept && lastLineRemoved && originalHadNoTrailingEol && line.text.length > 0) {
+      out += line.text;
+    } else {
+      out += line.text + line.eol;
+    }
+  }
+  return out;
+}
+
+function resolveSoloWorkspaceContextMaxBytes(input: {
+  readonly usageSaver: UsageSaverSettings;
+  readonly contextWindowTokens: number | null | undefined;
+  readonly usedBytes?: number | undefined;
+}): number {
+  const guidanceOverheadBytes = utf8ByteLength(PREINJECTED_ROOT_CONTEXT_GUIDANCE) + 2;
+  const usedBytes = Math.max(0, input.usedBytes ?? 0);
+  const tightTotalCap = resolveAdaptiveContextCeilingBytes({
+    usageSaver: input.usageSaver,
+    ...(input.contextWindowTokens !== undefined
+      ? { contextWindowTokens: input.contextWindowTokens }
+      : {}),
+  });
+  if (tightTotalCap === undefined) {
+    return DELEGATED_ROOT_CONTEXT_MAX_BYTES;
+  }
+  return Math.min(
+    DELEGATED_ROOT_CONTEXT_MAX_BYTES,
+    Math.max(0, tightTotalCap - usedBytes - guidanceOverheadBytes),
+  );
 }
 
 export const layer: Layer.Layer<
@@ -738,6 +1314,7 @@ export const layer: Layer.Layer<
       {
         readonly decision: AdaptiveExecutionDecision;
         readonly lastTransitionTurnCount: number;
+        readonly consecutiveCalmTurns?: number;
       }
     >();
     const getThreadAdaptiveState = (key: string) => {
@@ -753,12 +1330,14 @@ export const layer: Layer.Layer<
       value: {
         readonly decision: AdaptiveExecutionDecision;
         readonly lastTransitionTurnCount: number;
+        readonly consecutiveCalmTurns?: number;
       },
     ) => {
-      if (threadAdaptiveStates.has(key)) {
+      const existing = threadAdaptiveStates.get(key);
+      if (existing !== undefined) {
         threadAdaptiveStates.delete(key);
       }
-      threadAdaptiveStates.set(key, value);
+      threadAdaptiveStates.set(key, { ...value });
       while (threadAdaptiveStates.size > MAX_THREAD_ADAPTIVE_STATES) {
         const oldestKey = threadAdaptiveStates.keys().next().value;
         if (oldestKey === undefined) break;
@@ -882,6 +1461,7 @@ export const layer: Layer.Layer<
               maxBytes: scratchpadBudget,
               limit: 10,
               excludeHypotheses: true,
+              ...(!wantsChecklist ? { excludeGeneratedChecklistCheckpoints: true } : {}),
             }).pipe(
               Effect.map((result) => result.notes),
               Effect.catchCauseIf(
@@ -894,7 +1474,10 @@ export const layer: Layer.Layer<
           serverConfig.stateDir,
           serverConfig.secretsDir,
         ]);
-        return formatSelectiveAdaptiveTeamState({
+        const hasTeamSections =
+          (checklistItems !== undefined && checklistItems.length > 0) ||
+          (scratchpadNotes !== undefined && scratchpadNotes.trim().length > 0);
+        const note = formatSelectiveAdaptiveTeamState({
           mode: input.decision.resolvedMode,
           activatedCapabilities: input.decision.activatedCapabilities,
           ...(checklistItems !== undefined ? { checklistItems } : {}),
@@ -905,6 +1488,12 @@ export const layer: Layer.Layer<
           ...(privateRelativePrefixes.length > 0 ? { privateRelativePrefixes } : {}),
           maxBytes: input.maxBytes,
         });
+        return note === undefined
+          ? undefined
+          : {
+              note,
+              isWorkspaceRootOnly: !hasTeamSections && input.boundWorkspaceRoot !== undefined,
+            };
       },
     );
 
@@ -930,7 +1519,12 @@ export const layer: Layer.Layer<
       readonly hasExistingScratchpadState: boolean;
       readonly hasExistingChecklistState: boolean;
       readonly hasExistingAdaptiveState: boolean;
-      readonly liveTelemetry: ExecutionTelemetrySnapshot;
+      readonly rawTelemetry: ExecutionTelemetrySnapshot;
+      readonly counterObservation: ExecutionTelemetryMonitor.AdaptiveCounterObservation;
+      readonly reportingTelemetry: ExecutionTelemetrySnapshot;
+      readonly deltaTelemetry: ExecutionTelemetrySnapshot;
+      readonly verificationFailDelta: number;
+      readonly repeatedFileReadDelta: number;
       readonly nowIso: string;
       readonly activeTeamSlot: string | null | undefined;
       readonly telemetryMonitor: ExecutionTelemetryMonitor.ExecutionTelemetryMonitor["Service"];
@@ -940,6 +1534,31 @@ export const layer: Layer.Layer<
       readonly lessonRootBindingForRoot: (
         root: string | undefined,
       ) => OrchestrationV2Run["lessonRootBinding"];
+      readonly makeFreshSessionOrientationLoader: (decision: AdaptiveExecutionDecision) =>
+        | ((usedBytes?: number) => Effect.Effect<
+            | {
+                readonly note: string;
+                readonly isWorkspaceRootOnly: boolean;
+                readonly contextInjectionBytes: number;
+                readonly recordTelemetry: () => Effect.Effect<void, unknown>;
+              }
+            | undefined,
+            unknown
+          >)
+        | undefined;
+      readonly makeFreshSoloWorkspaceContextLoader: (
+        decision: AdaptiveExecutionDecision,
+      ) =>
+        | ((
+            usedBytes?: number,
+          ) => Effect.Effect<PreinjectedRootContextSelection | undefined, unknown>)
+        | undefined;
+      readonly loadTeamEntryContext: (entryInput: {
+        readonly decision: AdaptiveExecutionDecision;
+        readonly task: string;
+        readonly root: string | undefined;
+        readonly teamScope: TeamScratchpadScope;
+      }) => Effect.Effect<PreinjectedRootContextSelection, unknown>;
     }) {
       const {
         projection,
@@ -957,29 +1576,18 @@ export const layer: Layer.Layer<
         hasExistingScratchpadState,
         hasExistingChecklistState,
         hasExistingAdaptiveState,
-        liveTelemetry,
+        rawTelemetry,
+        counterObservation,
+        reportingTelemetry,
+        deltaTelemetry,
+        verificationFailDelta: recentVerificationFailures,
+        repeatedFileReadDelta: recentRepeatedFileReads,
         nowIso,
       } = input;
 
       const inMemoryState = getThreadAdaptiveState(scopeKey);
-      const priorDecision =
-        inMemoryState?.decision ??
-        existingScratchpad?.adaptiveDecision ??
-        evaluateAdaptiveExecution({
-          prompt: input.firstUserMessage?.text ?? providerMessage.text,
-          settings: adaptiveSettings,
-          usageSaver: usageSaverSettings,
-          providerCapabilities,
-          runtimeMode: resolvedRuntimePolicy.runtimeMode,
-          maxRuntimeMode: resolvedRuntimePolicy.maxRuntimeMode,
-          interactionMode: resolvedRuntimePolicy.interactionMode,
-          signalHints: {
-            hasExistingScratchpadState,
-            hasExistingChecklistState,
-          },
-          telemetry: liveTelemetry,
-          decidedAt: nowIso,
-        });
+      const soloSettings =
+        input.activeTeamSlot === null ? resolveSoloExecutionSettings(adaptiveSettings) : undefined;
       const measuredContext = latestNativeContextUsage(projection, providerThread);
       const usedTokens = measuredContext?.usage.usedTokens;
       const contextWindow = knownModelWindow ?? measuredContext?.usage.maxTokens;
@@ -988,133 +1596,554 @@ export const layer: Layer.Layer<
           ? Math.min(1, Math.max(0, usedTokens / contextWindow))
           : undefined;
       const checklistItems = existingScratchpad?.checklist ?? [];
-      const activeChecklistItemCount = checklistItems.filter(
-        (item) => item.status !== "completed",
-      ).length;
-      const blockedChecklistItemCount = checklistItems.filter(
+      const activeChecklistItems = checklistItems.filter((item) => item.status !== "completed");
+      const activeChecklistItemCount = activeChecklistItems.length;
+      const blockedChecklistItemCount = activeChecklistItems.filter(
         (item) => item.status === "blocked",
       ).length;
+      const completedChecklistItemIds = new Set(
+        checklistItems.filter((item) => item.status === "completed").map((item) => item.id),
+      );
+      const nowMs = Date.parse(nowIso);
+      const applicableSoloScratchpadEntries = (existingScratchpad?.entries ?? []).filter(
+        (entry) => {
+          const meta = entry.metadata;
+          if (meta?.stale === true) return false;
+          if (meta?.expiresAt !== undefined) {
+            const expiresMs = Date.parse(meta.expiresAt);
+            if (Number.isFinite(expiresMs) && Number.isFinite(nowMs) && expiresMs <= nowMs) {
+              return false;
+            }
+          }
+          if (
+            meta?.checklistItemId !== undefined &&
+            completedChecklistItemIds.has(meta.checklistItemId)
+          ) {
+            return false;
+          }
+          return true;
+        },
+      );
+      const soloScratchpadEntryCount =
+        existingScratchpad?.entries !== undefined
+          ? applicableSoloScratchpadEntries.length
+          : (existingScratchpad?.totalBytes ?? 0) > 0
+            ? 1
+            : 0;
+      const hasApplicableSoloScratchpadState = soloScratchpadEntryCount > 0;
+      const hasActiveChecklistState = activeChecklistItemCount > 0;
+      const soloDiscoveredDependencyCount = activeChecklistItems.reduce(
+        (count, item) =>
+          count + (item.dependsOn?.length ?? 0) + (item.discoveredFromId !== undefined ? 1 : 0),
+        0,
+      );
       const discoveredDependencyCount = checklistItems.reduce(
         (count, item) =>
           count + (item.dependsOn?.length ?? 0) + (item.discoveredFromId !== undefined ? 1 : 0),
         0,
       );
+      const hasFreshCounterDelta = recentVerificationFailures > 0 || recentRepeatedFileReads > 0;
+      const soloDeltaTelemetry = deltaTelemetry;
+      const effectiveMessageText = providerMessage.teamRequestText ?? providerMessage.text;
+      const effectiveFirstMessageText =
+        input.firstUserMessage?.teamRequestText ??
+        input.firstUserMessage?.text ??
+        effectiveMessageText;
+      const priorDecision =
+        inMemoryState?.decision ??
+        existingScratchpad?.adaptiveDecision ??
+        evaluateAdaptiveExecution({
+          prompt: effectiveFirstMessageText,
+          settings: soloSettings ?? adaptiveSettings,
+          usageSaver: usageSaverSettings,
+          providerCapabilities,
+          runtimeMode: resolvedRuntimePolicy.runtimeMode,
+          maxRuntimeMode: resolvedRuntimePolicy.maxRuntimeMode,
+          interactionMode: resolvedRuntimePolicy.interactionMode,
+          signalHints:
+            soloSettings !== undefined
+              ? {
+                  hasExistingScratchpadState: hasApplicableSoloScratchpadState,
+                  hasExistingChecklistState: hasActiveChecklistState,
+                  activeChecklistItemCount,
+                  scratchpadEntryCount: soloScratchpadEntryCount,
+                }
+              : {
+                  hasExistingScratchpadState,
+                  hasExistingChecklistState,
+                },
+          telemetry: deltaTelemetry,
+          decidedAt: nowIso,
+        });
       const followUpSignals = extractTaskSignalProfile({
-        prompt: providerMessage.text,
+        prompt: effectiveMessageText,
         activeChecklistItemCount,
         scratchpadEntryCount: existingScratchpad?.entries?.length ?? 0,
         hasExistingScratchpadState,
         hasExistingChecklistState,
       });
       const mergedSignals = mergeFollowUpSignals(priorDecision.signals, followUpSignals);
-      const currentTurnCount = projection.providerTurns.length;
+      const currentTurnCount = projection.providerTurns.filter(
+        (turn) => !ProviderAdapter.isPromptUnsent(turn),
+      ).length;
       const turnsSinceLastTransition =
         inMemoryState !== undefined
           ? Math.max(1, currentTurnCount - inMemoryState.lastTransitionTurnCount)
           : Math.max(1, currentTurnCount);
 
-      if (input.activeTeamSlot === null) {
-        const decision = evaluateAdaptiveExecution({
-          prompt: providerMessage.text,
-          settings: {
-            ...adaptiveSettings,
-            executionMode: "native" as const,
-            capabilities: {
-              ...adaptiveSettings.capabilities,
-              teamPolicy: "disabled" as const,
-            },
-          },
+      const makeFreshSessionOrientationLoader = input.makeFreshSessionOrientationLoader;
+
+      const prepareBoundedTransitionContext = Effect.fn(
+        "ProviderTurnStartService.prepareBoundedTransitionContext",
+      )(function* (decision: AdaptiveExecutionDecision, transition: ExecutionModeTransition) {
+        const ceilingBytes = resolveAdaptiveContextCeilingBytes({
           usageSaver: usageSaverSettings,
-          providerCapabilities,
-          runtimeMode: resolvedRuntimePolicy.runtimeMode,
-          maxRuntimeMode: resolvedRuntimePolicy.maxRuntimeMode,
-          interactionMode: resolvedRuntimePolicy.interactionMode,
-          signalHints: {
-            hasExistingScratchpadState,
-            hasExistingChecklistState,
-            activeChecklistItemCount,
-            scratchpadEntryCount: existingScratchpad?.entries?.length ?? 0,
+          ...(knownModelWindow !== undefined ? { contextWindowTokens: knownModelWindow } : {}),
+        });
+        const byteBudget = resolveAdaptiveContextByteBudget({
+          resolvedMode: decision.resolvedMode,
+          activatedCapabilities: decision.activatedCapabilities,
+          usageSaver: usageSaverSettings,
+          ...(knownModelWindow !== undefined ? { contextWindowTokens: knownModelWindow } : {}),
+        });
+        const transitionNote = formatAdaptiveModeTransitionNote(transition, decision, ceilingBytes);
+        const scratchpadRoot = decision.activatedCapabilities.includes("scratchpad")
+          ? yield* input.resolveTargetRoot(effectiveMessageText)
+          : undefined;
+        const teamScope = yield* teamScratchpadScope(teamThreadId);
+        const selectiveBudget = Math.max(
+          0,
+          byteBudget - (transitionNote === undefined ? 0 : utf8ByteLength(transitionNote) + 2),
+        );
+        const selectiveContext =
+          selectiveBudget > 64
+            ? yield* loadSelectiveModeContext({
+                decision,
+                teamScope,
+                taskText: effectiveMessageText,
+                scratchpadRoot,
+                boundWorkspaceRoot: input.boundWorkspaceRoot,
+                maxBytes: selectiveBudget,
+              })
+            : undefined;
+        const adaptiveContextNote =
+          [transitionNote, selectiveContext?.note].filter(Boolean).join("\n\n") || undefined;
+        return { teamScope, adaptiveContextNote };
+      });
+
+      if (soloSettings !== undefined) {
+        const soloCurrentSignals = extractTaskSignalProfile({
+          prompt: effectiveMessageText,
+          activeChecklistItemCount,
+          scratchpadEntryCount: soloScratchpadEntryCount,
+          hasExistingScratchpadState: hasApplicableSoloScratchpadState,
+          hasExistingChecklistState: hasActiveChecklistState,
+        });
+        const directDecision = constrainSoloExecutionDecision(
+          evaluateAdaptiveExecution({
+            prompt: effectiveMessageText,
+            settings: soloSettings,
+            usageSaver: usageSaverSettings,
+            providerCapabilities,
+            runtimeMode: resolvedRuntimePolicy.runtimeMode,
+            maxRuntimeMode: resolvedRuntimePolicy.maxRuntimeMode,
+            interactionMode: resolvedRuntimePolicy.interactionMode,
+            signals: soloCurrentSignals,
+            telemetry: soloDeltaTelemetry,
+            decidedAt: nowIso,
+          }),
+          soloSettings,
+          {
+            signals: soloCurrentSignals,
+            usageSaverMode: usageSaverSettings.mode,
+            decidedAt: nowIso,
           },
-          telemetry: liveTelemetry,
-          decidedAt: nowIso,
-        });
-        const instructionOptions = adaptiveInstructionOptionsFromDecision(decision);
-        setThreadAdaptiveState(scopeKey, {
-          decision,
-          lastTransitionTurnCount: currentTurnCount,
-        });
-        if (hasExistingAdaptiveState || hasExistingScratchpadState || hasExistingChecklistState) {
-          const teamScope = yield* teamScratchpadScope(teamThreadId);
-          yield* recordAdaptiveStateToScratchpadStore(teamScope, {
-            adaptiveDecision: decision,
-            telemetry: liveTelemetry,
-          }).pipe(Effect.catchCause(() => Effect.void));
+        );
+
+        let decision = directDecision;
+        let soloTransition: ExecutionModeTransition | null = null;
+        let nextConsecutiveCalmTurns = 0;
+        let nextLastTransitionTurnCount = currentTurnCount;
+        const returningFromTeamOrHybrid =
+          priorDecision.resolvedMode === "team" || priorDecision.resolvedMode === "hybrid";
+        if (
+          soloSettings.executionMode !== "native" &&
+          soloSettings.executionMode !== "manual" &&
+          soloSettings.orchestrationPolicy.allowDynamicEscalation
+        ) {
+          const constrainedPrior = returningFromTeamOrHybrid
+            ? directDecision
+            : constrainSoloExecutionDecision(priorDecision, soloSettings, {
+                signals: soloCurrentSignals,
+                usageSaverMode: usageSaverSettings.mode,
+                decidedAt: nowIso,
+              });
+          const soloBaselineCapabilities = resolveSoloBaselineCapabilities(soloSettings);
+          const baselineCaps = new Set<AdaptiveCapability>(soloBaselineCapabilities);
+          const directAutoCaps = directDecision.activatedCapabilities.filter(
+            (cap) => !baselineCaps.has(cap),
+          );
+          const hasReleasablePriorCaps =
+            !returningFromTeamOrHybrid &&
+            constrainedPrior.activatedCapabilities.some((cap) => !baselineCaps.has(cap));
+          const highRiskThreshold = soloSettings.orchestrationPolicy.escalationRiskThreshold;
+          const riskBelowHysteresis =
+            soloCurrentSignals.riskScore <= Math.max(0, highRiskThreshold - HYSTERESIS_RISK_MARGIN);
+          const contextPressure = (contextOccupancyRatio ?? 0) >= 0.75;
+          const isCalmSoloTurn =
+            directAutoCaps.length === 0 &&
+            riskBelowHysteresis &&
+            activeChecklistItemCount === 0 &&
+            blockedChecklistItemCount === 0 &&
+            soloDiscoveredDependencyCount === 0 &&
+            !hasApplicableSoloScratchpadState &&
+            recentVerificationFailures === 0 &&
+            recentRepeatedFileReads < 3 &&
+            !contextPressure;
+          const priorCalmTurns = returningFromTeamOrHybrid
+            ? 0
+            : (inMemoryState?.consecutiveCalmTurns ??
+              (existingScratchpad?.adaptiveDecision?.reasonCodes.includes(
+                "hysteresis_cooldown_retained",
+              )
+                ? 1
+                : 0));
+          const candidateCalmTurns =
+            isCalmSoloTurn && hasReleasablePriorCaps ? priorCalmTurns + 1 : 0;
+          const priorReasonsWithoutCooldown = constrainedPrior.reasonCodes.filter(
+            (code) =>
+              code !== "hysteresis_cooldown_retained" && code !== "overhead_no_longer_justified",
+          );
+
+          const soloTransitionResult = evaluateInFlightTransition({
+            currentDecision: constrainedPrior,
+            settings: soloSettings,
+            usageSaver: usageSaverSettings,
+            providerCapabilities,
+            runtimeMode: resolvedRuntimePolicy.runtimeMode,
+            maxRuntimeMode: resolvedRuntimePolicy.maxRuntimeMode,
+            interactionMode: resolvedRuntimePolicy.interactionMode,
+            signals: soloCurrentSignals,
+            telemetry: soloDeltaTelemetry,
+            ...(contextOccupancyRatio !== undefined ? { contextOccupancyRatio } : {}),
+            discoveredDependencyCount: soloDiscoveredDependencyCount,
+            activeChecklistItemCount,
+            remainingChecklistItemCount: activeChecklistItemCount,
+            blockedChecklistItemCount,
+            verificationFailureCount: recentVerificationFailures,
+            turnsSinceLastTransition: candidateCalmTurns,
+            soloBaselineCapabilities,
+            turnId: String(run.id),
+            transitionedAt: nowIso,
+          });
+          if (soloTransitionResult.shouldTransition && soloTransitionResult.transition !== null) {
+            const transitionDecision = constrainSoloExecutionDecision(
+              soloTransitionResult.nextDecision,
+              soloSettings,
+              {
+                signals: soloCurrentSignals,
+                usageSaverMode: usageSaverSettings.mode,
+                decidedAt: nowIso,
+              },
+            );
+            const addedByCurrentTask = directDecision.activatedCapabilities.filter(
+              (cap) => !transitionDecision.activatedCapabilities.includes(cap),
+            );
+            const rawMergedReasons =
+              addedByCurrentTask.length > 0
+                ? Array.from(
+                    new Set([
+                      ...soloTransitionResult.transition.reasonCodes,
+                      ...directDecision.reasonCodes,
+                    ]),
+                  )
+                : soloTransitionResult.transition.reasonCodes;
+            const mergedDecision = constrainSoloExecutionDecision(
+              {
+                ...transitionDecision,
+                activatedCapabilities: Array.from(
+                  new Set([
+                    ...transitionDecision.activatedCapabilities,
+                    ...directDecision.activatedCapabilities,
+                  ]),
+                ),
+              },
+              soloSettings,
+              {
+                signals: soloCurrentSignals,
+                usageSaverMode: usageSaverSettings.mode,
+                decidedAt: nowIso,
+                reasonCodes: rawMergedReasons.filter(
+                  (code) => code !== "hysteresis_cooldown_retained",
+                ),
+              },
+            );
+            const modeChanged = mergedDecision.resolvedMode !== constrainedPrior.resolvedMode;
+            const capsChanged = !sameCapabilityList(
+              constrainedPrior.activatedCapabilities,
+              mergedDecision.activatedCapabilities,
+            );
+            if (!modeChanged && !capsChanged) {
+              const refreshedReasons =
+                isCalmSoloTurn && hasReleasablePriorCaps
+                  ? Array.from(
+                      new Set([...priorReasonsWithoutCooldown, "hysteresis_cooldown_retained"]),
+                    )
+                  : mergedDecision.reasonCodes;
+              decision = constrainSoloExecutionDecision(mergedDecision, soloSettings, {
+                signals: soloCurrentSignals,
+                usageSaverMode: usageSaverSettings.mode,
+                decidedAt: nowIso,
+                reasonCodes: refreshedReasons,
+              });
+              soloTransition = null;
+              nextConsecutiveCalmTurns = candidateCalmTurns;
+              nextLastTransitionTurnCount =
+                returningFromTeamOrHybrid || !isCalmSoloTurn
+                  ? currentTurnCount
+                  : (inMemoryState?.lastTransitionTurnCount ?? 0);
+            } else {
+              const direction: ExecutionModeTransition["direction"] =
+                constrainedPrior.resolvedMode === "native" &&
+                mergedDecision.resolvedMode === "augmented"
+                  ? "escalate"
+                  : constrainedPrior.resolvedMode === "augmented" &&
+                      mergedDecision.resolvedMode === "native"
+                    ? "deescalate"
+                    : "reconfigure";
+              const deactivatedCapabilities = constrainedPrior.activatedCapabilities.filter(
+                (cap) => !mergedDecision.activatedCapabilities.includes(cap),
+              );
+              const transitionReasonCodes =
+                deactivatedCapabilities.length > 0 &&
+                soloTransitionResult.transition.reasonCodes.includes("overhead_no_longer_justified")
+                  ? Array.from(
+                      new Set(["overhead_no_longer_justified", ...mergedDecision.reasonCodes]),
+                    )
+                  : mergedDecision.reasonCodes;
+              const rationaleSummary = sanitizeRationaleSummary(
+                `In-flight ${direction} from ${constrainedPrior.resolvedMode} to ${mergedDecision.resolvedMode}: ${transitionReasonCodes.join(", ")}.`,
+              );
+              decision = {
+                ...mergedDecision,
+                reasonCodes: transitionReasonCodes,
+                rationaleSummary,
+              };
+              soloTransition = {
+                fromMode: constrainedPrior.resolvedMode,
+                toMode: mergedDecision.resolvedMode,
+                direction,
+                rationaleSummary,
+                reasonCodes: transitionReasonCodes,
+                activatedCapabilities: mergedDecision.activatedCapabilities,
+                ...(deactivatedCapabilities.length > 0 ? { deactivatedCapabilities } : {}),
+                releasedRoles: [],
+                transitionedAt: soloTransitionResult.transition.transitionedAt,
+                ...(soloTransitionResult.transition.turnId !== undefined
+                  ? { turnId: soloTransitionResult.transition.turnId }
+                  : {}),
+              };
+              nextConsecutiveCalmTurns = 0;
+              nextLastTransitionTurnCount = currentTurnCount;
+            }
+          } else if (
+            directDecision.resolvedMode !== "native" &&
+            (constrainedPrior.resolvedMode === "native" ||
+              directDecision.activatedCapabilities.some(
+                (cap) => !constrainedPrior.activatedCapabilities.includes(cap),
+              ))
+          ) {
+            const addedDirectCaps = directDecision.activatedCapabilities.filter(
+              (cap) => !constrainedPrior.activatedCapabilities.includes(cap),
+            );
+            const addsOnlyBaselineDuringCooldown =
+              isCalmSoloTurn &&
+              hasReleasablePriorCaps &&
+              constrainedPrior.resolvedMode === directDecision.resolvedMode &&
+              addedDirectCaps.length > 0 &&
+              addedDirectCaps.every((cap) => baselineCaps.has(cap));
+            const mergedReasonCodes = addsOnlyBaselineDuringCooldown
+              ? Array.from(new Set([...directDecision.reasonCodes, "hysteresis_cooldown_retained"]))
+              : directDecision.reasonCodes;
+            const mergedDecision = constrainSoloExecutionDecision(
+              {
+                ...directDecision,
+                activatedCapabilities: Array.from(
+                  new Set([
+                    ...constrainedPrior.activatedCapabilities,
+                    ...directDecision.activatedCapabilities,
+                  ]),
+                ),
+              },
+              soloSettings,
+              {
+                signals: soloCurrentSignals,
+                usageSaverMode: usageSaverSettings.mode,
+                decidedAt: nowIso,
+                reasonCodes: mergedReasonCodes,
+              },
+            );
+            const direction: ExecutionModeTransition["direction"] =
+              constrainedPrior.resolvedMode === "native" &&
+              mergedDecision.resolvedMode === "augmented"
+                ? "escalate"
+                : "reconfigure";
+            const rationaleSummary = sanitizeRationaleSummary(
+              `In-flight ${direction} from ${constrainedPrior.resolvedMode} to ${mergedDecision.resolvedMode}: ${mergedDecision.reasonCodes.join(", ")}.`,
+            );
+            decision = {
+              ...mergedDecision,
+              rationaleSummary,
+            };
+            soloTransition = {
+              fromMode: constrainedPrior.resolvedMode,
+              toMode: mergedDecision.resolvedMode,
+              direction,
+              rationaleSummary,
+              reasonCodes: mergedDecision.reasonCodes,
+              activatedCapabilities: mergedDecision.activatedCapabilities,
+              releasedRoles: [],
+              transitionedAt: nowIso,
+              turnId: String(run.id),
+            };
+            nextConsecutiveCalmTurns = addsOnlyBaselineDuringCooldown ? candidateCalmTurns : 0;
+            nextLastTransitionTurnCount = addsOnlyBaselineDuringCooldown
+              ? (inMemoryState?.lastTransitionTurnCount ?? 0)
+              : currentTurnCount;
+          } else {
+            const refreshedReasons =
+              isCalmSoloTurn && hasReleasablePriorCaps
+                ? Array.from(
+                    new Set([...priorReasonsWithoutCooldown, "hysteresis_cooldown_retained"]),
+                  )
+                : constrainedPrior.activatedCapabilities.length > 0
+                  ? Array.from(
+                      new Set([...directDecision.reasonCodes, ...priorReasonsWithoutCooldown]),
+                    )
+                  : directDecision.reasonCodes;
+            decision = constrainSoloExecutionDecision(constrainedPrior, soloSettings, {
+              signals: soloCurrentSignals,
+              usageSaverMode: usageSaverSettings.mode,
+              decidedAt: nowIso,
+              reasonCodes: refreshedReasons,
+            });
+            soloTransition = null;
+            nextConsecutiveCalmTurns = candidateCalmTurns;
+            nextLastTransitionTurnCount =
+              returningFromTeamOrHybrid || !isCalmSoloTurn
+                ? currentTurnCount
+                : (inMemoryState?.lastTransitionTurnCount ?? 0);
+          }
         }
+
+        const instructionOptions = adaptiveInstructionOptionsFromDecision(decision);
+        if (soloTransition !== null) {
+          const { adaptiveContextNote } = yield* prepareBoundedTransitionContext(
+            decision,
+            soloTransition,
+          );
+          const pendingAdaptiveCommit: PendingAdaptiveCommit = {
+            scopeKey,
+            teamThreadId,
+            decision,
+            lastTransitionTurnCount: nextLastTransitionTurnCount,
+            consecutiveCalmTurns: nextConsecutiveCalmTurns,
+            rawTelemetry,
+            counterObservation,
+            existingPersistedTelemetry: existingScratchpad?.telemetry,
+            modeTransition: soloTransition,
+            startTelemetryScope: true,
+            persistScratchpad: true,
+            initialContextInjectionBytes:
+              adaptiveContextNote === undefined ? 0 : utf8ByteLength(adaptiveContextNote),
+            usageSaverSettings,
+            telemetryMonitor: input.telemetryMonitor,
+          };
+          return {
+            decision,
+            instructionOptions,
+            teamContext: undefined,
+            adaptiveContextNote,
+            loadFreshSessionOrientation: undefined,
+            loadFreshSoloWorkspaceContext: input.makeFreshSoloWorkspaceContextLoader(decision),
+            isSoloWorkspaceRoute: true,
+            pendingAdaptiveCommit,
+          };
+        }
+        const pendingAdaptiveCommit: PendingAdaptiveCommit = {
+          scopeKey,
+          teamThreadId,
+          decision,
+          lastTransitionTurnCount: nextLastTransitionTurnCount,
+          consecutiveCalmTurns: nextConsecutiveCalmTurns,
+          rawTelemetry,
+          counterObservation,
+          existingPersistedTelemetry: existingScratchpad?.telemetry,
+          startTelemetryScope: false,
+          persistScratchpad:
+            decision.resolvedMode !== "native" ||
+            decision.activatedCapabilities.length > 0 ||
+            hasExistingAdaptiveState ||
+            hasExistingScratchpadState ||
+            hasExistingChecklistState,
+          initialContextInjectionBytes: 0,
+          usageSaverSettings,
+          telemetryMonitor: input.telemetryMonitor,
+        };
         return {
           decision,
           instructionOptions,
           teamContext: undefined,
           adaptiveContextNote: undefined,
+          loadFreshSessionOrientation: makeFreshSessionOrientationLoader(decision),
+          loadFreshSoloWorkspaceContext: input.makeFreshSoloWorkspaceContextLoader(decision),
+          isSoloWorkspaceRoute: true,
+          pendingAdaptiveCommit,
         };
       }
 
-      const makeFreshSessionOrientationLoader = (targetDecision: AdaptiveExecutionDecision) =>
-        isSoloOrientationEligible(targetDecision)
-          ? (usedBytes = 0) =>
-              Effect.gen(function* () {
-                if (!(yield* input.isStartingAttempt())) return undefined;
-                const byteBudget = resolveAdaptiveContextByteBudget({
-                  resolvedMode: targetDecision.resolvedMode,
-                  activatedCapabilities: targetDecision.activatedCapabilities,
-                  usageSaver: usageSaverSettings,
-                  ...(knownModelWindow !== undefined
-                    ? { contextWindowTokens: knownModelWindow }
-                    : {}),
-                });
-                const remainingBudget = Math.max(0, byteBudget - usedBytes);
-                if (remainingBudget <= 64) return undefined;
-                const scratchpadRoot = targetDecision.activatedCapabilities.includes("scratchpad")
-                  ? yield* input.resolveTargetRoot(providerMessage.text)
-                  : undefined;
-                const teamScope = yield* teamScratchpadScope(teamThreadId);
-                const note = yield* loadSelectiveModeContext({
-                  decision: targetDecision,
-                  teamScope,
-                  taskText: providerMessage.text,
-                  scratchpadRoot,
-                  boundWorkspaceRoot: input.boundWorkspaceRoot,
-                  maxBytes: remainingBudget,
-                });
-                if (note !== undefined && (yield* input.isStartingAttempt())) {
-                  const updatedTelemetry = yield* input.telemetryMonitor.recordContextInjection({
-                    scopeKey,
-                    bytes: utf8ByteLength(note),
-                  });
-                  yield* recordAdaptiveStateToScratchpadStore(teamScope, {
-                    adaptiveDecision: targetDecision,
-                    telemetry: updatedTelemetry,
-                  }).pipe(
-                    Effect.catchCauseIf(
-                      (cause) => !Cause.hasInterruptsOnly(cause),
-                      () => Effect.void,
-                    ),
-                  );
-                }
-                return note;
-              }).pipe(
-                Effect.provideService(FileSystem.FileSystem, fileSystem),
-                Effect.provideService(Path.Path, path),
-                Effect.provideService(ServerConfig.ServerConfig, serverConfig),
-              )
-          : undefined;
-
-      if (
-        input.activeTeamSlot != null &&
-        adaptiveSettings.executionMode !== "native" &&
-        priorDecision.resolvedMode === "native"
-      ) {
+      if (adaptiveSettings.executionMode === "native") {
         const decision = evaluateAdaptiveExecution({
-          prompt: providerMessage.text,
+          prompt: effectiveMessageText,
+          settings: adaptiveSettings,
+          usageSaver: usageSaverSettings,
+          providerCapabilities,
+          runtimeMode: resolvedRuntimePolicy.runtimeMode,
+          maxRuntimeMode: resolvedRuntimePolicy.maxRuntimeMode,
+          interactionMode: resolvedRuntimePolicy.interactionMode,
+          telemetry: deltaTelemetry,
+          decidedAt: nowIso,
+        });
+        const instructionOptions = adaptiveInstructionOptionsFromDecision(decision);
+        const pendingAdaptiveCommit: PendingAdaptiveCommit = {
+          scopeKey,
+          teamThreadId,
+          decision,
+          lastTransitionTurnCount: inMemoryState?.lastTransitionTurnCount ?? 0,
+          consecutiveCalmTurns: 0,
+          rawTelemetry,
+          counterObservation,
+          existingPersistedTelemetry: existingScratchpad?.telemetry,
+          startTelemetryScope: false,
+          persistScratchpad:
+            hasExistingAdaptiveState || hasExistingScratchpadState || hasExistingChecklistState,
+          initialContextInjectionBytes: 0,
+          usageSaverSettings,
+          telemetryMonitor: input.telemetryMonitor,
+        };
+        return {
+          decision,
+          instructionOptions,
+          teamContext: undefined,
+          adaptiveContextNote: undefined,
+          loadFreshSessionOrientation: undefined,
+          pendingAdaptiveCommit,
+        };
+      }
+
+      if (input.activeTeamSlot != null && priorDecision.resolvedMode !== "team") {
+        const decision = evaluateAdaptiveExecution({
+          prompt: effectiveMessageText,
           settings: {
             ...adaptiveSettings,
             executionMode: "team" as const,
@@ -1130,51 +2159,46 @@ export const layer: Layer.Layer<
             activeChecklistItemCount,
             scratchpadEntryCount: existingScratchpad?.entries?.length ?? 0,
           },
-          telemetry: liveTelemetry,
+          telemetry: deltaTelemetry,
           decidedAt: nowIso,
         });
         const instructionOptions = adaptiveInstructionOptionsFromDecision(decision);
-        setThreadAdaptiveState(scopeKey, {
-          decision,
-          lastTransitionTurnCount: currentTurnCount,
-        });
-        yield* input.telemetryMonitor.startScope(scopeKey, {
-          mode: decision.resolvedMode,
-          usageSaver: usageSaverSettings,
-        });
         let teamContext: string | undefined;
         let preinjectedLessons: PreinjectedLessons | undefined;
         let teamContextSimMemory: ReadonlyArray<SimMemoryInjectedRef> = [];
         if (decision.resolvedMode === "team") {
-          const root = yield* input.resolveTargetRoot(providerMessage.text);
+          const root = yield* input.resolveTargetRoot(effectiveMessageText);
           const teamScope = yield* teamScratchpadScope(teamThreadId);
-          yield* recordAdaptiveStateToScratchpadStore(teamScope, {
-            adaptiveDecision: decision,
-            telemetry: yield* input.telemetryMonitor.getSnapshot(scopeKey),
-          }).pipe(Effect.catchCause(() => Effect.void));
-          const selection = yield* loadSimContext({
+          const selection = yield* input.loadTeamEntryContext({
+            decision,
+            task: effectiveMessageText,
             root,
-            lessonRootBinding: input.lessonRootBindingForRoot(root),
-            model: run.modelSelection.model,
-            domain: inferSimMemoryDomain({ task: providerMessage.text, role: "orchestrator" }),
-            task: providerMessage.text,
-            role: "orchestrator",
             teamScope,
-            skipTelemetry: true,
           });
           teamContext = selection.text;
           preinjectedLessons = selection.preinjectedLessons;
           teamContextSimMemory = selection.selectedSimMemory;
-          if (teamContext !== undefined) {
-            const postLoadTelemetry = yield* input.telemetryMonitor.recordContextInjection({
-              scopeKey,
-              bytes: utf8ByteLength(teamContext),
-            });
-            yield* recordAdaptiveStateToScratchpadStore(teamScope, {
-              telemetry: postLoadTelemetry,
-            }).pipe(Effect.catchCause(() => Effect.void));
-          }
         }
+        const pendingAdaptiveCommit: PendingAdaptiveCommit = {
+          scopeKey,
+          teamThreadId,
+          decision,
+          lastTransitionTurnCount: currentTurnCount,
+          consecutiveCalmTurns: 0,
+          rawTelemetry,
+          counterObservation,
+          existingPersistedTelemetry: existingScratchpad?.telemetry,
+          startTelemetryScope: true,
+          persistScratchpad:
+            decision.resolvedMode !== "native" ||
+            decision.activatedCapabilities.length > 0 ||
+            hasExistingAdaptiveState ||
+            hasExistingScratchpadState ||
+            hasExistingChecklistState,
+          initialContextInjectionBytes: teamContext !== undefined ? utf8ByteLength(teamContext) : 0,
+          usageSaverSettings,
+          telemetryMonitor: input.telemetryMonitor,
+        };
         return {
           decision,
           instructionOptions,
@@ -1185,25 +2209,108 @@ export const layer: Layer.Layer<
           ...(decision.resolvedMode !== "team"
             ? { loadFreshSessionOrientation: makeFreshSessionOrientationLoader(decision) }
             : {}),
+          pendingAdaptiveCommit,
         };
+      }
+
+      let effectiveTransitionSettings = adaptiveSettings;
+      if (priorDecision.resolvedMode === "team") {
+        const teamSettings =
+          input.activeTeamSlot != null
+            ? { ...adaptiveSettings, executionMode: "team" as const }
+            : adaptiveSettings;
+        const runtimeEligible =
+          (providerCapabilities.subagents.supportsSubagents ||
+            providerCapabilities.tools.supportsMcpTools) &&
+          !(
+            (resolvedRuntimePolicy.maxRuntimeMode === "approval-required" ||
+              resolvedRuntimePolicy.runtimeMode === "approval-required") &&
+            providerCapabilities.approvals.approvalsCanOriginateFromSubagents === false
+          );
+        const modeAllowsTeam =
+          teamSettings.executionMode === "team" ||
+          (teamSettings.executionMode === "auto" &&
+            teamSettings.capabilities.teamPolicy !== "disabled") ||
+          (teamSettings.executionMode === "manual" &&
+            teamSettings.capabilities.teamPolicy === "enabled");
+        if (!runtimeEligible || !modeAllowsTeam) {
+          const revalidated = evaluateAdaptiveExecution({
+            prompt: effectiveMessageText,
+            settings: teamSettings,
+            usageSaver: usageSaverSettings,
+            providerCapabilities,
+            runtimeMode: resolvedRuntimePolicy.runtimeMode,
+            maxRuntimeMode: resolvedRuntimePolicy.maxRuntimeMode,
+            interactionMode: resolvedRuntimePolicy.interactionMode,
+            signalHints: {
+              hasExistingScratchpadState,
+              hasExistingChecklistState,
+              activeChecklistItemCount,
+              scratchpadEntryCount: existingScratchpad?.entries?.length ?? 0,
+            },
+            telemetry: deltaTelemetry,
+            decidedAt: nowIso,
+          });
+          const deactivatedCapabilities = priorDecision.activatedCapabilities.filter(
+            (cap) => !revalidated.activatedCapabilities.includes(cap),
+          );
+          const downgradeTransition: ExecutionModeTransition = {
+            fromMode: priorDecision.resolvedMode,
+            toMode: revalidated.resolvedMode,
+            direction: revalidated.resolvedMode === "native" ? "deescalate" : "reconfigure",
+            rationaleSummary: revalidated.rationaleSummary,
+            reasonCodes: revalidated.reasonCodes,
+            activatedCapabilities: revalidated.activatedCapabilities,
+            ...(deactivatedCapabilities.length > 0 ? { deactivatedCapabilities } : {}),
+            releasedRoles: priorDecision.recommendedRoles ?? [],
+            transitionedAt: nowIso,
+            turnId: String(run.id),
+          };
+          const instructionOptions = adaptiveInstructionOptionsFromDecision(revalidated);
+          const pendingAdaptiveCommit: PendingAdaptiveCommit = {
+            scopeKey,
+            teamThreadId,
+            decision: revalidated,
+            lastTransitionTurnCount: currentTurnCount,
+            consecutiveCalmTurns: 0,
+            rawTelemetry,
+            counterObservation,
+            existingPersistedTelemetry: existingScratchpad?.telemetry,
+            modeTransition: downgradeTransition,
+            startTelemetryScope: true,
+            persistScratchpad: true,
+            initialContextInjectionBytes: 0,
+            usageSaverSettings,
+            telemetryMonitor: input.telemetryMonitor,
+          };
+          return {
+            decision: revalidated,
+            instructionOptions,
+            teamContext: undefined,
+            adaptiveContextNote: undefined,
+            loadFreshSessionOrientation: makeFreshSessionOrientationLoader(revalidated),
+            pendingAdaptiveCommit,
+          };
+        }
+        effectiveTransitionSettings = teamSettings;
       }
 
       const transitionResult = evaluateInFlightTransition({
         currentDecision: priorDecision,
-        settings: adaptiveSettings,
+        settings: effectiveTransitionSettings,
         usageSaver: usageSaverSettings,
         providerCapabilities,
         runtimeMode: resolvedRuntimePolicy.runtimeMode,
         maxRuntimeMode: resolvedRuntimePolicy.maxRuntimeMode,
         interactionMode: resolvedRuntimePolicy.interactionMode,
         signals: mergedSignals,
-        telemetry: liveTelemetry,
+        telemetry: deltaTelemetry,
         ...(contextOccupancyRatio !== undefined ? { contextOccupancyRatio } : {}),
         discoveredDependencyCount,
         activeChecklistItemCount,
         remainingChecklistItemCount: activeChecklistItemCount,
         blockedChecklistItemCount,
-        verificationFailureCount: liveTelemetry.verificationFailCount,
+        verificationFailureCount: recentVerificationFailures,
         turnsSinceLastTransition,
         turnId: String(run.id),
         transitionedAt: nowIso,
@@ -1211,96 +2318,89 @@ export const layer: Layer.Layer<
 
       const decision = transitionResult.nextDecision;
       const instructionOptions = adaptiveInstructionOptionsFromDecision(decision);
+      const retainedPolicyChanged =
+        decision.resolvedMode !== priorDecision.resolvedMode ||
+        decision.requestedMode !== priorDecision.requestedMode ||
+        !sameCapabilityList(decision.activatedCapabilities, priorDecision.activatedCapabilities) ||
+        decision.maxParallelAgents !== priorDecision.maxParallelAgents ||
+        decision.usageSaverMode !== priorDecision.usageSaverMode ||
+        (decision.recommendedRoles ?? []).length !==
+          (priorDecision.recommendedRoles ?? []).length ||
+        (decision.recommendedRoles ?? []).some(
+          (role, index) => role !== (priorDecision.recommendedRoles ?? [])[index],
+        );
 
       if (transitionResult.shouldTransition && transitionResult.transition !== null) {
-        setThreadAdaptiveState(scopeKey, {
+        const { adaptiveContextNote } = yield* prepareBoundedTransitionContext(
+          decision,
+          transitionResult.transition,
+        );
+        const pendingAdaptiveCommit: PendingAdaptiveCommit = {
+          scopeKey,
+          teamThreadId,
           decision,
           lastTransitionTurnCount: currentTurnCount,
-        });
-        yield* input.telemetryMonitor.startScope(scopeKey, {
-          mode: decision.resolvedMode,
-          usageSaver: usageSaverSettings,
-        });
-        const transitionNote = formatAdaptiveModeTransitionNote(
-          transitionResult.transition,
-          decision,
-        );
-        const byteBudget = resolveAdaptiveContextByteBudget({
-          resolvedMode: decision.resolvedMode,
-          activatedCapabilities: decision.activatedCapabilities,
-          usageSaver: usageSaverSettings,
-          ...(knownModelWindow !== undefined ? { contextWindowTokens: knownModelWindow } : {}),
-        });
-        const scratchpadRoot = decision.activatedCapabilities.includes("scratchpad")
-          ? yield* input.resolveTargetRoot(providerMessage.text)
-          : undefined;
-        const teamScope = yield* teamScratchpadScope(teamThreadId);
-        const selectiveBudget = Math.max(0, byteBudget - utf8ByteLength(transitionNote) - 2);
-        const selectiveContext =
-          selectiveBudget > 64
-            ? yield* loadSelectiveModeContext({
-                decision,
-                teamScope,
-                taskText: providerMessage.text,
-                scratchpadRoot,
-                boundWorkspaceRoot: input.boundWorkspaceRoot,
-                maxBytes: selectiveBudget,
-              })
-            : undefined;
-        const adaptiveContextNote = [transitionNote, selectiveContext].filter(Boolean).join("\n\n");
-        const updatedTelemetry = yield* input.telemetryMonitor.recordContextInjection({
-          scopeKey,
-          bytes: utf8ByteLength(adaptiveContextNote),
-        });
-        yield* recordAdaptiveStateToScratchpadStore(teamScope, {
-          adaptiveDecision: decision,
+          consecutiveCalmTurns: 0,
+          rawTelemetry,
+          counterObservation,
+          existingPersistedTelemetry: existingScratchpad?.telemetry,
           modeTransition: transitionResult.transition,
-          telemetry: updatedTelemetry,
-        }).pipe(Effect.catchCause(() => Effect.void));
+          startTelemetryScope: true,
+          persistScratchpad: true,
+          initialContextInjectionBytes:
+            adaptiveContextNote === undefined ? 0 : utf8ByteLength(adaptiveContextNote),
+          usageSaverSettings,
+          telemetryMonitor: input.telemetryMonitor,
+        };
         return {
           decision,
           instructionOptions,
           teamContext: undefined,
           adaptiveContextNote,
           loadFreshSessionOrientation: undefined,
+          loadFreshSoloWorkspaceContext: input.makeFreshSoloWorkspaceContextLoader(decision),
+          pendingAdaptiveCommit,
         };
       }
 
-      setThreadAdaptiveState(scopeKey, {
-        decision,
-        lastTransitionTurnCount: inMemoryState?.lastTransitionTurnCount ?? 0,
-      });
-      if (
+      const hasPersistableState =
         decision.resolvedMode !== "native" ||
         decision.activatedCapabilities.length > 0 ||
         hasExistingAdaptiveState ||
         hasExistingScratchpadState ||
-        hasExistingChecklistState
-      ) {
-        const latestSnapshot = yield* input.telemetryMonitor.getSnapshot(scopeKey);
-        const syncedTelemetry = mergeTelemetrySnapshots(
-          latestSnapshot,
-          existingScratchpad?.telemetry,
-        );
-        if (
-          syncedTelemetry.directTokens > 0 ||
-          syncedTelemetry.coordinationOverheadTokens > 0 ||
-          syncedTelemetry.contextInjectionBytes > 0 ||
-          syncedTelemetry.recoveryCount > 0
-        ) {
-          const teamScope = yield* teamScratchpadScope(teamThreadId);
-          yield* recordAdaptiveStateToScratchpadStore(teamScope, {
-            adaptiveDecision: decision,
-            telemetry: syncedTelemetry,
-          }).pipe(Effect.catchCause(() => Effect.void));
-        }
-      }
+        hasExistingChecklistState;
+      const persistScratchpad =
+        hasPersistableState &&
+        (retainedPolicyChanged ||
+          hasFreshCounterDelta ||
+          reportingTelemetry.directTokens > 0 ||
+          reportingTelemetry.coordinationOverheadTokens > 0 ||
+          reportingTelemetry.contextInjectionBytes > 0 ||
+          reportingTelemetry.recoveryCount > 0);
+      const pendingAdaptiveCommit: PendingAdaptiveCommit = {
+        scopeKey,
+        teamThreadId,
+        decision,
+        lastTransitionTurnCount: inMemoryState?.lastTransitionTurnCount ?? 0,
+        consecutiveCalmTurns: inMemoryState?.consecutiveCalmTurns ?? 0,
+        rawTelemetry,
+        counterObservation,
+        existingPersistedTelemetry: existingScratchpad?.telemetry,
+        startTelemetryScope: false,
+        persistScratchpad,
+        hasPersistableState,
+        initialContextInjectionBytes: 0,
+        usageSaverSettings,
+        telemetryMonitor: input.telemetryMonitor,
+      };
       return {
         decision,
         instructionOptions,
         teamContext: undefined,
         adaptiveContextNote: undefined,
         loadFreshSessionOrientation: makeFreshSessionOrientationLoader(decision),
+        loadFreshSoloWorkspaceContext: input.makeFreshSoloWorkspaceContextLoader(decision),
+        pendingAdaptiveCommit,
       };
     });
 
@@ -1360,7 +2460,11 @@ export const layer: Layer.Layer<
       const hasExistingScratchpadState =
         (existingScratchpad?.entries?.length ?? 0) > 0 || (existingScratchpad?.totalBytes ?? 0) > 0;
       const hasExistingChecklistState = (existingScratchpad?.checklist.length ?? 0) > 0;
-      const hasExistingAdaptiveState = existingScratchpad?.adaptiveDecision !== undefined;
+      const hasExistingAdaptiveState =
+        existingScratchpad?.adaptiveDecision !== undefined ||
+        (existingScratchpad?.modeTransitions !== undefined &&
+          existingScratchpad.modeTransitions.length > 0) ||
+        existingScratchpad?.telemetry !== undefined;
 
       const priorDecisionForTelemetry =
         getThreadAdaptiveState(scopeKey)?.decision ?? existingScratchpad?.adaptiveDecision;
@@ -1370,7 +2474,10 @@ export const layer: Layer.Layer<
         projection.thread.agentRoleAssignments !== undefined;
 
       for (const completedTurn of projection.providerTurns) {
-        if (completedTurn.status === "completed") {
+        if (
+          completedTurn.status === "completed" &&
+          !ProviderAdapter.isPromptUnsent(completedTurn)
+        ) {
           yield* input.telemetryMonitor.recordProviderTurnUsage({
             scopeKey,
             isRoot: true,
@@ -1380,11 +2487,26 @@ export const layer: Layer.Layer<
         }
       }
 
+      const effectiveMessageText = providerMessage.teamRequestText ?? providerMessage.text;
+      const activeTeamSlot =
+        providerMessage.acceptedTeamSteer !== undefined
+          ? providerMessage.acceptedTeamSteer.slot
+          : providerMessage.teamSlot;
+
       const boundRunRoot = boundRunWorkspaceRoot(projection.runs);
       const boundRoot = boundRunRoot ?? undefined;
+      const earliestPreparedRun = earliestWorkspacePreparedRun(projection.runs);
+      const hasProvenDefaultWorkspaceRoot =
+        activeTeamSlot !== undefined &&
+        boundRunRoot === null &&
+        earliestPreparedRun?.workspacePreparation?.type === "root" &&
+        earliestPreparedRun.workspacePreparation.root === undefined &&
+        project !== undefined &&
+        earliestPreparedRun.lessonRootBinding?.projectId === projection.thread.projectId &&
+        earliestPreparedRun.lessonRootBinding.root === project.workspaceRoot;
       const boundWorkspaceRoot = resolveBoundSoloWorkspaceRoot({
         worktreePath: projection.thread.worktreePath,
-        boundRunRoot,
+        boundRunRoot: hasProvenDefaultWorkspaceRoot ? undefined : boundRunRoot,
         projectWorkspaceRoot: project?.workspaceRoot,
         worktreesDir: serverConfig.worktreesDir,
         privateRoots: [serverConfig.stateDir, serverConfig.secretsDir],
@@ -1406,15 +2528,331 @@ export const layer: Layer.Layer<
       });
 
       const nowIso = DateTime.formatIso(yield* DateTime.now);
-      const liveTelemetry = mergeTelemetrySnapshots(
-        yield* input.telemetryMonitor.getSnapshot(scopeKey),
+      const counterObservation = yield* input.telemetryMonitor.observeAdaptiveCounters(scopeKey);
+      const rawTelemetry = counterObservation.snapshot;
+      const verificationFailDelta = counterObservation.verificationFailDelta;
+      const repeatedFileReadDelta = counterObservation.repeatedFileReadDelta;
+      const reportingTelemetry = mergeTelemetrySnapshotsWithDeltas(
+        rawTelemetry,
         existingScratchpad?.telemetry,
+        {
+          repeatedFileReadCount: repeatedFileReadDelta,
+          verificationFailCount: verificationFailDelta,
+        },
       );
+      const deltaTelemetry: ExecutionTelemetrySnapshot = {
+        ...reportingTelemetry,
+        contextInjectionBytes: 0,
+        verificationFailCount: verificationFailDelta,
+        repeatedFileReadCount: repeatedFileReadDelta,
+      };
 
-      const activeTeamSlot =
-        providerMessage.acceptedTeamSteer !== undefined
-          ? providerMessage.acceptedTeamSteer.slot
-          : providerMessage.teamSlot;
+      const makeFreshSessionOrientationLoader = (targetDecision: AdaptiveExecutionDecision) =>
+        isSoloOrientationEligible(targetDecision)
+          ? (usedBytes = 0) =>
+              Effect.gen(function* () {
+                if (!(yield* input.isStartingAttempt())) return undefined;
+                const byteBudget = resolveAdaptiveContextByteBudget({
+                  resolvedMode: targetDecision.resolvedMode,
+                  activatedCapabilities: targetDecision.activatedCapabilities,
+                  usageSaver: usageSaverSettings,
+                  ...(knownModelWindow !== undefined
+                    ? { contextWindowTokens: knownModelWindow }
+                    : {}),
+                });
+                const remainingBudget = Math.max(0, byteBudget - usedBytes);
+                if (remainingBudget <= 64) return undefined;
+                const scratchpadRoot = targetDecision.activatedCapabilities.includes("scratchpad")
+                  ? yield* resolveTargetRoot(effectiveMessageText)
+                  : undefined;
+                const teamScope = yield* teamScratchpadScope(teamThreadId);
+                const loaded = yield* loadSelectiveModeContext({
+                  decision: targetDecision,
+                  teamScope,
+                  taskText: effectiveMessageText,
+                  scratchpadRoot,
+                  boundWorkspaceRoot,
+                  maxBytes: remainingBudget,
+                });
+                if (loaded === undefined) return undefined;
+                const { note, isWorkspaceRootOnly } = loaded;
+                const contextInjectionBytes = utf8ByteLength(note);
+                const recordTelemetry = Effect.fn(
+                  "ProviderTurnStartService.recordFreshOrientationTelemetry",
+                )(
+                  function* () {
+                    if (!(yield* input.isStartingAttempt())) return;
+                    const postInjection = yield* input.telemetryMonitor.recordContextInjection({
+                      scopeKey,
+                      bytes: contextInjectionBytes,
+                    });
+                    yield* recordAdaptiveStateToScratchpadStore(teamScope, {
+                      adaptiveDecision: targetDecision,
+                      resolveTelemetry: Effect.fn(
+                        "ProviderTurnStartService.resolveFreshOrientationTelemetry",
+                      )(function* (persistedTelemetry) {
+                        const pendingDeltas = yield* counterObservation.readPendingDeltas();
+                        const telemetry = mergeTelemetrySnapshotsWithDeltas(
+                          {
+                            ...rawTelemetry,
+                            contextInjectionBytes: postInjection.contextInjectionBytes,
+                          },
+                          persistedTelemetry ?? existingScratchpad?.telemetry,
+                          pendingDeltas,
+                        );
+                        return {
+                          telemetry,
+                          onPublished: () => counterObservation.acknowledge(),
+                        };
+                      }),
+                    }).pipe(
+                      Effect.catchCauseIf(
+                        (cause) => !Cause.hasInterruptsOnly(cause),
+                        () => Effect.void,
+                      ),
+                    );
+                  },
+                  Effect.provideService(FileSystem.FileSystem, fileSystem),
+                  Effect.provideService(Path.Path, path),
+                  Effect.provideService(ServerConfig.ServerConfig, serverConfig),
+                  Effect.catchCauseIf(
+                    (cause) => !Cause.hasInterruptsOnly(cause),
+                    () => Effect.void,
+                  ),
+                );
+                return { note, isWorkspaceRootOnly, contextInjectionBytes, recordTelemetry };
+              }).pipe(
+                Effect.provideService(FileSystem.FileSystem, fileSystem),
+                Effect.provideService(Path.Path, path),
+                Effect.provideService(ServerConfig.ServerConfig, serverConfig),
+              )
+          : undefined;
+
+      const makeFreshSoloWorkspaceContextLoader = (targetDecision: AdaptiveExecutionDecision) => {
+        const isSoloEligible =
+          activeTeamSlot === null &&
+          adaptiveSettings.executionMode !== "native" &&
+          targetDecision.resolvedMode !== "team";
+        const isNamedTeamEligible =
+          activeTeamSlot != null &&
+          adaptiveSettings.executionMode !== "native" &&
+          targetDecision.resolvedMode === "team";
+        if (!isSoloEligible && !isNamedTeamEligible) return undefined;
+        return (usedBytes = 0) =>
+          Effect.gen(function* () {
+            if (!(yield* input.isStartingAttempt())) return undefined;
+            if (boundWorkspaceRoot === undefined) return undefined;
+            const workspaceMaxBytes = resolveSoloWorkspaceContextMaxBytes({
+              usageSaver: usageSaverSettings,
+              contextWindowTokens: knownModelWindow,
+              usedBytes,
+            });
+            if (workspaceMaxBytes <= 0) return undefined;
+            const selection = yield* provideLessonSeedStorage(
+              loadSimContext(
+                isNamedTeamEligible
+                  ? {
+                      root: boundWorkspaceRoot,
+                      lessonRootBinding: lessonRootBindingForRoot(boundWorkspaceRoot),
+                      model: run.modelSelection.model,
+                      domain: inferSimMemoryDomain({
+                        task: effectiveMessageText,
+                        role: "orchestrator",
+                      }),
+                      task: effectiveMessageText,
+                      role: "orchestrator",
+                      adaptiveDecision: targetDecision,
+                      skipTelemetry: true,
+                      maxBytes: workspaceMaxBytes,
+                    }
+                  : {
+                      root: boundWorkspaceRoot,
+                      lessonRootBinding: lessonRootBindingForRoot(boundWorkspaceRoot),
+                      model: run.modelSelection.model,
+                      domain: inferSimMemoryDomain({ task: effectiveMessageText }),
+                      task: effectiveMessageText,
+                      solo: true,
+                      maxBytes: workspaceMaxBytes,
+                    },
+              ),
+            ).pipe(Effect.catchCause(() => Effect.undefined));
+            if (
+              selection?.text === undefined ||
+              !hasPreinjectedWorkspaceContextTag(selection.text)
+            ) {
+              return undefined;
+            }
+            if (!(yield* input.isStartingAttempt())) return undefined;
+            const hasGuidance = selection.text.startsWith(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
+            const rendered = hasGuidance
+              ? selection.text
+              : `${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${selection.text}`;
+            const offset = hasGuidance ? 0 : PREINJECTED_ROOT_CONTEXT_GUIDANCE.length + 2;
+            return {
+              ...selection,
+              text: rendered,
+              ...(selection.selectedSimMemorySpans === undefined || offset === 0
+                ? {}
+                : {
+                    selectedSimMemorySpans: selection.selectedSimMemorySpans.map((span) => ({
+                      ...span,
+                      startOffset: span.startOffset + offset,
+                      endOffset: span.endOffset + offset,
+                    })),
+                  }),
+            };
+          });
+      };
+
+      const loadTeamEntryContext = Effect.fn("ProviderTurnStartService.loadTeamEntryContext")(
+        function* (entryInput: {
+          readonly decision: AdaptiveExecutionDecision;
+          readonly task: string;
+          readonly root: string | undefined;
+          readonly teamScope: TeamScratchpadScope;
+        }) {
+          const trackingRestricted =
+            adaptiveSettings.capabilities.scratchpadPolicy === "disabled" ||
+            adaptiveSettings.capabilities.checklistPolicy === "disabled" ||
+            (adaptiveSettings.executionMode === "manual" &&
+              (adaptiveSettings.capabilities.scratchpadPolicy !== "enabled" ||
+                adaptiveSettings.capabilities.checklistPolicy !== "enabled"));
+          const hardCeiling = resolveAdaptiveContextCeilingBytes({
+            usageSaver: usageSaverSettings,
+            ...(knownModelWindow != null ? { contextWindowTokens: knownModelWindow } : {}),
+          });
+          if (!trackingRestricted) {
+            const unrestricted = yield* provideLessonSeedStorage(
+              loadSimContext({
+                root: entryInput.root,
+                lessonRootBinding: lessonRootBindingForRoot(entryInput.root),
+                model: run.modelSelection.model,
+                domain: inferSimMemoryDomain({ task: entryInput.task, role: "orchestrator" }),
+                task: entryInput.task,
+                role: "orchestrator",
+                teamScope: entryInput.teamScope,
+                adaptiveDecision: entryInput.decision,
+                usageSaver: usageSaverSettings,
+                ...(knownModelWindow != null ? { contextWindowTokens: knownModelWindow } : {}),
+                skipTelemetry: true,
+              }),
+            );
+            if (
+              hardCeiling === undefined ||
+              unrestricted.text === undefined ||
+              utf8ByteLength(unrestricted.text) <= hardCeiling
+            ) {
+              return unrestricted;
+            }
+          }
+          const emptyTeamSelection: PreinjectedRootContextSelection = {
+            text: undefined,
+            selectedSimMemory: [],
+          };
+          if (hardCeiling !== undefined && hardCeiling <= 0) {
+            return emptyTeamSelection;
+          }
+          const rawSelectiveBudget = resolveAdaptiveContextByteBudget({
+            resolvedMode: entryInput.decision.resolvedMode,
+            activatedCapabilities: entryInput.decision.activatedCapabilities,
+            usageSaver: usageSaverSettings,
+            ...(knownModelWindow != null ? { contextWindowTokens: knownModelWindow } : {}),
+            baseBudgetBytes: 4_096,
+          });
+          const selectiveBudget =
+            hardCeiling === undefined
+              ? rawSelectiveBudget
+              : Math.min(hardCeiling, rawSelectiveBudget);
+          const rawSelectiveNote = (yield* provideLessonSeedStorage(
+            loadSelectiveModeContext({
+              decision: entryInput.decision,
+              teamScope: entryInput.teamScope,
+              taskText: entryInput.task,
+              scratchpadRoot: entryInput.decision.activatedCapabilities.includes("scratchpad")
+                ? entryInput.root
+                : undefined,
+              boundWorkspaceRoot,
+              maxBytes: selectiveBudget,
+            }),
+          ))?.note;
+          const selectiveNote =
+            rawSelectiveNote !== undefined &&
+            (hardCeiling === undefined || utf8ByteLength(rawSelectiveNote) <= hardCeiling)
+              ? rawSelectiveNote
+              : undefined;
+          const selectiveBytes = selectiveNote === undefined ? 0 : utf8ByteLength(selectiveNote);
+          const separatorBytes = selectiveNote === undefined ? 0 : 2;
+          const guidanceOverheadBytes = utf8ByteLength(PREINJECTED_ROOT_CONTEXT_GUIDANCE) + 2;
+          const maxWorkspaceBlockBytes =
+            hardCeiling === undefined
+              ? undefined
+              : Math.max(0, hardCeiling - selectiveBytes - separatorBytes);
+          const workspaceMaxBytes =
+            maxWorkspaceBlockBytes === undefined
+              ? undefined
+              : Math.min(
+                  DELEGATED_ROOT_CONTEXT_MAX_BYTES,
+                  Math.max(0, maxWorkspaceBlockBytes - guidanceOverheadBytes),
+                );
+          const workspaceSelection: PreinjectedRootContextSelection =
+            entryInput.root === undefined ||
+            (workspaceMaxBytes !== undefined && workspaceMaxBytes <= 0)
+              ? emptyTeamSelection
+              : yield* provideLessonSeedStorage(
+                  loadSimContext({
+                    root: entryInput.root,
+                    lessonRootBinding: lessonRootBindingForRoot(entryInput.root),
+                    model: run.modelSelection.model,
+                    domain: inferSimMemoryDomain({ task: entryInput.task, role: "orchestrator" }),
+                    task: entryInput.task,
+                    role: "orchestrator",
+                    adaptiveDecision: entryInput.decision,
+                    usageSaver: usageSaverSettings,
+                    ...(knownModelWindow != null ? { contextWindowTokens: knownModelWindow } : {}),
+                    ...(workspaceMaxBytes !== undefined ? { maxBytes: workspaceMaxBytes } : {}),
+                    skipTelemetry: true,
+                  }),
+                );
+          const hasWorkspaceText =
+            workspaceSelection.text !== undefined && workspaceSelection.text.length > 0;
+          const hasGuidance =
+            hasWorkspaceText &&
+            workspaceSelection.text!.startsWith(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
+          const rawWorkspaceBlock = hasWorkspaceText
+            ? hasGuidance
+              ? workspaceSelection.text!
+              : `${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${workspaceSelection.text!}`
+            : undefined;
+          const workspaceBlockFits =
+            rawWorkspaceBlock !== undefined &&
+            (maxWorkspaceBlockBytes === undefined ||
+              utf8ByteLength(rawWorkspaceBlock) <= maxWorkspaceBlockBytes);
+          const workspaceBlock = workspaceBlockFits ? rawWorkspaceBlock : undefined;
+          const guidanceOffset =
+            workspaceBlockFits && !hasGuidance ? PREINJECTED_ROOT_CONTEXT_GUIDANCE.length + 2 : 0;
+          const renderedText =
+            [workspaceBlock, selectiveNote].filter(Boolean).join("\n\n") || undefined;
+          if (!workspaceBlockFits) {
+            return {
+              text: renderedText,
+              selectedSimMemory: [],
+            } satisfies PreinjectedRootContextSelection;
+          }
+          return {
+            ...workspaceSelection,
+            text: renderedText,
+            ...(workspaceSelection.selectedSimMemorySpans === undefined || guidanceOffset === 0
+              ? {}
+              : {
+                  selectedSimMemorySpans: workspaceSelection.selectedSimMemorySpans.map((span) => ({
+                    ...span,
+                    startOffset: span.startOffset + guidanceOffset,
+                    endOffset: span.endOffset + guidanceOffset,
+                  })),
+                }),
+          };
+        },
+      );
 
       if (input.isTurnOne) {
         const effectiveRoles = normalizeAgentRoles(
@@ -1440,21 +2878,17 @@ export const layer: Layer.Layer<
                     ? configuredOrchestratorPrompt
                     : undefined,
               }));
+        const explicitNamedTeam =
+          activeTeamSlot != null && adaptiveSettings.executionMode !== "native";
         const effectiveTurnOneSettings =
           activeTeamSlot === null
-            ? {
-                ...adaptiveSettings,
-                executionMode: "native" as const,
-                capabilities: {
-                  ...adaptiveSettings.capabilities,
-                  teamPolicy: "disabled" as const,
-                },
-              }
-            : teamRequest !== undefined && adaptiveSettings.executionMode === "auto"
+            ? resolveSoloExecutionSettings(adaptiveSettings)
+            : explicitNamedTeam ||
+                (teamRequest !== undefined && adaptiveSettings.executionMode === "auto")
               ? { ...adaptiveSettings, executionMode: "team" as const }
               : adaptiveSettings;
-        const decision = evaluateAdaptiveExecution({
-          prompt: teamRequest ?? providerMessage.text,
+        const rawDecision = evaluateAdaptiveExecution({
+          prompt: teamRequest ?? effectiveMessageText,
           settings: effectiveTurnOneSettings,
           usageSaver: usageSaverSettings,
           providerCapabilities,
@@ -1469,55 +2903,92 @@ export const layer: Layer.Layer<
               0,
             scratchpadEntryCount: existingScratchpad?.entries?.length ?? 0,
           },
-          telemetry: liveTelemetry,
+          telemetry: deltaTelemetry,
           decidedAt: nowIso,
         });
+        const decision =
+          activeTeamSlot === null
+            ? constrainSoloExecutionDecision(rawDecision, effectiveTurnOneSettings, {
+                signals: rawDecision.signals,
+                usageSaverMode: usageSaverSettings.mode,
+                decidedAt: nowIso,
+              })
+            : rawDecision;
         const instructionOptions = adaptiveInstructionOptionsFromDecision(decision);
-        setThreadAdaptiveState(scopeKey, { decision, lastTransitionTurnCount: 0 });
-        yield* input.telemetryMonitor.startScope(scopeKey, {
-          mode: decision.resolvedMode,
-          usageSaver: usageSaverSettings,
-        });
+        const isPureNative =
+          decision.resolvedMode === "native" && decision.activatedCapabilities.length === 0;
+        if (activeTeamSlot === null) {
+          const pendingAdaptiveCommit: PendingAdaptiveCommit = {
+            scopeKey,
+            teamThreadId,
+            decision,
+            lastTransitionTurnCount: 0,
+            consecutiveCalmTurns: 0,
+            rawTelemetry,
+            counterObservation,
+            existingPersistedTelemetry: existingScratchpad?.telemetry,
+            startTelemetryScope: true,
+            persistScratchpad:
+              !isPureNative ||
+              hasExistingAdaptiveState ||
+              hasExistingScratchpadState ||
+              hasExistingChecklistState,
+            initialContextInjectionBytes: 0,
+            usageSaverSettings,
+            telemetryMonitor: input.telemetryMonitor,
+          };
+          return {
+            decision,
+            instructionOptions,
+            teamContext: undefined,
+            adaptiveContextNote: undefined,
+            ...(!isPureNative
+              ? { loadFreshSessionOrientation: makeFreshSessionOrientationLoader(decision) }
+              : {}),
+            loadFreshSoloWorkspaceContext: makeFreshSoloWorkspaceContextLoader(decision),
+            isSoloWorkspaceRoute: true,
+            boundWorkspaceRoot,
+            activeTeamSlot,
+            pendingAdaptiveCommit,
+          };
+        }
         const byteBudget = resolveAdaptiveContextByteBudget({
           resolvedMode: decision.resolvedMode,
           activatedCapabilities: decision.activatedCapabilities,
           usageSaver: usageSaverSettings,
           ...(knownModelWindow != null ? { contextWindowTokens: knownModelWindow } : {}),
         });
-        const isPureNative =
-          decision.resolvedMode === "native" && decision.activatedCapabilities.length === 0;
 
-        if (teamRequest !== undefined || decision.resolvedMode === "team") {
-          const root = yield* resolveTargetRoot(teamRequest ?? providerMessage.text);
+        if (decision.resolvedMode === "team") {
+          const task = teamRequest ?? effectiveMessageText;
+          const root = yield* resolveTargetRoot(task);
           const teamScope = yield* teamScratchpadScope(teamThreadId);
-          yield* recordAdaptiveStateToScratchpadStore(teamScope, {
-            adaptiveDecision: decision,
-            telemetry: yield* input.telemetryMonitor.getSnapshot(scopeKey),
-          }).pipe(Effect.catchCause(() => Effect.void));
-          const task = teamRequest ?? providerMessage.text;
           const {
             text: teamContext,
             selectedSimMemory: teamContextSimMemory,
             preinjectedLessons,
-          } = yield* loadSimContext({
-            root,
-            lessonRootBinding: lessonRootBindingForRoot(root),
-            model: run.modelSelection.model,
-            domain: inferSimMemoryDomain({ task, role: "orchestrator" }),
+          } = yield* loadTeamEntryContext({
+            decision,
             task,
-            role: "orchestrator",
+            root,
             teamScope,
-            skipTelemetry: true,
           });
-          if (teamContext !== undefined) {
-            const postLoadTelemetry = yield* input.telemetryMonitor.recordContextInjection({
-              scopeKey,
-              bytes: utf8ByteLength(teamContext),
-            });
-            yield* recordAdaptiveStateToScratchpadStore(teamScope, {
-              telemetry: postLoadTelemetry,
-            }).pipe(Effect.catchCause(() => Effect.void));
-          }
+          const pendingAdaptiveCommit: PendingAdaptiveCommit = {
+            scopeKey,
+            teamThreadId,
+            decision,
+            lastTransitionTurnCount: 0,
+            consecutiveCalmTurns: 0,
+            rawTelemetry,
+            counterObservation,
+            existingPersistedTelemetry: existingScratchpad?.telemetry,
+            startTelemetryScope: true,
+            persistScratchpad: true,
+            initialContextInjectionBytes:
+              teamContext !== undefined ? utf8ByteLength(teamContext) : 0,
+            usageSaverSettings,
+            telemetryMonitor: input.telemetryMonitor,
+          };
           return {
             decision,
             instructionOptions,
@@ -1525,52 +2996,82 @@ export const layer: Layer.Layer<
             teamContextSimMemory,
             preinjectedLessons,
             adaptiveContextNote: undefined,
+            boundWorkspaceRoot,
+            activeTeamSlot,
+            pendingAdaptiveCommit,
           };
         }
         if (!isPureNative) {
-          const scratchpadRoot = decision.activatedCapabilities.includes("scratchpad")
-            ? yield* resolveTargetRoot(providerMessage.text)
-            : undefined;
           const teamScope = yield* teamScratchpadScope(teamThreadId);
-          yield* recordAdaptiveStateToScratchpadStore(teamScope, {
-            adaptiveDecision: decision,
-            telemetry: yield* input.telemetryMonitor.getSnapshot(scopeKey),
-          }).pipe(Effect.catchCause(() => Effect.void));
-          const adaptiveContextNote = yield* loadSelectiveModeContext({
+          const scratchpadRoot = decision.activatedCapabilities.includes("scratchpad")
+            ? yield* resolveTargetRoot(effectiveMessageText)
+            : undefined;
+          const adaptiveContextNote = (yield* loadSelectiveModeContext({
             decision,
             teamScope,
-            taskText: providerMessage.text,
+            taskText: effectiveMessageText,
             scratchpadRoot,
             boundWorkspaceRoot,
             maxBytes: byteBudget,
-          });
-          if (adaptiveContextNote !== undefined) {
-            const updatedTelemetry = yield* input.telemetryMonitor.recordContextInjection({
-              scopeKey,
-              bytes: utf8ByteLength(adaptiveContextNote),
-            });
-            yield* recordAdaptiveStateToScratchpadStore(teamScope, {
-              telemetry: updatedTelemetry,
-            }).pipe(Effect.catchCause(() => Effect.void));
-          }
-          return { decision, instructionOptions, teamContext: undefined, adaptiveContextNote };
+          }))?.note;
+          const pendingAdaptiveCommit: PendingAdaptiveCommit = {
+            scopeKey,
+            teamThreadId,
+            decision,
+            lastTransitionTurnCount: 0,
+            consecutiveCalmTurns: 0,
+            rawTelemetry,
+            counterObservation,
+            existingPersistedTelemetry: existingScratchpad?.telemetry,
+            startTelemetryScope: true,
+            persistScratchpad: true,
+            initialContextInjectionBytes:
+              adaptiveContextNote !== undefined ? utf8ByteLength(adaptiveContextNote) : 0,
+            usageSaverSettings,
+            telemetryMonitor: input.telemetryMonitor,
+          };
+          return {
+            decision,
+            instructionOptions,
+            teamContext: undefined,
+            adaptiveContextNote,
+            loadFreshSoloWorkspaceContext: makeFreshSoloWorkspaceContextLoader(decision),
+            isSoloWorkspaceRoute: false,
+            boundWorkspaceRoot,
+            activeTeamSlot,
+            pendingAdaptiveCommit,
+          };
         }
-        if (hasExistingAdaptiveState || hasExistingScratchpadState || hasExistingChecklistState) {
-          const teamScope = yield* teamScratchpadScope(teamThreadId);
-          yield* recordAdaptiveStateToScratchpadStore(teamScope, {
-            adaptiveDecision: decision,
-            telemetry: yield* input.telemetryMonitor.getSnapshot(scopeKey),
-          }).pipe(Effect.catchCause(() => Effect.void));
-        }
+        const pendingAdaptiveCommit: PendingAdaptiveCommit = {
+          scopeKey,
+          teamThreadId,
+          decision,
+          lastTransitionTurnCount: 0,
+          consecutiveCalmTurns: 0,
+          rawTelemetry,
+          counterObservation,
+          existingPersistedTelemetry: existingScratchpad?.telemetry,
+          startTelemetryScope: true,
+          persistScratchpad:
+            hasExistingAdaptiveState || hasExistingScratchpadState || hasExistingChecklistState,
+          initialContextInjectionBytes: 0,
+          usageSaverSettings,
+          telemetryMonitor: input.telemetryMonitor,
+        };
         return {
           decision,
           instructionOptions,
           teamContext: undefined,
           adaptiveContextNote: undefined,
+          loadFreshSoloWorkspaceContext: makeFreshSoloWorkspaceContextLoader(decision),
+          isSoloWorkspaceRoute: false,
+          boundWorkspaceRoot,
+          activeTeamSlot,
+          pendingAdaptiveCommit,
         };
       }
 
-      return yield* evaluateFollowUpAdaptiveTransition({
+      const followUpResult = yield* evaluateFollowUpAdaptiveTransition({
         projection,
         run,
         providerThread,
@@ -1587,7 +3088,12 @@ export const layer: Layer.Layer<
         hasExistingScratchpadState,
         hasExistingChecklistState,
         hasExistingAdaptiveState,
-        liveTelemetry,
+        rawTelemetry,
+        counterObservation,
+        reportingTelemetry,
+        deltaTelemetry,
+        verificationFailDelta,
+        repeatedFileReadDelta,
         nowIso,
         activeTeamSlot,
         telemetryMonitor: input.telemetryMonitor,
@@ -1595,7 +3101,11 @@ export const layer: Layer.Layer<
         boundWorkspaceRoot,
         isStartingAttempt: input.isStartingAttempt,
         lessonRootBindingForRoot,
+        makeFreshSessionOrientationLoader,
+        makeFreshSoloWorkspaceContextLoader,
+        loadTeamEntryContext,
       });
+      return { ...followUpResult, boundWorkspaceRoot, activeTeamSlot };
     });
 
     // Build draining callbacks outside startup scope so they cannot retain full thread history.
@@ -1868,9 +3378,49 @@ export const layer: Layer.Layer<
           .filter((transfer) => transfer.type === "subagent_result")
           .map((transfer) => transfer.id),
       );
+      const isLocalThreadHandoff = (handoff: OrchestrationV2ContextHandoff) =>
+        handoff.fromProviderThreadIds.length > 0 &&
+        handoff.fromProviderThreadIds.every((id) =>
+          projection.providerThreads.some((candidate) => candidate.id === id),
+        );
+      const isSettledLocalHandoff = (handoff: OrchestrationV2ContextHandoff) =>
+        (handoff.delivery?.status === "injected" || handoff.delivery?.status === "inline") &&
+        isLocalThreadHandoff(handoff);
+      const handoffIndexById = new Map(
+        projection.contextHandoffs.map((handoff, index) => [handoff.id, index] as const),
+      );
+      const isCoveredByNewerSameRunSwitchSummary = (handoff: OrchestrationV2ContextHandoff) => {
+        if (!isSettledLocalHandoff(handoff)) return false;
+        const handoffIndex = handoffIndexById.get(handoff.id) ?? -1;
+        return projection.contextHandoffs.some((candidate, candidateIndex) => {
+          if (
+            candidate.id === handoff.id ||
+            candidate.status !== "ready" ||
+            candidate.targetRunId !== run.id ||
+            candidate.toProviderThreadId !== handoff.toProviderThreadId ||
+            candidate.strategy !== "full_thread_summary" ||
+            !isLocalThreadHandoff(candidate)
+          ) {
+            return false;
+          }
+          const isNewerOrPending =
+            candidate.delivery === undefined ||
+            candidate.delivery.status === "pending" ||
+            candidateIndex > handoffIndex;
+          return (
+            isNewerOrPending &&
+            candidate.coveredRunOrdinals.from <= handoff.coveredRunOrdinals.from &&
+            candidate.coveredRunOrdinals.to >= handoff.coveredRunOrdinals.to
+          );
+        });
+      };
       const isPendingForRun = (handoff: OrchestrationV2ContextHandoff, anyProviderThread = false) =>
         handoff.status === "ready" &&
-        (handoff.targetRunId === run.id ||
+        ((handoff.targetRunId === run.id &&
+          (anyProviderThread ||
+            !isLocalThreadHandoff(handoff) ||
+            (handoff.toProviderThreadId === run.providerThreadId &&
+              !isCoveredByNewerSameRunSwitchSummary(handoff)))) ||
           ((anyProviderThread || handoff.toProviderThreadId === run.providerThreadId) &&
             projection.runs.some(
               (source) =>
@@ -1881,14 +3431,7 @@ export const layer: Layer.Layer<
                 (((source.status === "failed" ||
                   source.status === "interrupted" ||
                   source.status === "cancelled") &&
-                  !(
-                    (handoff.delivery?.status === "injected" ||
-                      handoff.delivery?.status === "inline") &&
-                    handoff.fromProviderThreadIds.length > 0 &&
-                    handoff.fromProviderThreadIds.every((id) =>
-                      projection.providerThreads.some((candidate) => candidate.id === id),
-                    )
-                  )) ||
+                  !isSettledLocalHandoff(handoff)) ||
                   (source.status === "completed" &&
                     handoff.delivery === undefined &&
                     // Compaction and /goal turns defer history to the next turn.
@@ -2003,7 +3546,32 @@ export const layer: Layer.Layer<
         resumeSource !== undefined
           ? projection.messages.find((source) => source.id === resumeSource.userMessageId)
           : undefined;
-      const providerMessage = unsentResumeMessage ?? message;
+      const unsentResumeMessageId = unsentResumeMessage?.id;
+      const unsentResumeItemId =
+        unsentResumeMessageId === undefined
+          ? undefined
+          : idAllocator.derive.userTurnItem({ messageId: unsentResumeMessageId });
+      const isSelectedUnsentResumeItem = (item: OrchestrationV2TurnItem): boolean =>
+        unsentResumeMessageId !== undefined &&
+        item.type === "user_message" &&
+        item.threadId === projection.thread.id &&
+        item.messageId === unsentResumeMessageId;
+      const providerMessage =
+        unsentResumeMessage === undefined
+          ? message
+          : message.teamSlot !== undefined && message.teamSlot !== unsentResumeMessage.teamSlot
+            ? {
+                ...unsentResumeMessage,
+                ...(unsentResumeMessage.teamRequestText === undefined
+                  ? {}
+                  : {
+                      text: unsentResumeMessage.teamRequestText,
+                      teamRequestText: undefined,
+                    }),
+                teamSlot: message.teamSlot,
+                ...(message.teamSlot === null ? { acceptedTeamSteer: undefined } : {}),
+              }
+            : unsentResumeMessage;
       const delegatedCompletion =
         message.delegatedCompletion ?? providerMessage.delegatedCompletion;
       let delegatedCompletionSubagents: ReadonlyArray<OrchestrationV2Subagent> = [];
@@ -2377,44 +3945,33 @@ export const layer: Layer.Layer<
       let effectiveHandoffs = handoffs;
       let resumeFellBack = false;
       let replayOriginalPrompt:
-        | { readonly handoffId: OrchestrationV2ContextHandoff["id"]; readonly text: string }
+        | {
+            readonly handoffId: OrchestrationV2ContextHandoff["id"];
+            readonly itemId: OrchestrationV2TurnItem["id"];
+            readonly text: string;
+          }
         | undefined;
       const firstUserMessage = projection.messages.find((candidate) => candidate.role === "user");
       const canReadThreads = !isLeafInspectorPrompt(firstUserMessage?.text ?? providerMessage.text);
-      const baseUserText = withMessageSenderNote(
-        providerMessage,
-        projectComposerContextForProvider({
-          text: providerMessage.text,
-          records: providerMessage.context?.records ?? [],
-        }),
-      );
-      const userText =
-        delegatedCompletion === undefined || delegatedCompletionSubagents.length === 0
-          ? baseUserText
-          : yield* buildDelegatedCompletionBanner({
-              threadId: input.threadId,
-              taskIds: delegatedCompletion.taskIds,
-              subagents: delegatedCompletionSubagents,
-              teamScope: delegatedCompletionTeamScope,
-              driver: session.driver ?? providerThread.driver,
-              fallbackText: baseUserText,
-            });
       // Native goal commands go verbatim; handoff history waits a turn.
       const goalDriver =
         session.driver === "codex" ||
         session.driver === "claudeAgent" ||
         session.providerSession.capabilities.turns.supportsNativeGoals === true;
       const goalCommand = goalDriver && parseGoalCommand(providerMessage) !== null;
+      const deliveredProviderTurns = projection.providerTurns.filter(
+        (turn) => !ProviderAdapter.isPromptUnsent(turn),
+      );
       // The provider turn marks cancellation work delivered; restart continuations use their own text or resume natively.
       const noteContinuation = isRestartNoteContinuation(
         run,
         projection.runs,
-        projection.providerTurns,
+        deliveredProviderTurns,
         projection.attempts,
       );
       const restartCancelledWork = pendingRestartCancelledBackgroundWork({
         runs: projection.runs,
-        providerTurns: projection.providerTurns,
+        providerTurns: deliveredProviderTurns,
         compactionMessageIds: new Set(
           projection.messages
             .filter(
@@ -2434,7 +3991,7 @@ export const layer: Layer.Layer<
       const modelSwitchNote = deliveredModelSwitchNote({
         run,
         runs: projection.runs,
-        providerTurns: projection.providerTurns,
+        providerTurns: deliveredProviderTurns,
         attempts: projection.attempts,
       });
       let teamContext: string | undefined;
@@ -2452,16 +4009,38 @@ export const layer: Layer.Layer<
           earliest === undefined || candidate.ordinal < earliest.ordinal ? candidate : earliest,
         undefined,
       );
-      const isSlashCommand = isSlashCommandPrompt(providerMessage.text);
+      const isSlashCommand = isSlashCommandPrompt(
+        providerMessage.teamRequestText ?? providerMessage.text,
+      );
       const isPromptlessNativeResume = manualResume && unsentResumeMessage === undefined;
       const isTurnOne =
         firstUserMessage?.id === providerMessage.id &&
         firstRun?.id === targetRun.id &&
-        projection.providerTurns.length === 0;
+        deliveredProviderTurns.length === 0;
       const telemetryMonitor = yield* resolveTelemetryMonitor;
       let loadFreshSessionOrientation:
-        | ((usedBytes?: number) => Effect.Effect<string | undefined, unknown>)
+        | ((usedBytes?: number) => Effect.Effect<
+            | {
+                readonly note: string;
+                readonly isWorkspaceRootOnly: boolean;
+                readonly contextInjectionBytes: number;
+                readonly recordTelemetry: () => Effect.Effect<void, unknown>;
+              }
+            | undefined,
+            unknown
+          >)
         | undefined;
+      let loadFreshSoloWorkspaceContext:
+        | ((
+            usedBytes?: number,
+          ) => Effect.Effect<PreinjectedRootContextSelection | undefined, unknown>)
+        | undefined;
+      let isSoloWorkspaceRoute = false;
+      let adaptiveBoundWorkspaceRoot: string | undefined;
+      let authorizedTeamSlot: string | null = null;
+      let pendingAdaptiveCommit: PendingAdaptiveCommit | undefined;
+      let pendingContextInjectionBytes = 0;
+      let pendingPersistScratchpad = false;
       const isRootUserTurn =
         projection.thread.lineage.parentThreadId === null &&
         projection.thread.lineage.sideChat !== true &&
@@ -2497,7 +4076,135 @@ export const layer: Layer.Layer<
           "loadFreshSessionOrientation" in adaptiveResult
             ? adaptiveResult.loadFreshSessionOrientation
             : undefined;
+        loadFreshSoloWorkspaceContext =
+          "loadFreshSoloWorkspaceContext" in adaptiveResult
+            ? adaptiveResult.loadFreshSoloWorkspaceContext
+            : undefined;
+        isSoloWorkspaceRoute =
+          "isSoloWorkspaceRoute" in adaptiveResult && adaptiveResult.isSoloWorkspaceRoute === true;
+        adaptiveBoundWorkspaceRoot =
+          "boundWorkspaceRoot" in adaptiveResult ? adaptiveResult.boundWorkspaceRoot : undefined;
+        authorizedTeamSlot =
+          adaptiveResult.decision.resolvedMode === "team" && adaptiveResult.activeTeamSlot != null
+            ? adaptiveResult.activeTeamSlot
+            : null;
+        pendingAdaptiveCommit =
+          "pendingAdaptiveCommit" in adaptiveResult
+            ? adaptiveResult.pendingAdaptiveCommit
+            : undefined;
+        pendingContextInjectionBytes = pendingAdaptiveCommit?.initialContextInjectionBytes ?? 0;
+        pendingPersistScratchpad = pendingAdaptiveCommit?.persistScratchpad ?? false;
       }
+      type UserTurnItem = Extract<OrchestrationV2TurnItem, { readonly type: "user_message" }>;
+      const cachedMessagesByThread = new Map<
+        ThreadId,
+        Map<OrchestrationV2ConversationMessage["id"], OrchestrationV2ConversationMessage>
+      >([
+        [
+          input.threadId,
+          new Map(projection.messages.map((candidate) => [candidate.id, candidate] as const)),
+        ],
+      ]);
+      const missingMessagesByThread = new Map<
+        ThreadId,
+        Set<OrchestrationV2ConversationMessage["id"]>
+      >();
+      const cachedUserItemsByThread = new Map<
+        ThreadId,
+        Map<OrchestrationV2TurnItem["id"], UserTurnItem>
+      >([
+        [
+          input.threadId,
+          new Map(
+            projection.turnItems
+              .filter((candidate): candidate is UserTurnItem => candidate.type === "user_message")
+              .map((candidate) => [candidate.id, candidate] as const),
+          ),
+        ],
+      ]);
+      const loadedUserItemRunsByThread = new Map<ThreadId, Set<RunId | null>>();
+
+      const recordCachedUserItems = (items: ReadonlyArray<OrchestrationV2TurnItem>) => {
+        for (const item of items) {
+          if (item.type !== "user_message") continue;
+          let byId = cachedUserItemsByThread.get(item.threadId);
+          if (byId === undefined) {
+            byId = new Map();
+            cachedUserItemsByThread.set(item.threadId, byId);
+          }
+          byId.set(item.id, item);
+        }
+      };
+
+      const lookupMessagesByIdForThread = Effect.fn(
+        "ProviderTurnStartService.lookupMessagesByIdForThread",
+      )(function* (
+        targetThreadId: ThreadId,
+        messageIds: ReadonlyArray<OrchestrationV2ConversationMessage["id"]>,
+      ) {
+        let map = cachedMessagesByThread.get(targetThreadId);
+        if (map === undefined) {
+          map = new Map();
+          cachedMessagesByThread.set(targetThreadId, map);
+        }
+        let missingSet = missingMessagesByThread.get(targetThreadId);
+        if (missingSet === undefined) {
+          missingSet = new Set();
+          missingMessagesByThread.set(targetThreadId, missingSet);
+        }
+        const missing = Array.from(new Set(messageIds)).filter(
+          (id) => !map.has(id) && !missingSet.has(id),
+        );
+        if (missing.length > 0) {
+          const loaded = yield* projectionStore.getMessagesById(targetThreadId, missing);
+          for (const [id, msg] of loaded) {
+            map.set(id, msg);
+          }
+          for (const id of missing) {
+            if (!map.has(id)) missingSet.add(id);
+          }
+        }
+        return map;
+      });
+      const lookupMessagesById = (
+        messageIds: ReadonlyArray<OrchestrationV2ConversationMessage["id"]>,
+      ) => lookupMessagesByIdForThread(input.threadId, messageIds);
+      let acceptedSteerRosterPrefix: string | undefined;
+      if (
+        isRootUserTurn &&
+        authorizedTeamSlot !== null &&
+        providerMessage.acceptedTeamSteer?.slot === authorizedTeamSlot &&
+        providerMessage.teamSlot !== authorizedTeamSlot
+      ) {
+        const steerMessageId = providerMessage.acceptedTeamSteer.messageId;
+        const steerMessages = yield* lookupMessagesById([steerMessageId]);
+        acceptedSteerRosterPrefix = extractServerTeamRosterPrefix(
+          steerMessages.get(steerMessageId),
+        );
+      }
+      const outboundProviderMessageText = resolveRootOutboundMessageText({
+        message: providerMessage,
+        authorizedTeamSlot,
+        acceptedSteerRosterPrefix,
+      });
+      const baseUserText = withMessageSenderNote(
+        providerMessage,
+        projectComposerContextForProvider({
+          text: outboundProviderMessageText,
+          records: providerMessage.context?.records ?? [],
+        }),
+      );
+      const userText =
+        delegatedCompletion === undefined || delegatedCompletionSubagents.length === 0
+          ? baseUserText
+          : yield* buildDelegatedCompletionBanner({
+              threadId: input.threadId,
+              taskIds: delegatedCompletion.taskIds,
+              subagents: delegatedCompletionSubagents,
+              teamScope: delegatedCompletionTeamScope,
+              driver: session.driver ?? providerThread.driver,
+              fallbackText: baseUserText,
+            });
       const canInjectDelegatedWorktreeContext =
         providerMessage.role === "user" &&
         !goalCommand &&
@@ -2764,7 +4471,700 @@ export const layer: Layer.Layer<
       const tokenCap = yield* handoffTokenCapConfig.pipe(
         Effect.orElseSucceed(() => DEFAULT_HANDOFF_TOKEN_CAP),
       );
-      const handoffContextForThread = (loadedProviderThread: OrchestrationV2ProviderThread) => {
+      const readFullTurnStartHistory = yield* Effect.cached(
+        projectionStore.getTurnStartHistory(input.threadId),
+      );
+      const readFreshBoundaryState = yield* Effect.cached(
+        Effect.gen(function* () {
+          const freshContextRuns = projection.runs.filter(
+            (candidate) => candidate.freshContext === true,
+          );
+          if (freshContextRuns.length === 0) {
+            return {
+              boundaryOrdinal: 0,
+              turnItems: projection.turnItems,
+            };
+          }
+          const missingFreshRunIds = freshContextRuns
+            .filter((candidate) => candidate.id !== run.id)
+            .map((candidate) => candidate.id);
+          const freshRunItems =
+            missingFreshRunIds.length === 0
+              ? projection.turnItems
+              : yield* projectionStore
+                  .getThreadRecords(input.threadId, ["turnItems"], {
+                    turnItemTypes: ["user_message"],
+                    turnItemRunIds: missingFreshRunIds,
+                  })
+                  .pipe(
+                    Effect.map((records) => [...projection.turnItems, ...records.turnItems]),
+                    Effect.catchCause(() => Effect.succeed(projection.turnItems)),
+                  );
+          return {
+            boundaryOrdinal: contextBoundaryOrdinal({
+              runs: projection.runs,
+              turnItems: freshRunItems,
+            }),
+            turnItems: freshRunItems,
+          };
+        }),
+      );
+      const runsById = new Map(
+        projection.runs.map((candidate) => [candidate.id, candidate] as const),
+      );
+      const attemptsById = new Map(
+        projection.attempts.map((candidate) => [candidate.id, candidate] as const),
+      );
+      const providerThreadsById = new Map(
+        projection.providerThreads.map((candidate) => [candidate.id, candidate] as const),
+      );
+      const contextTransfersById = new Map(
+        projection.contextTransfers.map((candidate) => [candidate.id, candidate] as const),
+      );
+      const deliveredAttemptIds = new Set(deliveredProviderTurns.map((turn) => turn.runAttemptId));
+      const deliveredTurnIdsByAttemptId = new Map<
+        RunAttemptId,
+        Array<OrchestrationV2ThreadProjection["providerTurns"][number]["id"]>
+      >();
+      for (const turn of deliveredProviderTurns) {
+        if (turn.runAttemptId === null) continue;
+        let list = deliveredTurnIdsByAttemptId.get(turn.runAttemptId);
+        if (list === undefined) {
+          list = [];
+          deliveredTurnIdsByAttemptId.set(turn.runAttemptId, list);
+        }
+        list.push(turn.id);
+      }
+      const latestAcceptedAttemptOrdinalByRun = new Map<RunId, number>();
+      for (const candidateAttempt of projection.attempts) {
+        if (!deliveredAttemptIds.has(candidateAttempt.id)) continue;
+        const previous = latestAcceptedAttemptOrdinalByRun.get(candidateAttempt.runId) ?? 0;
+        if (candidateAttempt.attemptOrdinal > previous) {
+          latestAcceptedAttemptOrdinalByRun.set(
+            candidateAttempt.runId,
+            candidateAttempt.attemptOrdinal,
+          );
+        }
+      }
+      const isMixedSteeringMissedRun = (source: OrchestrationV2Run): boolean => {
+        const active =
+          source.activeAttemptId === null ? undefined : attemptsById.get(source.activeAttemptId);
+        if (active === undefined || active.reason !== "steering_restart") return false;
+        if (deliveredAttemptIds.has(active.id)) return false;
+        const latestAccepted = latestAcceptedAttemptOrdinalByRun.get(source.id) ?? 0;
+        return latestAccepted > 0 && active.attemptOrdinal > latestAccepted;
+      };
+      const isUndeliveredSteeringUserItem = (
+        item: OrchestrationV2TurnItem,
+        source: OrchestrationV2Run,
+      ): boolean =>
+        item.type === "user_message" &&
+        item.messageId === source.userMessageId &&
+        (source.rootNodeId === null || item.nodeId === null || item.nodeId === source.rootNodeId);
+      const isUndeliveredSteeringAttemptItem = (
+        item: OrchestrationV2TurnItem,
+        source: OrchestrationV2Run,
+      ): boolean =>
+        isUndeliveredSteeringUserItem(item, source) ||
+        (source.rootNodeId !== null && item.nodeId === source.rootNodeId);
+      const isEarlierConfirmedAttempt = (
+        candidateRun: OrchestrationV2Run,
+        candidateAttempt: OrchestrationV2RunAttempt,
+      ): boolean =>
+        candidateRun.ordinal < run.ordinal ||
+        (candidateRun.id === run.id && candidateAttempt.attemptOrdinal < attempt.attemptOrdinal);
+      const buildDestinationAcceptedByRun = (params: {
+        readonly matchingAttempts: ReadonlyArray<OrchestrationV2RunAttempt>;
+        readonly freshBoundaryOrdinal: number;
+        readonly mixedSteeringByRunId: ReadonlyMap<RunId, OrchestrationV2Run>;
+      }) => {
+        const destAcceptedByRun = new Map<
+          RunId,
+          {
+            readonly rootNodeIds: Set<OrchestrationV2RunAttempt["rootNodeId"]>;
+            readonly turnIds: Set<OrchestrationV2ThreadProjection["providerTurns"][number]["id"]>;
+          }
+        >();
+        for (const candidateAttempt of params.matchingAttempts) {
+          const source = runsById.get(candidateAttempt.runId);
+          if (
+            source === undefined ||
+            !isEarlierConfirmedAttempt(source, candidateAttempt) ||
+            source.ordinal < params.freshBoundaryOrdinal ||
+            source.status === "rolled_back"
+          ) {
+            continue;
+          }
+          let entry = destAcceptedByRun.get(source.id);
+          if (entry === undefined) {
+            entry = { rootNodeIds: new Set(), turnIds: new Set() };
+            destAcceptedByRun.set(source.id, entry);
+          }
+          const mixed =
+            params.mixedSteeringByRunId.get(source.id) ??
+            (isMixedSteeringMissedRun(source) ? source : undefined);
+          if (mixed === undefined || candidateAttempt.rootNodeId !== mixed.rootNodeId) {
+            entry.rootNodeIds.add(candidateAttempt.rootNodeId);
+          }
+          for (const turnId of deliveredTurnIdsByAttemptId.get(candidateAttempt.id) ?? []) {
+            entry.turnIds.add(turnId);
+          }
+        }
+        return destAcceptedByRun;
+      };
+      const isItemAcceptedOnDestinationRun = (params: {
+        readonly item: OrchestrationV2TurnItem;
+        readonly destAcceptedByRun: ReturnType<typeof buildDestinationAcceptedByRun>;
+        readonly stoppedUnsent: Effect.Success<typeof readStoppedUnsentInputState>;
+        readonly mixedSteeringByRunId: ReadonlyMap<RunId, OrchestrationV2Run>;
+      }): boolean => {
+        const { item, destAcceptedByRun, stoppedUnsent, mixedSteeringByRunId } = params;
+        if (item.threadId !== projection.thread.id || item.runId === null) return false;
+        if (stoppedUnsent.isStoppedUnsentAttemptItem(item)) return false;
+        const runAccepted = destAcceptedByRun.get(item.runId);
+        if (runAccepted === undefined) return false;
+        const source = runsById.get(item.runId);
+        if (source === undefined) return false;
+        const mixed =
+          mixedSteeringByRunId.get(source.id) ??
+          (isMixedSteeringMissedRun(source) ? source : undefined);
+        if (mixed !== undefined && isUndeliveredSteeringAttemptItem(item, mixed)) {
+          return false;
+        }
+        const matchesRoot = item.nodeId !== null && runAccepted.rootNodeIds.has(item.nodeId);
+        const matchesTurn =
+          item.providerTurnId !== null && runAccepted.turnIds.has(item.providerTurnId);
+        return matchesRoot || matchesTurn;
+      };
+      const isRetiredByAttachmentReceipt = (
+        item: UserTurnItem,
+        freshBoundaryOrdinal: number,
+      ): boolean => {
+        const acceptedAttemptId = item.retryAttachmentsAcceptedByAttemptId;
+        if (acceptedAttemptId === undefined) return false;
+        const acceptedAttempt = attemptsById.get(acceptedAttemptId);
+        if (acceptedAttempt === undefined) return false;
+        if (!deliveredAttemptIds.has(acceptedAttempt.id)) return false;
+        if (acceptedAttempt.retryAttachmentPolicy === "deferred") return false;
+        const acceptedRun = runsById.get(acceptedAttempt.runId);
+        if (
+          acceptedRun === undefined ||
+          acceptedRun.status === "rolled_back" ||
+          !isEarlierConfirmedAttempt(acceptedRun, acceptedAttempt) ||
+          acceptedRun.ordinal < freshBoundaryOrdinal
+        ) {
+          return false;
+        }
+        return true;
+      };
+      const readStoppedUnsentInputState = yield* Effect.cached(
+        Effect.gen(function* () {
+          interface StoppedUnsentInput {
+            readonly run: OrchestrationV2Run;
+            readonly attemptRootNodeId: OrchestrationV2RunAttempt["rootNodeId"] | null;
+            readonly messageId: OrchestrationV2ConversationMessage["id"];
+            readonly itemId: OrchestrationV2TurnItem["id"];
+            readonly interruptResultItemId: OrchestrationV2TurnItem["id"];
+            readonly hasEarlierAcceptedAttempt: boolean;
+          }
+          const byRunId = new Map<RunId, StoppedUnsentInput>();
+          const eligibleStoppedRuns = projection.runs.filter(
+            (source) =>
+              source.ordinal < run.ordinal &&
+              source.status !== "rolled_back" &&
+              (source.status === "failed" ||
+                source.status === "interrupted" ||
+                source.status === "cancelled") &&
+              (source.activeAttemptId === null || !deliveredAttemptIds.has(source.activeAttemptId)),
+          );
+          if (eligibleStoppedRuns.length > 0) {
+            const eligibleRunIds = eligibleStoppedRuns.map((source) => source.id);
+            const { turnItems: localStopRequests } = yield* projectionStore
+              .getThreadRecords(input.threadId, ["turnItems"], {
+                turnItemTypes: ["run_interrupt_request"],
+                turnItemRunIds: eligibleRunIds,
+              })
+              .pipe(
+                Effect.catchTags({
+                  ProjectionStoreThreadNotFoundError: () =>
+                    Effect.succeed({ turnItems: [] as ReadonlyArray<OrchestrationV2TurnItem> }),
+                }),
+              );
+            const recordStopped = (
+              source: OrchestrationV2Run,
+              attemptRootNodeId: OrchestrationV2RunAttempt["rootNodeId"] | null,
+            ) => {
+              byRunId.set(source.id, {
+                run: source,
+                attemptRootNodeId,
+                messageId: source.userMessageId,
+                itemId: idAllocator.derive.userTurnItem({ messageId: source.userMessageId }),
+                interruptResultItemId: idAllocator.derive.runSignalTurnItem({
+                  runId: source.id,
+                  signal: "interrupt-result",
+                }),
+                hasEarlierAcceptedAttempt:
+                  (latestAcceptedAttemptOrdinalByRun.get(source.id) ?? 0) > 0,
+              });
+            };
+            const parentCandidates: Array<{
+              readonly source: OrchestrationV2Run;
+              readonly attemptRootNodeId: OrchestrationV2RunAttempt["rootNodeId"] | null;
+              readonly taskId: NodeId;
+            }> = [];
+            for (const source of eligibleStoppedRuns) {
+              const activeAttempt =
+                source.activeAttemptId === null
+                  ? undefined
+                  : attemptsById.get(source.activeAttemptId);
+              const attemptRootNodeId = activeAttempt?.rootNodeId ?? source.rootNodeId;
+              const hasEarlierAccepted =
+                (latestAcceptedAttemptOrdinalByRun.get(source.id) ?? 0) > 0;
+              const locallyStopped = localStopRequests.some(
+                (req) =>
+                  req.type === "run_interrupt_request" &&
+                  req.threadId === projection.thread.id &&
+                  req.runId === source.id &&
+                  (req.nodeId === null
+                    ? attemptRootNodeId === null || !hasEarlierAccepted
+                    : attemptRootNodeId !== null && req.nodeId === attemptRootNodeId),
+              );
+              if (locallyStopped) {
+                recordStopped(source, attemptRootNodeId);
+                continue;
+              }
+              if (
+                projection.thread.lineage.relationshipToParent === "subagent" &&
+                projection.thread.lineage.parentThreadId !== null
+              ) {
+                const taskId =
+                  source.delegatedTaskId ??
+                  (projection.thread.forkedFrom?.type === "node"
+                    ? projection.thread.forkedFrom.nodeId
+                    : undefined);
+                if (taskId !== undefined) {
+                  parentCandidates.push({ source, attemptRootNodeId, taskId });
+                }
+              }
+            }
+            if (parentCandidates.length > 0 && projection.thread.lineage.parentThreadId !== null) {
+              const parentThreadId = projection.thread.lineage.parentThreadId;
+              const taskIds = Array.from(
+                new Set(parentCandidates.map((candidate) => candidate.taskId)),
+              );
+              const { subagents: parentSubagents } = yield* projectionStore
+                .getThreadRecords(parentThreadId, ["subagents"], {
+                  subagentIds: taskIds,
+                })
+                .pipe(
+                  Effect.catchTags({
+                    ProjectionStoreThreadNotFoundError: () =>
+                      Effect.succeed({ subagents: [] as ReadonlyArray<OrchestrationV2Subagent> }),
+                  }),
+                );
+              const activeTaskById = new Map<NodeId, OrchestrationV2Subagent>();
+              for (const task of parentSubagents) {
+                if (
+                  task.runId !== null &&
+                  task.result === null &&
+                  isOrchestrationV2WorkActive(task.status)
+                ) {
+                  activeTaskById.set(task.id, task);
+                }
+              }
+              const activeParentRunIds = Array.from(
+                new Set(
+                  Array.from(activeTaskById.values()).flatMap((task) =>
+                    task.runId === null ? [] : [task.runId],
+                  ),
+                ),
+              );
+              if (activeParentRunIds.length > 0) {
+                const { turnItems: parentStopRequests } = yield* projectionStore
+                  .getThreadRecords(parentThreadId, ["turnItems"], {
+                    turnItemTypes: ["run_interrupt_request"],
+                    turnItemRunIds: activeParentRunIds,
+                  })
+                  .pipe(
+                    Effect.catchTags({
+                      ProjectionStoreThreadNotFoundError: () =>
+                        Effect.succeed({ turnItems: [] as ReadonlyArray<OrchestrationV2TurnItem> }),
+                    }),
+                  );
+                const stoppedParentRunIds = new Set(
+                  parentStopRequests
+                    .filter(
+                      (req) =>
+                        req.type === "run_interrupt_request" &&
+                        req.threadId === parentThreadId &&
+                        req.runId !== null,
+                    )
+                    .map((req) => req.runId!),
+                );
+                for (const candidate of parentCandidates) {
+                  const task = activeTaskById.get(candidate.taskId);
+                  if (
+                    task !== undefined &&
+                    task.runId !== null &&
+                    stoppedParentRunIds.has(task.runId)
+                  ) {
+                    recordStopped(candidate.source, candidate.attemptRootNodeId);
+                  }
+                }
+              }
+            }
+          }
+          const isStoppedUnsentUserItem = (item: OrchestrationV2TurnItem): boolean => {
+            if (item.threadId !== projection.thread.id || item.type !== "user_message") {
+              return false;
+            }
+            const entry = item.runId === null ? undefined : byRunId.get(item.runId);
+            if (entry === undefined) return false;
+            if (item.id !== entry.itemId && item.messageId !== entry.messageId) return false;
+            return (
+              entry.attemptRootNodeId === null ||
+              item.nodeId === null ||
+              item.nodeId === entry.attemptRootNodeId
+            );
+          };
+          const isStoppedUnsentAttemptItem = (item: OrchestrationV2TurnItem): boolean => {
+            if (isStoppedUnsentUserItem(item)) return true;
+            if (item.threadId !== projection.thread.id || item.runId === null) return false;
+            const entry = byRunId.get(item.runId);
+            if (entry === undefined) return false;
+            if (entry.attemptRootNodeId !== null && item.nodeId === entry.attemptRootNodeId) {
+              return true;
+            }
+            return (
+              !entry.hasEarlierAcceptedAttempt &&
+              item.nodeId === null &&
+              item.type !== "user_message"
+            );
+          };
+          const isStoppedUnsentHandoffEntry = (
+            entry: NonNullable<OrchestrationV2ContextHandoff["history"]>["messages"][number],
+            resolvedUserItem?: UserTurnItem,
+          ): boolean => {
+            if (entry.threadId !== projection.thread.id || entry.runId === null) return false;
+            const stopped = byRunId.get(entry.runId);
+            if (stopped === undefined) return false;
+            if (entry.role === "user" && entry.kind === "user_message") {
+              if (entry.itemId === stopped.itemId) return true;
+              return resolvedUserItem !== undefined && isStoppedUnsentUserItem(resolvedUserItem);
+            }
+            if (!stopped.hasEarlierAcceptedAttempt) return true;
+            return (
+              entry.kind === "run_interrupt_result" &&
+              entry.itemId === stopped.interruptResultItemId
+            );
+          };
+          return {
+            byRunId,
+            isStoppedUnsentUserItem,
+            isStoppedUnsentAttemptItem,
+            isStoppedUnsentHandoffEntry,
+          };
+        }),
+      );
+
+      interface AcceptedResumeCoverageEntry {
+        readonly sourceThreadId: ThreadId;
+        readonly sourceRunId: RunId;
+        readonly sourceRunOrdinal: number;
+        readonly sourceMessageId: OrchestrationV2ConversationMessage["id"];
+        readonly sourceItemId: OrchestrationV2TurnItem["id"];
+        readonly continuationRunId: RunId;
+        readonly continuationRunOrdinal: number;
+        readonly providerThreadId: OrchestrationV2ProviderThread["id"];
+        readonly nativeThreadId: string | undefined;
+      }
+
+      const readAcceptedResumeCoverage = yield* Effect.cached(
+        Effect.gen(function* () {
+          const candidateContinuations: Array<{
+            readonly continuationRun: OrchestrationV2Run;
+            readonly continuationAttempt: OrchestrationV2RunAttempt;
+            readonly unsentSource: OrchestrationV2Run;
+          }> = [];
+          for (const candidateAttempt of projection.attempts) {
+            if (
+              candidateAttempt.reason === "steering_restart" ||
+              !deliveredAttemptIds.has(candidateAttempt.id)
+            ) {
+              continue;
+            }
+            const continuationRun = runsById.get(candidateAttempt.runId);
+            if (
+              continuationRun === undefined ||
+              !isEarlierConfirmedAttempt(continuationRun, candidateAttempt) ||
+              continuationRun.status === "rolled_back" ||
+              continuationRun.manualContinuationOfRunId === undefined
+            ) {
+              continue;
+            }
+            const unsentSource = unsentManualContinuationSource(continuationRun, projection);
+            if (
+              unsentSource === undefined ||
+              unsentSource.status === "rolled_back" ||
+              unsentSource.ordinal >= run.ordinal
+            ) {
+              continue;
+            }
+            candidateContinuations.push({
+              continuationRun,
+              continuationAttempt: candidateAttempt,
+              unsentSource,
+            });
+          }
+
+          const entries: Array<AcceptedResumeCoverageEntry> = [];
+          const bySourceRunId = new Map<RunId, Array<AcceptedResumeCoverageEntry>>();
+
+          if (candidateContinuations.length > 0) {
+            const unsteered = candidateContinuations.filter(
+              ({ continuationRun, continuationAttempt }) =>
+                continuationRun.rootNodeId === continuationAttempt.rootNodeId,
+            );
+            const steered = candidateContinuations.filter(
+              ({ continuationRun, continuationAttempt }) =>
+                continuationRun.rootNodeId !== continuationAttempt.rootNodeId,
+            );
+
+            const resolvedMessages = new Map<
+              OrchestrationV2ConversationMessage["id"],
+              OrchestrationV2ConversationMessage
+            >();
+            if (unsteered.length > 0) {
+              const unsteeredMessages = yield* lookupMessagesById(
+                unsteered.map(({ continuationRun }) => continuationRun.userMessageId),
+              );
+              for (const [id, msg] of unsteeredMessages) {
+                resolvedMessages.set(id, msg);
+              }
+            }
+
+            const steeredMessageByAttemptId = new Map<
+              RunAttemptId,
+              OrchestrationV2ConversationMessage
+            >();
+            if (steered.length > 0) {
+              const steeredRunIds = Array.from(
+                new Set(steered.map(({ continuationRun }) => continuationRun.id)),
+              );
+              const { messages: steeredRunUserMessages } = yield* projectionStore
+                .getThreadRecords(input.threadId, ["messages"], {
+                  messageRoles: ["user"],
+                  messageRunIds: steeredRunIds,
+                })
+                .pipe(
+                  Effect.catchTags({
+                    ProjectionStoreThreadNotFoundError: () =>
+                      Effect.succeed({
+                        messages: [] as ReadonlyArray<OrchestrationV2ConversationMessage>,
+                      }),
+                  }),
+                );
+              const unresolvedSteered: Array<(typeof steered)[number]> = [];
+              for (const entry of steered) {
+                const matched = steeredRunUserMessages.find(
+                  (msg) =>
+                    msg.threadId === projection.thread.id &&
+                    msg.runId === entry.continuationRun.id &&
+                    msg.nodeId === entry.continuationAttempt.rootNodeId,
+                );
+                if (matched !== undefined) {
+                  steeredMessageByAttemptId.set(entry.continuationAttempt.id, matched);
+                } else {
+                  unresolvedSteered.push(entry);
+                }
+              }
+              if (unresolvedSteered.length > 0) {
+                const fallbackRunIds = Array.from(
+                  new Set(unresolvedSteered.map(({ continuationRun }) => continuationRun.id)),
+                );
+                const loadedRuns = loadedUserItemRunsByThread.get(input.threadId);
+                const runsToFetch = fallbackRunIds.filter(
+                  (candidateRunId) => !loadedRuns?.has(candidateRunId),
+                );
+                if (runsToFetch.length > 0) {
+                  let targetLoadedRuns = loadedRuns;
+                  if (targetLoadedRuns === undefined) {
+                    targetLoadedRuns = new Set();
+                    loadedUserItemRunsByThread.set(input.threadId, targetLoadedRuns);
+                  }
+                  for (const candidateRunId of runsToFetch) {
+                    targetLoadedRuns.add(candidateRunId);
+                  }
+                  const { turnItems: continuationUserItems } = yield* projectionStore
+                    .getThreadRecords(input.threadId, ["turnItems"], {
+                      turnItemTypes: ["user_message"],
+                      turnItemRunIds: runsToFetch,
+                    })
+                    .pipe(
+                      Effect.catchTags({
+                        ProjectionStoreThreadNotFoundError: () =>
+                          Effect.succeed({
+                            turnItems: [] as ReadonlyArray<OrchestrationV2TurnItem>,
+                          }),
+                      }),
+                    );
+                  recordCachedUserItems(continuationUserItems);
+                }
+                const cachedThreadUserItems = Array.from(
+                  cachedUserItemsByThread.get(input.threadId)?.values() ?? [],
+                );
+                const fallbackMatched = unresolvedSteered.flatMap((entry) => {
+                  const messageId = cachedThreadUserItems.find(
+                    (item) =>
+                      item.runId === entry.continuationRun.id &&
+                      item.nodeId === entry.continuationAttempt.rootNodeId,
+                  )?.messageId;
+                  return messageId === undefined ? [] : [{ entry, messageId }];
+                });
+                if (fallbackMatched.length > 0) {
+                  const fallbackMessages = yield* lookupMessagesById(
+                    fallbackMatched.map(({ messageId }) => messageId),
+                  );
+                  for (const { entry, messageId } of fallbackMatched) {
+                    const msg = fallbackMessages.get(messageId);
+                    if (msg !== undefined) {
+                      steeredMessageByAttemptId.set(entry.continuationAttempt.id, msg);
+                    }
+                  }
+                }
+              }
+            }
+
+            for (const entry of candidateContinuations) {
+              const continuationMessage =
+                entry.continuationRun.rootNodeId === entry.continuationAttempt.rootNodeId
+                  ? resolvedMessages.get(entry.continuationRun.userMessageId)
+                  : steeredMessageByAttemptId.get(entry.continuationAttempt.id);
+              if (
+                continuationMessage === undefined ||
+                continuationMessage.role !== "user" ||
+                continuationMessage.text !== ""
+              ) {
+                continue;
+              }
+              const record: AcceptedResumeCoverageEntry = {
+                sourceThreadId: projection.thread.id,
+                sourceRunId: entry.unsentSource.id,
+                sourceRunOrdinal: entry.unsentSource.ordinal,
+                sourceMessageId: entry.unsentSource.userMessageId,
+                sourceItemId: idAllocator.derive.userTurnItem({
+                  messageId: entry.unsentSource.userMessageId,
+                }),
+                continuationRunId: entry.continuationRun.id,
+                continuationRunOrdinal: entry.continuationRun.ordinal,
+                providerThreadId: entry.continuationAttempt.providerThreadId,
+                nativeThreadId: entry.continuationAttempt.nativeThreadId,
+              };
+              entries.push(record);
+              let list = bySourceRunId.get(record.sourceRunId);
+              if (list === undefined) {
+                list = [];
+                bySourceRunId.set(record.sourceRunId, list);
+              }
+              list.push(record);
+            }
+          }
+
+          const matchesSource = (
+            cov: AcceptedResumeCoverageEntry,
+            source: {
+              readonly threadId: ThreadId;
+              readonly runId: RunId | null;
+              readonly itemId: OrchestrationV2TurnItem["id"];
+              readonly messageId?: OrchestrationV2ConversationMessage["id"] | undefined;
+            },
+            minOrdinal: number,
+          ): boolean =>
+            source.threadId === cov.sourceThreadId &&
+            source.runId === cov.sourceRunId &&
+            cov.sourceRunOrdinal >= minOrdinal &&
+            cov.continuationRunOrdinal >= minOrdinal &&
+            (source.itemId === cov.sourceItemId ||
+              (source.messageId !== undefined && source.messageId === cov.sourceMessageId));
+
+          const isAcceptedForHistory = (
+            source: {
+              readonly threadId: ThreadId;
+              readonly runId: RunId | null;
+              readonly itemId: OrchestrationV2TurnItem["id"];
+              readonly messageId?: OrchestrationV2ConversationMessage["id"] | undefined;
+            },
+            minOrdinal: number,
+          ): boolean => {
+            if (source.runId === null) return false;
+            const list = bySourceRunId.get(source.runId);
+            return list !== undefined && list.some((cov) => matchesSource(cov, source, minOrdinal));
+          };
+
+          const isAcceptedOnDestination = (
+            source: {
+              readonly threadId: ThreadId;
+              readonly runId: RunId | null;
+              readonly itemId: OrchestrationV2TurnItem["id"];
+              readonly messageId?: OrchestrationV2ConversationMessage["id"] | undefined;
+            },
+            targetProviderThreadId: OrchestrationV2ProviderThread["id"],
+            targetNativeThreadId: string | undefined,
+            minOrdinal: number,
+          ): boolean => {
+            if (source.runId === null || targetNativeThreadId === undefined) return false;
+            const list = bySourceRunId.get(source.runId);
+            return (
+              list !== undefined &&
+              list.some(
+                (cov) =>
+                  matchesSource(cov, source, minOrdinal) &&
+                  cov.providerThreadId === targetProviderThreadId &&
+                  cov.nativeThreadId !== undefined &&
+                  cov.nativeThreadId === targetNativeThreadId,
+              )
+            );
+          };
+
+          const acceptedItemIdsForDestination = (
+            targetProviderThreadId: OrchestrationV2ProviderThread["id"],
+            targetNativeThreadId: string | undefined,
+            minOrdinal: number,
+          ): ReadonlyArray<OrchestrationV2TurnItem["id"]> => {
+            if (targetNativeThreadId === undefined || entries.length === 0) return [];
+            const ids: Array<OrchestrationV2TurnItem["id"]> = [];
+            for (const cov of entries) {
+              if (
+                cov.sourceRunOrdinal >= minOrdinal &&
+                cov.continuationRunOrdinal >= minOrdinal &&
+                cov.providerThreadId === targetProviderThreadId &&
+                cov.nativeThreadId !== undefined &&
+                cov.nativeThreadId === targetNativeThreadId
+              ) {
+                ids.push(cov.sourceItemId);
+              }
+            }
+            return ids;
+          };
+
+          return {
+            entries,
+            isAcceptedForHistory,
+            isAcceptedOnDestination,
+            acceptedItemIdsForDestination,
+          };
+        }),
+      );
+
+      const handoffContextForThread = (
+        loadedProviderThread: OrchestrationV2ProviderThread,
+        stoppedUnsent: Effect.Success<typeof readStoppedUnsentInputState>,
+      ) => {
+        const acceptedAttempts = projection.attempts.filter(
+          (source) =>
+            source.providerThreadId === providerThread.id && deliveredAttemptIds.has(source.id),
+        );
+        const acceptedRunIds = new Set(acceptedAttempts.map((source) => source.runId));
         const measuredContext = latestNativeContextUsage(projection, providerThread);
         const previousSelection =
           measuredContext?.modelSelection ??
@@ -2772,7 +5172,14 @@ export const layer: Layer.Layer<
             (source) =>
               source.ordinal < run.ordinal &&
               source.startedAt !== null &&
-              source.providerThreadId === providerThread.id,
+              source.providerThreadId === providerThread.id &&
+              (source.status === "completed" ||
+                acceptedRunIds.has(source.id) ||
+                !projection.providerTurns.some(
+                  (turn) =>
+                    turn.runAttemptId === source.activeAttemptId &&
+                    ProviderAdapter.isPromptUnsent(turn),
+                )),
           )?.modelSelection;
         const sameSelection =
           previousSelection === undefined ||
@@ -2799,10 +5206,11 @@ export const layer: Layer.Layer<
           previousUsage,
           knownModelWindow,
         });
+        const targetNativeThreadId = loadedProviderThread.nativeThreadRef?.nativeId ?? undefined;
         const settledHandoffs = projection.contextHandoffs.filter(
           (handoff) =>
             handoff.toProviderThreadId === providerThread.id &&
-            handoff.delivery?.nativeThreadId === loadedProviderThread.nativeThreadRef?.nativeId &&
+            handoff.delivery?.nativeThreadId === targetNativeThreadId &&
             handoff.delivery?.status !== "pending",
         );
         const deliveredItemIds = new Set(
@@ -2812,21 +5220,16 @@ export const layer: Layer.Layer<
           ...deliveredItemIds,
           ...settledHandoffs.flatMap((handoff) => handoff.delivery?.omittedItemIds ?? []),
         ]);
-        const deliveredAttemptIds = new Set(
-          projection.providerTurns.map((turn) => turn.runAttemptId),
-        );
-        const acceptedAttempts = projection.attempts.filter(
-          (source) =>
-            source.providerThreadId === providerThread.id && deliveredAttemptIds.has(source.id),
-        );
+        const matchingDestAcceptedAttempts =
+          targetNativeThreadId === undefined
+            ? []
+            : acceptedAttempts.filter(
+                (source) =>
+                  source.nativeThreadId !== undefined &&
+                  source.nativeThreadId === targetNativeThreadId,
+              );
         const nativeInputRunIds = new Set(
-          acceptedAttempts
-            .filter(
-              (source) =>
-                source.nativeThreadId !== undefined &&
-                source.nativeThreadId === loadedProviderThread.nativeThreadRef?.nativeId,
-            )
-            .map((source) => source.runId),
+          matchingDestAcceptedAttempts.map((source) => source.runId),
         );
         const legacyInputRunIds = new Set(
           acceptedAttempts
@@ -2848,31 +5251,105 @@ export const layer: Layer.Layer<
             )
             .map((source) => source.id),
         );
+        const missedRuns = projection.runs.filter(
+          (source) =>
+            source.ordinal < run.ordinal &&
+            source.providerThreadId === providerThread.id &&
+            (source.status === "failed" || source.status === "interrupted") &&
+            !deliveredAttemptIds.has(source.activeAttemptId) &&
+            !stoppedUnsent.byRunId.has(source.id),
+        );
+        const missedRunIds = new Set(missedRuns.map((source) => source.id));
+        const mixedSteeringMissedRunById = new Map(
+          missedRuns.filter(isMixedSteeringMissedRun).map((source) => [source.id, source] as const),
+        );
         // Row identity survives recovery; only accepted native input and delivered history occupy the new session.
         const nativeContextEstimate = Effect.gen(function* () {
-          return sameNativeThread
-            ? (yield* projectionStore.getTurnStartHistory(input.threadId)).reduce((sum, item) => {
-                const acceptedNatively =
-                  item.providerThreadId === providerThread.id &&
-                  item.runId !== null &&
-                  (nativeInputRunIds.has(item.runId) ||
-                    (legacyInputRunIds.has(item.runId) &&
-                      !coveredItemIds.has(item.id) &&
-                      !legacyRecoveredRunIds.has(item.runId)));
-                if (item.runId === run.id || (!acceptedNatively && !deliveredItemIds.has(item.id)))
-                  return sum;
-                const historical = historicalMessage(item);
-                const nativeAttachments =
-                  item.type === "user_message" && acceptedNatively
-                    ? attachmentTokenAllowance(item.attachments)
-                    : 0;
-                return (
-                  sum +
-                  (historical === null ? 0 : estimateTextTokens(historical.text)) +
-                  nativeAttachments
-                );
-              }, 0)
-            : 0;
+          if (!sameNativeThread) return 0;
+          const [history, { boundaryOrdinal: freshBoundaryOrdinal }, acceptedResumeCoverage] =
+            yield* Effect.all([
+              readFullTurnStartHistory,
+              readFreshBoundaryState,
+              stoppedUnsent.byRunId.size > 0 ? readAcceptedResumeCoverage : Effect.undefined,
+            ]);
+          const destAcceptedByRun = buildDestinationAcceptedByRun({
+            matchingAttempts: matchingDestAcceptedAttempts,
+            freshBoundaryOrdinal,
+            mixedSteeringByRunId: mixedSteeringMissedRunById,
+          });
+          return history.reduce((sum, item) => {
+            const isCurrentAttemptItem =
+              item.runId === run.id &&
+              (item.nodeId === attempt.rootNodeId ||
+                (item.type === "user_message" &&
+                  item.messageId === run.userMessageId &&
+                  (item.nodeId === null || item.nodeId === attempt.rootNodeId)));
+            if (isCurrentAttemptItem) return sum;
+            const mixedSource =
+              item.runId === null ? undefined : mixedSteeringMissedRunById.get(item.runId);
+            const refusedSteeringAttemptItem =
+              (mixedSource !== undefined && isUndeliveredSteeringAttemptItem(item, mixedSource)) ||
+              stoppedUnsent.isStoppedUnsentAttemptItem(item);
+            const acceptedByAttempt = isItemAcceptedOnDestinationRun({
+              item,
+              destAcceptedByRun,
+              stoppedUnsent,
+              mixedSteeringByRunId: mixedSteeringMissedRunById,
+            });
+            const acceptedViaResume =
+              !acceptedByAttempt &&
+              item.type === "user_message" &&
+              acceptedResumeCoverage !== undefined &&
+              acceptedResumeCoverage.isAcceptedOnDestination(
+                {
+                  threadId: item.threadId,
+                  runId: item.runId,
+                  itemId: item.id,
+                  messageId: item.messageId,
+                },
+                providerThread.id,
+                targetNativeThreadId,
+                freshBoundaryOrdinal,
+              );
+            const acceptedUnlinkedHistorical =
+              !acceptedByAttempt &&
+              !acceptedViaResume &&
+              !refusedSteeringAttemptItem &&
+              item.runId !== null &&
+              item.runId !== run.id &&
+              item.nodeId === null &&
+              item.providerTurnId === null &&
+              item.providerThreadId === providerThread.id &&
+              destAcceptedByRun.has(item.runId);
+            const legacyAcceptedNatively =
+              !acceptedByAttempt &&
+              !acceptedViaResume &&
+              !acceptedUnlinkedHistorical &&
+              !refusedSteeringAttemptItem &&
+              item.runId !== null &&
+              item.runId !== run.id &&
+              item.providerThreadId === providerThread.id &&
+              legacyInputRunIds.has(item.runId) &&
+              (runsById.get(item.runId)?.ordinal ?? 0) >= freshBoundaryOrdinal &&
+              !coveredItemIds.has(item.id) &&
+              !legacyRecoveredRunIds.has(item.runId);
+            const acceptedNatively =
+              acceptedByAttempt ||
+              acceptedViaResume ||
+              acceptedUnlinkedHistorical ||
+              legacyAcceptedNatively;
+            if (!acceptedNatively && !deliveredItemIds.has(item.id)) return sum;
+            const historical = historicalMessage(item);
+            const nativeAttachments =
+              item.type === "user_message" && acceptedNatively
+                ? attachmentTokenAllowance(item.attachments)
+                : 0;
+            return (
+              sum +
+              (historical === null ? 0 : estimateTextTokens(historical.text)) +
+              nativeAttachments
+            );
+          }, 0);
         });
         const modelContextWindow =
           knownModelWindow ??
@@ -2881,31 +5358,42 @@ export const layer: Layer.Layer<
           ...loadedProviderThread,
           contextUsage: handoffUsage,
         };
-        const missedRuns = projection.runs.filter(
-          (source) =>
-            source.ordinal < run.ordinal &&
-            source.providerThreadId === providerThread.id &&
-            (source.status === "failed" || source.status === "interrupted") &&
-            !deliveredAttemptIds.has(source.activeAttemptId),
-        );
-        const missedRunIds = new Set(missedRuns.map((source) => source.id));
         return {
           sameNativeThread,
+          targetNativeThreadId,
+          settledHandoffs,
           handoffUsage,
           deliveredItemIds,
           coveredItemIds,
           acceptedAttempts,
+          matchingDestAcceptedAttempts,
           nativeInputRunIds,
           legacyInputRunIds,
           missedRuns,
           missedRunIds,
-          budget: Effect.gen(function* () {
+          mixedSteeringMissedRunById,
+          stoppedUnsent,
+          budget: Effect.fn("ProviderTurnStartService.handoffBudget")(function* (
+            carriedAttachments: OrchestrationV2ConversationMessage["attachments"] = [],
+          ) {
             const currentPromptNote = buildPromptNote();
+            const promptAttachments =
+              isCompactionCommandMessage(providerMessage) ||
+              goalCommand ||
+              carriedAttachments.length === 0
+                ? providerMessage.attachments
+                : [
+                    ...carriedAttachments.filter(
+                      (carried) =>
+                        !providerMessage.attachments.some((current) => current.id === carried.id),
+                    ),
+                    ...providerMessage.attachments,
+                  ];
             return handoffBudget({
               tokenCap,
               modelContextWindow,
               userText: currentPromptNote === "" ? userText : `${currentPromptNote}\n\n${userText}`,
-              attachments: providerMessage.attachments,
+              attachments: promptAttachments,
               providerThread: budgetProviderThread,
               nativeContextEstimate:
                 budgetProviderThread.contextUsage?.usedTokens === undefined
@@ -2915,22 +5403,624 @@ export const layer: Layer.Layer<
           }),
         };
       };
+      const sanitizeHistoricalUserItems = Effect.fn(
+        "ProviderTurnStartService.sanitizeHistoricalUserItems",
+      )(function* (items: ReadonlyArray<OrchestrationV2TurnItem>) {
+        if (items.length === 0) return items;
+        recordCachedUserItems(items);
+        const idsByThread = new Map<ThreadId, Array<OrchestrationV2ConversationMessage["id"]>>();
+        for (const item of items) {
+          if (item.type !== "user_message") continue;
+          let list = idsByThread.get(item.threadId);
+          if (list === undefined) {
+            list = [];
+            idsByThread.set(item.threadId, list);
+          }
+          list.push(item.messageId);
+        }
+        if (idsByThread.size === 0) return items;
+        const messagesByThread = new Map<
+          ThreadId,
+          ReadonlyMap<OrchestrationV2ConversationMessage["id"], OrchestrationV2ConversationMessage>
+        >();
+        for (const [sourceThreadId, messageIds] of idsByThread) {
+          messagesByThread.set(
+            sourceThreadId,
+            yield* lookupMessagesByIdForThread(sourceThreadId, messageIds),
+          );
+        }
+        return items.map((item) => {
+          if (item.type !== "user_message") return item;
+          const stored = messagesByThread.get(item.threadId)?.get(item.messageId);
+          if (stored?.teamRequestText === undefined) return item;
+          return { ...item, text: stored.teamRequestText };
+        });
+      });
+
+      const reconcileStructuredHandoffsForDelivery = Effect.fn(
+        "ProviderTurnStartService.reconcileStructuredHandoffsForDelivery",
+      )(function* (
+        rawHandoffs: ReadonlyArray<OrchestrationV2ContextHandoff>,
+        nativeThreadId: string | undefined,
+        replayHandoffId?: OrchestrationV2ContextHandoff["id"],
+      ) {
+        const stoppedUnsent = yield* readStoppedUnsentInputState;
+        const { boundaryOrdinal: freshBoundaryOrdinal } = yield* readFreshBoundaryState;
+        const acceptedResumeCoverage =
+          stoppedUnsent.byRunId.size > 0 ? yield* readAcceptedResumeCoverage : undefined;
+        const originalHistoryById = new Map<
+          OrchestrationV2ContextHandoff["id"],
+          NonNullable<OrchestrationV2ContextHandoff["history"]>
+        >();
+        const excludedResumeItemIdsByHandoffId = new Map<
+          OrchestrationV2ContextHandoff["id"],
+          ReadonlyArray<OrchestrationV2TurnItem["id"]>
+        >();
+        const excludedStoppedItemIdsByHandoffId = new Map<
+          OrchestrationV2ContextHandoff["id"],
+          ReadonlyArray<OrchestrationV2TurnItem["id"]>
+        >();
+        const supersededResumeOnlyHandoffs: Array<OrchestrationV2ContextHandoff> = [];
+        const supersededStoppedOnlyHandoffs: Array<OrchestrationV2ContextHandoff> = [];
+
+        const isPendingDelivery = (handoff: OrchestrationV2ContextHandoff) =>
+          handoff.history !== undefined &&
+          handoff.id !== replayHandoffId &&
+          (nativeThreadId === undefined ||
+            handoff.delivery?.nativeThreadId !== nativeThreadId ||
+            handoff.delivery.status === "pending");
+
+        const missingResumedByHandoffId = new Map<
+          OrchestrationV2ContextHandoff["id"],
+          Array<AcceptedResumeCoverageEntry>
+        >();
+        if (acceptedResumeCoverage !== undefined && acceptedResumeCoverage.entries.length > 0) {
+          const allHandoffItemIds = new Set<OrchestrationV2TurnItem["id"]>();
+          for (const handoff of rawHandoffs) {
+            for (const entry of handoff.history?.messages ?? []) {
+              allHandoffItemIds.add(entry.itemId);
+            }
+          }
+          const assignedSourceItemIds = new Set<OrchestrationV2TurnItem["id"]>();
+          for (const handoff of rawHandoffs) {
+            if (!isPendingDelivery(handoff)) continue;
+            for (const cov of acceptedResumeCoverage.entries) {
+              if (
+                !stoppedUnsent.byRunId.has(cov.sourceRunId) ||
+                cov.sourceRunOrdinal < freshBoundaryOrdinal ||
+                cov.continuationRunOrdinal < freshBoundaryOrdinal ||
+                allHandoffItemIds.has(cov.sourceItemId) ||
+                assignedSourceItemIds.has(cov.sourceItemId) ||
+                !handoff.fromProviderThreadIds.includes(cov.providerThreadId) ||
+                cov.continuationRunOrdinal < handoff.coveredRunOrdinals.from ||
+                cov.continuationRunOrdinal > handoff.coveredRunOrdinals.to
+              ) {
+                continue;
+              }
+              if (
+                unsentResumeMessageId !== undefined &&
+                cov.sourceThreadId === projection.thread.id &&
+                (cov.sourceItemId === unsentResumeItemId ||
+                  cov.sourceMessageId === unsentResumeMessageId)
+              ) {
+                continue;
+              }
+              if (
+                acceptedResumeCoverage.isAcceptedOnDestination(
+                  {
+                    threadId: cov.sourceThreadId,
+                    runId: cov.sourceRunId,
+                    itemId: cov.sourceItemId,
+                    messageId: cov.sourceMessageId,
+                  },
+                  providerThread.id,
+                  nativeThreadId,
+                  freshBoundaryOrdinal,
+                )
+              ) {
+                continue;
+              }
+              assignedSourceItemIds.add(cov.sourceItemId);
+              let list = missingResumedByHandoffId.get(handoff.id);
+              if (list === undefined) {
+                list = [];
+                missingResumedByHandoffId.set(handoff.id, list);
+              }
+              list.push(cov);
+            }
+          }
+        }
+
+        const isPendingStructured = (handoff: OrchestrationV2ContextHandoff) =>
+          isPendingDelivery(handoff) &&
+          ((handoff.history?.messages.length ?? 0) > 0 ||
+            missingResumedByHandoffId.has(handoff.id));
+
+        const runsToLoadByThread = new Map<ThreadId, Set<RunId | null>>();
+        let hasInspectableMessages = false;
+        const queueRunLoad = (sourceThreadId: ThreadId, candidateRunId: RunId | null) => {
+          const loadedRuns = loadedUserItemRunsByThread.get(sourceThreadId);
+          if (loadedRuns?.has(candidateRunId)) return;
+          let pendingRuns = runsToLoadByThread.get(sourceThreadId);
+          if (pendingRuns === undefined) {
+            pendingRuns = new Set();
+            runsToLoadByThread.set(sourceThreadId, pendingRuns);
+          }
+          pendingRuns.add(candidateRunId);
+        };
+        for (const handoff of rawHandoffs) {
+          if (!isPendingStructured(handoff)) continue;
+          const missingEntries = missingResumedByHandoffId.get(handoff.id);
+          if (missingEntries !== undefined && missingEntries.length > 0) {
+            hasInspectableMessages = true;
+            for (const cov of missingEntries) {
+              if (!cachedUserItemsByThread.get(cov.sourceThreadId)?.has(cov.sourceItemId)) {
+                queueRunLoad(cov.sourceThreadId, cov.sourceRunId);
+              }
+            }
+          }
+          for (const entry of handoff.history!.messages) {
+            if (
+              entry.threadId === projection.thread.id &&
+              entry.runId !== null &&
+              stoppedUnsent.byRunId.has(entry.runId)
+            ) {
+              hasInspectableMessages = true;
+            }
+            if (entry.role !== "user" || entry.kind !== "user_message") continue;
+            hasInspectableMessages = true;
+            if (cachedUserItemsByThread.get(entry.threadId)?.has(entry.itemId)) continue;
+            queueRunLoad(entry.threadId, entry.runId);
+          }
+        }
+        if (!hasInspectableMessages) {
+          return {
+            handoffs: rawHandoffs,
+            originalHistoryById,
+            excludedResumeItemIdsByHandoffId,
+            excludedStoppedItemIdsByHandoffId,
+            supersededResumeOnlyHandoffs,
+            supersededStoppedOnlyHandoffs,
+          };
+        }
+
+        for (const [sourceThreadId, runIds] of runsToLoadByThread) {
+          let loadedRuns = loadedUserItemRunsByThread.get(sourceThreadId);
+          if (loadedRuns === undefined) {
+            loadedRuns = new Set();
+            loadedUserItemRunsByThread.set(sourceThreadId, loadedRuns);
+          }
+          const runIdList = Array.from(runIds);
+          for (const candidateRunId of runIdList) {
+            loadedRuns.add(candidateRunId);
+          }
+          const { turnItems } = yield* projectionStore
+            .getThreadRecords(sourceThreadId, ["turnItems"], {
+              turnItemTypes: ["user_message"],
+              turnItemRunIds: runIdList,
+            })
+            .pipe(
+              Effect.catchTags({
+                ProjectionStoreThreadNotFoundError: () =>
+                  Effect.succeed({ turnItems: [] as ReadonlyArray<OrchestrationV2TurnItem> }),
+              }),
+            );
+          recordCachedUserItems(turnItems);
+        }
+
+        const messageIdsByThread = new Map<
+          ThreadId,
+          Array<OrchestrationV2ConversationMessage["id"]>
+        >();
+        const queueMessageId = (
+          sourceThreadId: ThreadId,
+          messageId: OrchestrationV2ConversationMessage["id"],
+        ) => {
+          let list = messageIdsByThread.get(sourceThreadId);
+          if (list === undefined) {
+            list = [];
+            messageIdsByThread.set(sourceThreadId, list);
+          }
+          list.push(messageId);
+        };
+        for (const handoff of rawHandoffs) {
+          if (!isPendingStructured(handoff)) continue;
+          for (const cov of missingResumedByHandoffId.get(handoff.id) ?? []) {
+            const resolvedItem = cachedUserItemsByThread
+              .get(cov.sourceThreadId)
+              ?.get(cov.sourceItemId);
+            if (resolvedItem !== undefined) {
+              queueMessageId(cov.sourceThreadId, resolvedItem.messageId);
+            }
+          }
+          for (const entry of handoff.history!.messages) {
+            if (entry.role !== "user" || entry.kind !== "user_message") continue;
+            const resolvedItem = cachedUserItemsByThread.get(entry.threadId)?.get(entry.itemId);
+            if (resolvedItem === undefined) continue;
+            queueMessageId(entry.threadId, resolvedItem.messageId);
+          }
+        }
+        const messagesByThread = new Map<
+          ThreadId,
+          ReadonlyMap<OrchestrationV2ConversationMessage["id"], OrchestrationV2ConversationMessage>
+        >();
+        for (const [sourceThreadId, messageIds] of messageIdsByThread) {
+          messagesByThread.set(
+            sourceThreadId,
+            yield* lookupMessagesByIdForThread(sourceThreadId, messageIds),
+          );
+        }
+
+        const reconciled: Array<OrchestrationV2ContextHandoff> = [];
+        for (const handoff of rawHandoffs) {
+          if (!isPendingStructured(handoff)) {
+            reconciled.push(handoff);
+            continue;
+          }
+          const originalHistory = handoff.history!;
+          let changed = false;
+          const excludedResumeIds: Array<OrchestrationV2TurnItem["id"]> = [];
+          const excludedStoppedIds: Array<OrchestrationV2TurnItem["id"]> = [];
+          const nextMessages: Array<(typeof originalHistory.messages)[number]> = [];
+          for (const entry of originalHistory.messages) {
+            if (entry.role !== "user" || entry.kind !== "user_message") {
+              if (stoppedUnsent.isStoppedUnsentHandoffEntry(entry)) {
+                changed = true;
+                excludedStoppedIds.push(entry.itemId);
+                continue;
+              }
+              nextMessages.push(entry);
+              continue;
+            }
+            const resolvedItem = cachedUserItemsByThread.get(entry.threadId)?.get(entry.itemId);
+            const matchesSelectedResume =
+              unsentResumeMessageId !== undefined &&
+              entry.threadId === projection.thread.id &&
+              (entry.itemId === unsentResumeItemId ||
+                resolvedItem?.messageId === unsentResumeMessageId);
+            if (matchesSelectedResume) {
+              changed = true;
+              excludedResumeIds.push(entry.itemId);
+              continue;
+            }
+            if (stoppedUnsent.isStoppedUnsentHandoffEntry(entry, resolvedItem)) {
+              const sourceRef = {
+                threadId: entry.threadId,
+                runId: entry.runId,
+                itemId: entry.itemId,
+                messageId: resolvedItem?.messageId,
+              };
+              const acceptedForDestination =
+                acceptedResumeCoverage !== undefined &&
+                acceptedResumeCoverage.isAcceptedForHistory(sourceRef, freshBoundaryOrdinal) &&
+                !acceptedResumeCoverage.isAcceptedOnDestination(
+                  sourceRef,
+                  providerThread.id,
+                  nativeThreadId,
+                  freshBoundaryOrdinal,
+                );
+              if (!acceptedForDestination) {
+                changed = true;
+                excludedStoppedIds.push(entry.itemId);
+                continue;
+              }
+            }
+            if (resolvedItem === undefined) {
+              nextMessages.push(entry);
+              continue;
+            }
+            const stored = messagesByThread.get(entry.threadId)?.get(resolvedItem.messageId);
+            if (stored?.teamRequestText === undefined) {
+              nextMessages.push(entry);
+              continue;
+            }
+            const sanitizedText = withMessageSenderNote(resolvedItem, stored.teamRequestText);
+            if (sanitizedText !== entry.text) {
+              changed = true;
+              nextMessages.push({ ...entry, text: sanitizedText });
+            } else {
+              nextMessages.push(entry);
+            }
+          }
+          for (const cov of missingResumedByHandoffId.get(handoff.id) ?? []) {
+            const sourceItem = cachedUserItemsByThread
+              .get(cov.sourceThreadId)
+              ?.get(cov.sourceItemId);
+            if (sourceItem === undefined) continue;
+            const stored = messagesByThread.get(sourceItem.threadId)?.get(sourceItem.messageId);
+            const sanitizedItem =
+              stored?.teamRequestText === undefined
+                ? sourceItem
+                : { ...sourceItem, text: stored.teamRequestText };
+            const materialized = historicalMessage(sanitizedItem);
+            if (materialized === null) continue;
+            const insertIndex = nextMessages.findIndex(
+              (candidate) => candidate.runId === cov.continuationRunId,
+            );
+            if (insertIndex === -1) {
+              nextMessages.unshift(materialized);
+            } else {
+              nextMessages.splice(insertIndex, 0, materialized);
+            }
+            changed = true;
+          }
+          if (
+            (excludedResumeIds.length > 0 || excludedStoppedIds.length > 0) &&
+            nextMessages.length === 0 &&
+            originalHistory.omittedItems === 0
+          ) {
+            if (excludedResumeIds.length > 0) {
+              supersededResumeOnlyHandoffs.push(handoff);
+            } else {
+              supersededStoppedOnlyHandoffs.push(handoff);
+            }
+            continue;
+          }
+          if (!changed) {
+            reconciled.push(handoff);
+            continue;
+          }
+          originalHistoryById.set(handoff.id, originalHistory);
+          if (excludedResumeIds.length > 0) {
+            excludedResumeItemIdsByHandoffId.set(handoff.id, excludedResumeIds);
+          }
+          if (excludedStoppedIds.length > 0) {
+            excludedStoppedItemIdsByHandoffId.set(handoff.id, excludedStoppedIds);
+          }
+          reconciled.push({
+            ...handoff,
+            history: {
+              ...originalHistory,
+              messages: nextMessages,
+            },
+          });
+        }
+
+        return {
+          handoffs: reconciled,
+          originalHistoryById,
+          excludedResumeItemIdsByHandoffId,
+          excludedStoppedItemIdsByHandoffId,
+          supersededResumeOnlyHandoffs,
+          supersededStoppedOnlyHandoffs,
+        };
+      });
+
       const prepareRetryHandoff = Effect.fn("ProviderTurnStartService.prepareRetryHandoff")(
         function* (context: ReturnType<typeof handoffContextForThread>) {
-          const { missedRunIds, coveredItemIds, missedRuns, acceptedAttempts } = context;
-          const missedHistory =
-            missedRunIds.size === 0
-              ? []
-              : (yield* projectionStore.getTurnStartHistory(input.threadId, [
-                  ...missedRunIds,
-                ])).filter((item) => item.runId !== null && missedRunIds.has(item.runId));
-          const missedItems = missedHistory.filter(
-            (item) => !coveredItemIds.has(item.id) && historicalMessage(item) !== null,
+          const {
+            missedRunIds,
+            coveredItemIds,
+            matchingDestAcceptedAttempts,
+            targetNativeThreadId,
+            settledHandoffs,
+            mixedSteeringMissedRunById,
+            stoppedUnsent,
+          } = context;
+          const freshBoundary = yield* readFreshBoundaryState;
+          const freshBoundaryOrdinal = freshBoundary.boundaryOrdinal;
+          const authorizingSwitchHandoffs = projection.contextHandoffs.filter((handoff) => {
+            if (
+              handoff.threadId !== projection.thread.id ||
+              handoff.toProviderThreadId !== providerThread.id ||
+              handoff.status !== "ready" ||
+              handoff.transferId == null
+            ) {
+              return false;
+            }
+            const transfer = contextTransfersById.get(handoff.transferId);
+            if (
+              transfer === undefined ||
+              transfer.type !== "provider_handoff" ||
+              transfer.sourceThreadId !== projection.thread.id ||
+              transfer.targetThreadId !== projection.thread.id
+            ) {
+              return false;
+            }
+            if (handoff.coveredRunOrdinals.to < freshBoundaryOrdinal) return false;
+            const targetRun = runsById.get(handoff.targetRunId);
+            if (targetRun !== undefined && targetRun.ordinal < freshBoundaryOrdinal) return false;
+            return true;
+          });
+          const earliestAuthorizingTargetOrdinalByRunId = new Map<RunId, number>();
+          const switchMissedRuns: Array<OrchestrationV2Run> = [];
+          for (const source of projection.runs) {
+            if (
+              source.ordinal >= run.ordinal ||
+              source.ordinal < freshBoundaryOrdinal ||
+              source.providerThreadId === null ||
+              source.providerThreadId === providerThread.id ||
+              (source.status !== "failed" && source.status !== "interrupted") ||
+              deliveredAttemptIds.has(source.activeAttemptId) ||
+              stoppedUnsent.byRunId.has(source.id)
+            ) {
+              continue;
+            }
+            let earliestTargetOrdinal: number | undefined;
+            for (const handoff of authorizingSwitchHandoffs) {
+              if (
+                handoff.fromProviderThreadIds.includes(source.providerThreadId) &&
+                source.ordinal >= handoff.coveredRunOrdinals.from &&
+                source.ordinal <= handoff.coveredRunOrdinals.to
+              ) {
+                const targetOrdinal = runsById.get(handoff.targetRunId)?.ordinal ?? run.ordinal;
+                if (earliestTargetOrdinal === undefined || targetOrdinal < earliestTargetOrdinal) {
+                  earliestTargetOrdinal = targetOrdinal;
+                }
+              }
+            }
+            if (earliestTargetOrdinal !== undefined) {
+              switchMissedRuns.push(source);
+              earliestAuthorizingTargetOrdinalByRunId.set(source.id, earliestTargetOrdinal);
+            }
+          }
+          const switchMissedRunIds = new Set(switchMissedRuns.map((source) => source.id));
+
+          // A natively injected handoff from a refused manual resume leaves its withheld
+          // resume item uncovered; recover cross-provider withheld items if not covered later.
+          const uncoveredInjectedItemIds = new Set<OrchestrationV2TurnItem["id"]>();
+          const uncoveredInjectedRunIds = new Set<RunId>();
+          for (const handoff of settledHandoffs) {
+            if (handoff.delivery?.status !== "injected" || handoff.history === undefined) continue;
+            for (const entry of handoff.history.messages) {
+              if (
+                entry.threadId !== projection.thread.id ||
+                entry.role !== "user" ||
+                entry.kind !== "user_message" ||
+                entry.runId === null ||
+                coveredItemIds.has(entry.itemId) ||
+                missedRunIds.has(entry.runId) ||
+                stoppedUnsent.isStoppedUnsentHandoffEntry(entry)
+              ) {
+                continue;
+              }
+              const source = runsById.get(entry.runId);
+              if (
+                source === undefined ||
+                source.status === "rolled_back" ||
+                source.ordinal < freshBoundaryOrdinal ||
+                source.ordinal >= run.ordinal
+              ) {
+                continue;
+              }
+              uncoveredInjectedItemIds.add(entry.itemId);
+              uncoveredInjectedRunIds.add(entry.runId);
+            }
+          }
+
+          const matchingDestAcceptedRunIds = new Set(
+            matchingDestAcceptedAttempts.map((candidate) => candidate.runId),
           );
+          const pendingSwitchAcceptedRunIds = new Set<RunId>();
+          if (matchingDestAcceptedRunIds.size > 0) {
+            for (const handoff of effectiveHandoffs) {
+              if (handoff.history === undefined) continue;
+              for (const entry of handoff.history.messages) {
+                if (
+                  entry.threadId === projection.thread.id &&
+                  entry.runId !== null &&
+                  matchingDestAcceptedRunIds.has(entry.runId)
+                ) {
+                  pendingSwitchAcceptedRunIds.add(entry.runId);
+                }
+              }
+            }
+          }
+
+          const candidateRunIds = Array.from(
+            new Set([
+              ...missedRunIds,
+              ...switchMissedRunIds,
+              ...uncoveredInjectedRunIds,
+              ...pendingSwitchAcceptedRunIds,
+            ]),
+          );
+          const candidateHistory =
+            candidateRunIds.length === 0
+              ? []
+              : yield* projectionStore.getTurnStartHistory(input.threadId, candidateRunIds);
+
+          const allMixedSteeringRunById = new Map(mixedSteeringMissedRunById);
+          for (const source of switchMissedRuns) {
+            if (isMixedSteeringMissedRun(source)) {
+              allMixedSteeringRunById.set(source.id, source);
+            }
+          }
+          const nativeAcceptedItemIds = new Set<OrchestrationV2TurnItem["id"]>();
+          if (matchingDestAcceptedAttempts.length > 0 && candidateHistory.length > 0) {
+            const destAcceptedByRun = buildDestinationAcceptedByRun({
+              matchingAttempts: matchingDestAcceptedAttempts,
+              freshBoundaryOrdinal,
+              mixedSteeringByRunId: allMixedSteeringRunById,
+            });
+            for (const item of candidateHistory) {
+              if (
+                isItemAcceptedOnDestinationRun({
+                  item,
+                  destAcceptedByRun,
+                  stoppedUnsent,
+                  mixedSteeringByRunId: allMixedSteeringRunById,
+                })
+              ) {
+                nativeAcceptedItemIds.add(item.id);
+              }
+            }
+          }
+          if (targetNativeThreadId !== undefined) {
+            const acceptedResumeCoverage = yield* readAcceptedResumeCoverage;
+            for (const coveredId of acceptedResumeCoverage.acceptedItemIdsForDestination(
+              providerThread.id,
+              targetNativeThreadId,
+              freshBoundaryOrdinal,
+            )) {
+              nativeAcceptedItemIds.add(coveredId);
+            }
+          }
+          const filteredCandidateHistory = candidateHistory.filter((item) => {
+            if (item.runId === null) return false;
+            if (stoppedUnsent.isStoppedUnsentAttemptItem(item)) return false;
+            const mixedSource = allMixedSteeringRunById.get(item.runId);
+            if (mixedSource === undefined) return true;
+            return isUndeliveredSteeringUserItem(item, mixedSource);
+          });
+          const missedHistory = filteredCandidateHistory.filter(
+            (item) =>
+              item.runId !== null &&
+              (missedRunIds.has(item.runId) || uncoveredInjectedItemIds.has(item.id)),
+          );
+
+          // Derive exact source-item coverage from earlier accepted empty manual continuations
+          // on this app thread, provider thread, and recorded native conversation.
+          const resumeCoveredItemIds = new Set<OrchestrationV2TurnItem["id"]>();
+          const candidateMissedUserItems = missedHistory.filter(
+            (item): item is UserTurnItem =>
+              item.type === "user_message" &&
+              item.threadId === projection.thread.id &&
+              item.runId !== null &&
+              !coveredItemIds.has(item.id) &&
+              !nativeAcceptedItemIds.has(item.id) &&
+              !isSelectedUnsentResumeItem(item),
+          );
+          if (targetNativeThreadId !== undefined && candidateMissedUserItems.length > 0) {
+            const acceptedResumeCoverage = yield* readAcceptedResumeCoverage;
+            for (const missedItem of candidateMissedUserItems) {
+              if (
+                acceptedResumeCoverage.isAcceptedOnDestination(
+                  {
+                    threadId: missedItem.threadId,
+                    runId: missedItem.runId,
+                    itemId: missedItem.id,
+                    messageId: missedItem.messageId,
+                  },
+                  providerThread.id,
+                  targetNativeThreadId,
+                  freshBoundaryOrdinal,
+                )
+              ) {
+                resumeCoveredItemIds.add(missedItem.id);
+              }
+            }
+          }
+
+          const rawMissedItems = missedHistory.filter(
+            (item) =>
+              !coveredItemIds.has(item.id) &&
+              !nativeAcceptedItemIds.has(item.id) &&
+              !resumeCoveredItemIds.has(item.id) &&
+              !isSelectedUnsentResumeItem(item) &&
+              historicalMessage(item) !== null,
+          );
+          const missedItems = yield* sanitizeHistoricalUserItems(rawMissedItems);
+          const coveredMissedOrdinals = missedItems
+            .flatMap((item) => {
+              const source = item.runId === null ? undefined : runsById.get(item.runId);
+              return source === undefined ? [] : [source.ordinal];
+            })
+            .toSorted((left, right) => left - right);
           // The resume fallback summary already covers every earlier run in order. A
           // retry copy after it would rank older missed requests as the newest history.
           const handoffs =
-            missedItems.length === 0 || resumeFellBack
+            missedItems.length === 0 || resumeFellBack || coveredMissedOrdinals.length === 0
               ? []
               : [
                   yield* contextHandoffService.prepareProviderHandoff({
@@ -2942,8 +6032,8 @@ export const layer: Layer.Layer<
                     fromProviderInstanceId: run.providerInstanceId,
                     toProviderInstanceId: run.providerInstanceId,
                     coveredRunOrdinals: {
-                      from: missedRuns[0]!.ordinal,
-                      to: missedRuns.at(-1)!.ordinal,
+                      from: coveredMissedOrdinals[0]!,
+                      to: coveredMissedOrdinals.at(-1)!,
                     },
                     strategy: "delta_since_target_last_seen",
                     items: missedItems,
@@ -2951,34 +6041,142 @@ export const layer: Layer.Layer<
                     createdAt: yield* DateTime.now,
                   }),
                 ];
+
           // History delivery (inline or injected) is text only, so missed images ride on prompts
-          // until a later run's is accepted. Compaction and /goal starts carry none. A missed run's
-          // own accepted attempt predates its unsent steering input, so it does not count.
-          const lastPromptOrdinal = Math.max(
-            0,
-            ...acceptedAttempts.flatMap((attempt) => {
-              if (missedRunIds.has(attempt.runId)) return [];
-              const source = projection.runs.find((candidate) => candidate.id === attempt.runId);
-              const message = projection.messages.find(
-                (candidate) => candidate.id === source?.userMessageId,
+          // until an eligible per-item receipt retires them. Legacy attempts lacking
+          // retryAttachmentPolicy fall back to ordinal inference using source-bound capabilities
+          // and targeted empty-resume lookup.
+          const allMissedRunIds = new Set([...missedRunIds, ...switchMissedRunIds]);
+          const providerSessionsById = new Map(
+            projection.providerSessions.map((candidate) => [candidate.id, candidate] as const),
+          );
+          const isGoalDriverForProviderThread = (
+            candidateProviderThreadId: OrchestrationV2ProviderThread["id"],
+          ) => {
+            if (candidateProviderThreadId === providerThread.id) return goalDriver;
+            const candidateThread = providerThreadsById.get(candidateProviderThreadId);
+            if (candidateThread === undefined) return false;
+            if (candidateThread.driver === "codex" || candidateThread.driver === "claudeAgent") {
+              return true;
+            }
+            const candidateSession =
+              candidateThread.providerSessionId === null
+                ? undefined
+                : providerSessionsById.get(candidateThread.providerSessionId);
+            return candidateSession?.capabilities.turns.supportsNativeGoals === true;
+          };
+          const legacyCandidateAttempts: Array<{
+            readonly candidateAttempt: OrchestrationV2RunAttempt;
+            readonly source: OrchestrationV2Run;
+          }> = [];
+          const legacyContinuationMessageIds: Array<OrchestrationV2ConversationMessage["id"]> = [];
+          for (const candidateAttempt of projection.attempts) {
+            if (!deliveredAttemptIds.has(candidateAttempt.id)) continue;
+            if (allMissedRunIds.has(candidateAttempt.runId)) continue;
+            // Recorded attempts use exact per-item receipts or explicit deferral; never use ordinal inference.
+            if (candidateAttempt.retryAttachmentPolicy !== undefined) continue;
+            const source = runsById.get(candidateAttempt.runId);
+            if (
+              source === undefined ||
+              source.ordinal >= run.ordinal ||
+              source.status === "rolled_back" ||
+              isScheduledFreshRun(source, freshBoundary.turnItems)
+            ) {
+              continue;
+            }
+            legacyCandidateAttempts.push({ candidateAttempt, source });
+            if (
+              source.manualContinuationOfRunId !== undefined &&
+              candidateAttempt.reason !== "steering_restart" &&
+              !projection.messages.some((candidate) => candidate.id === source.userMessageId)
+            ) {
+              legacyContinuationMessageIds.push(source.userMessageId);
+            }
+          }
+          const legacyContinuationMessages =
+            legacyContinuationMessageIds.length === 0
+              ? new Map<
+                  OrchestrationV2ConversationMessage["id"],
+                  OrchestrationV2ConversationMessage
+                >()
+              : yield* lookupMessagesById(legacyContinuationMessageIds);
+          const lastPromptOrdinalByProviderThread = new Map<
+            OrchestrationV2ProviderThread["id"],
+            number
+          >();
+          const acceptedDestPromptOrdinals: Array<number> = [];
+          for (const { candidateAttempt, source } of legacyCandidateAttempts) {
+            const sourceMessage =
+              projection.messages.find((candidate) => candidate.id === source.userMessageId) ??
+              legacyContinuationMessages.get(source.userMessageId);
+            if (
+              sourceMessage !== undefined &&
+              (isCompactionCommandMessage(sourceMessage) ||
+                (isGoalDriverForProviderThread(candidateAttempt.providerThreadId) &&
+                  parseGoalCommand(sourceMessage) !== null) ||
+                (source.manualContinuationOfRunId !== undefined &&
+                  candidateAttempt.reason !== "steering_restart" &&
+                  sourceMessage.text === "" &&
+                  sourceMessage.attachments.length === 0 &&
+                  unsentManualContinuationSource(source, projection) === undefined))
+            ) {
+              continue;
+            }
+            const previousOrdinal =
+              lastPromptOrdinalByProviderThread.get(candidateAttempt.providerThreadId) ?? 0;
+            if (source.ordinal > previousOrdinal) {
+              lastPromptOrdinalByProviderThread.set(
+                candidateAttempt.providerThreadId,
+                source.ordinal,
               );
-              return source === undefined ||
-                (message !== undefined &&
-                  (isCompactionCommandMessage(message) ||
-                    (goalDriver && parseGoalCommand(message) !== null)))
-                ? []
-                : [source.ordinal];
-            }),
-          );
-          const attachments = missedHistory.flatMap((item) =>
-            item.type === "user_message" &&
-            missedRuns.some(
-              (source) => source.id === item.runId && source.ordinal > lastPromptOrdinal,
-            )
-              ? item.attachments
-              : [],
-          );
-          return { handoffs, attachments };
+            }
+            if (candidateAttempt.providerThreadId === providerThread.id) {
+              acceptedDestPromptOrdinals.push(source.ordinal);
+            }
+          }
+          const lastSameProviderPromptOrdinal =
+            lastPromptOrdinalByProviderThread.get(providerThread.id) ?? 0;
+          const attachmentSourceItems: Array<UserTurnItem> = [];
+          const seenAttachmentIds = new Set<string>();
+          const attachments: Array<OrchestrationV2ConversationMessage["attachments"][number]> = [];
+          for (const item of filteredCandidateHistory) {
+            if (
+              item.type !== "user_message" ||
+              item.attachments.length === 0 ||
+              item.runId === null
+            ) {
+              continue;
+            }
+            if (stoppedUnsent.isStoppedUnsentUserItem(item)) continue;
+            if (isRetiredByAttachmentReceipt(item, freshBoundaryOrdinal)) continue;
+            const source = runsById.get(item.runId);
+            if (
+              source === undefined ||
+              source.status === "rolled_back" ||
+              source.ordinal < freshBoundaryOrdinal
+            ) {
+              continue;
+            }
+            const eligibleSameProvider =
+              missedRunIds.has(source.id) && source.ordinal > lastSameProviderPromptOrdinal;
+            const earliestAuthTargetOrdinal = earliestAuthorizingTargetOrdinalByRunId.get(
+              source.id,
+            );
+            const eligibleSwitch =
+              earliestAuthTargetOrdinal !== undefined &&
+              source.providerThreadId !== null &&
+              source.ordinal >
+                (lastPromptOrdinalByProviderThread.get(source.providerThreadId) ?? 0) &&
+              !acceptedDestPromptOrdinals.some((ordinal) => ordinal >= earliestAuthTargetOrdinal);
+            if (!eligibleSameProvider && !eligibleSwitch) continue;
+            attachmentSourceItems.push(item);
+            for (const attachment of item.attachments) {
+              if (seenAttachmentIds.has(attachment.id)) continue;
+              seenAttachmentIds.add(attachment.id);
+              attachments.push(attachment);
+            }
+          }
+          return { handoffs, attachments, attachmentSourceItems, nativeAcceptedItemIds };
         },
       );
       const prepareRecoveryHandoff = Effect.fn("ProviderTurnStartService.prepareRecoveryHandoff")(
@@ -2989,10 +6187,13 @@ export const layer: Layer.Layer<
             type: "provider_resume_fallback",
           });
           const createdAt = yield* DateTime.now;
-          const history = yield* projectionStore.getTurnStartHistory(input.threadId);
+          const history = yield* readFullTurnStartHistory;
+          const stoppedUnsent = yield* readStoppedUnsentInputState;
+          const acceptedResumeCoverage =
+            stoppedUnsent.byRunId.size > 0 ? yield* readAcceptedResumeCoverage : undefined;
           const boundary = contextBoundaryOrdinal({ runs: projection.runs, turnItems: history });
           const from = Math.max(1, boundary);
-          const items = [
+          const rawItems = [
             ...(boundary === 0
               ? yield* ContextHandoffService.readInheritedHandoffItems(
                   projectionStore,
@@ -3010,7 +6211,25 @@ export const layer: Layer.Layer<
                       source.status !== "rolled_back",
                   ),
             ),
-          ];
+          ].filter((item) => {
+            if (isSelectedUnsentResumeItem(item)) return false;
+            if (!stoppedUnsent.isStoppedUnsentAttemptItem(item)) return true;
+            return (
+              item.type === "user_message" &&
+              stoppedUnsent.isStoppedUnsentUserItem(item) &&
+              acceptedResumeCoverage !== undefined &&
+              acceptedResumeCoverage.isAcceptedForHistory(
+                {
+                  threadId: item.threadId,
+                  runId: item.runId,
+                  itemId: item.id,
+                  messageId: item.messageId,
+                },
+                boundary,
+              )
+            );
+          });
+          const items = yield* sanitizeHistoricalUserItems(rawItems);
           const handoff = yield* contextHandoffService.prepareProviderHandoff({
             threadId: projection.thread.id,
             targetRunId: run.id,
@@ -3098,7 +6317,8 @@ export const layer: Layer.Layer<
                 sourceProviderThread,
                 sourceProviderTurns: sourceProjection.providerTurns.filter(
                   (turn) =>
-                    turn.runAttemptId === null || !rolledBackAttemptIds.has(turn.runAttemptId),
+                    !ProviderAdapter.isPromptUnsent(turn) &&
+                    (turn.runAttemptId === null || !rolledBackAttemptIds.has(turn.runAttemptId)),
                 ),
                 targetThreadId: projection.thread.id,
                 modelSelection: run.modelSelection,
@@ -3133,11 +6353,12 @@ export const layer: Layer.Layer<
             };
           }
           const nativeForkFailed = nativeForkFailure !== undefined;
-          const sourceItems = yield* ContextHandoffService.readForkHistoryItems(
+          const rawSourceItems = yield* ContextHandoffService.readForkHistoryItems(
             projectionStore,
             sourceProjection,
             sourceRun,
           );
+          const sourceItems = yield* sanitizeHistoricalUserItems(rawSourceItems);
           const createdAt = yield* DateTime.now;
           const handoff = yield* contextHandoffService.prepareProviderHandoff({
             threadId: projection.thread.id,
@@ -3301,16 +6522,24 @@ export const layer: Layer.Layer<
             ? resumed.success
             : undefined;
         if (resumed._tag === "Success" && rotatedThread === undefined) {
-          const context = handoffContextForThread(resumed.success);
-          context.budget = yield* Effect.cached(context.budget);
+          const stoppedUnsent = yield* readStoppedUnsentInputState;
+          const context = handoffContextForThread(resumed.success, stoppedUnsent);
           resumedHandoffContext = context;
           resumedRetryHandoff = yield* prepareRetryHandoff(context);
+          const probeHandoffs = (yield* reconcileStructuredHandoffsForDelivery(
+            [...handoffs, ...resumedRetryHandoff.handoffs],
+            resumed.success.nativeThreadRef?.nativeId ?? undefined,
+          )).handoffs;
+          const probeBudget = yield* Effect.cached(context.budget(resumedRetryHandoff.attachments));
           const fits = yield* deliverContextHandoffs({
-            handoffs: [...handoffs, ...resumedRetryHandoff.handoffs],
+            handoffs: probeHandoffs,
             providerThread: { ...resumed.success, id: providerThread.id },
-            budget: context.budget,
+            budget: probeBudget,
             deferInline: isCompactionCommandMessage(providerMessage) || goalCommand,
-            alreadyDeliveredItemIds: context.deliveredItemIds,
+            alreadyDeliveredItemIds: new Set([
+              ...context.deliveredItemIds,
+              ...resumedRetryHandoff.nativeAcceptedItemIds,
+            ]),
             canReadThreads,
             persist: () => Effect.void,
           }).pipe(
@@ -3319,18 +6548,23 @@ export const layer: Layer.Layer<
           );
           if (fits) return resumed.success;
           const freshThread = { ...resumed.success, nativeThreadRef: null };
-          const freshContext = handoffContextForThread(freshThread);
+          const freshContext = handoffContextForThread(freshThread, stoppedUnsent);
           const { handoff, replayPrompt } = yield* recoveryHandoff;
+          const freshProbeHandoffs = (yield* reconcileStructuredHandoffsForDelivery(
+            withRecoveryHandoff(handoff),
+            undefined,
+            replayPrompt === undefined ? undefined : handoff.id,
+          )).handoffs;
           const fitsFresh = yield* deliverContextHandoffs({
-            handoffs: withRecoveryHandoff(handoff),
+            handoffs: freshProbeHandoffs,
             providerThread: freshThread,
-            budget: freshContext.budget,
+            budget: freshContext.budget(resumedRetryHandoff.attachments),
             alreadyDeliveredItemIds: freshContext.deliveredItemIds,
             canReadThreads,
             replayOriginalPrompt:
               replayPrompt === undefined
                 ? undefined
-                : { handoffId: handoff.id, text: replayPrompt },
+                : { handoffId: handoff.id, text: replayPrompt.text },
             persist: () => Effect.void,
           }).pipe(
             Effect.as(true),
@@ -3521,7 +6755,9 @@ export const layer: Layer.Layer<
         // of that same message collapses to the bare prompt in withInlineContext,
         // and a new message gets the raw prompt as context, not a summary wrap.
         replayOriginalPrompt =
-          replayPrompt === undefined ? undefined : { handoffId: handoff.id, text: replayPrompt };
+          replayPrompt === undefined
+            ? undefined
+            : { handoffId: handoff.id, itemId: replayPrompt.itemId, text: replayPrompt.text };
         resumeFellBack = true;
         recoveryTurnItem = handoffTurnItem;
         return replacement;
@@ -3531,7 +6767,9 @@ export const layer: Layer.Layer<
         return;
       }
       const now = yield* DateTime.now;
-      const handoffContext = resumedHandoffContext ?? handoffContextForThread(loadedProviderThread);
+      const handoffContext =
+        resumedHandoffContext ??
+        handoffContextForThread(loadedProviderThread, yield* readStoppedUnsentInputState);
       const {
         sameNativeThread,
         handoffUsage,
@@ -3553,7 +6791,7 @@ export const layer: Layer.Layer<
       if (
         isRootUserTurn &&
         !nativeThreadHasTurns &&
-        ![providerMessage.text, teamContext, adaptiveContextNote].some(
+        ![teamContext, adaptiveContextNote].some(
           (part) => part !== undefined && hasHostEnvironmentTag(part),
         )
       ) {
@@ -3563,6 +6801,13 @@ export const layer: Layer.Layer<
             ? undefined
             : `${HOST_ENVIRONMENT_GUIDANCE}\n\n${hostEnvironmentXml}`;
       }
+      let pendingWorkspaceOnlyOrientation:
+        | {
+            readonly note: string;
+            readonly contextInjectionBytes: number;
+            readonly recordTelemetry: () => Effect.Effect<void, unknown>;
+          }
+        | undefined;
       if (
         isRootUserTurn &&
         !nativeThreadHasTurns &&
@@ -3580,9 +6825,68 @@ export const layer: Layer.Layer<
           return;
         }
         if (freshOrientation !== undefined) {
-          adaptiveContextNote = [adaptiveContextNote, freshOrientation]
-            .filter(Boolean)
-            .join("\n\n");
+          if (
+            loadFreshSoloWorkspaceContext !== undefined &&
+            teamContext === undefined &&
+            freshOrientation.isWorkspaceRootOnly
+          ) {
+            pendingWorkspaceOnlyOrientation = freshOrientation;
+          } else {
+            adaptiveContextNote = [adaptiveContextNote, freshOrientation.note]
+              .filter(Boolean)
+              .join("\n\n");
+            if (pendingAdaptiveCommit !== undefined) {
+              pendingContextInjectionBytes += freshOrientation.contextInjectionBytes;
+              pendingPersistScratchpad = true;
+            } else {
+              yield* freshOrientation.recordTelemetry();
+            }
+          }
+        }
+      }
+      if (
+        isRootUserTurn &&
+        !nativeThreadHasTurns &&
+        teamContext === undefined &&
+        loadFreshSoloWorkspaceContext !== undefined &&
+        !(
+          adaptiveContextNote !== undefined &&
+          hasPreinjectedWorkspaceContextTag(adaptiveContextNote)
+        )
+      ) {
+        if (!(yield* isCurrentAttemptInStatus("starting"))) {
+          return;
+        }
+        const usedStateBytes =
+          adaptiveContextNote === undefined ? 0 : utf8ByteLength(adaptiveContextNote) + 2;
+        const soloSelection = yield* loadFreshSoloWorkspaceContext(usedStateBytes);
+        if (!(yield* isCurrentAttemptInStatus("starting"))) {
+          return;
+        }
+        if (soloSelection !== undefined) {
+          teamContext = soloSelection.text;
+          preinjectedLessons = soloSelection.preinjectedLessons;
+          teamContextSimMemory = soloSelection.selectedSimMemory;
+          if (pendingAdaptiveCommit !== undefined && soloSelection.text !== undefined) {
+            pendingContextInjectionBytes += utf8ByteLength(soloSelection.text);
+            if (
+              pendingAdaptiveCommit.hasPersistableState ??
+              pendingAdaptiveCommit.persistScratchpad
+            ) {
+              pendingPersistScratchpad = true;
+            }
+          }
+        }
+      }
+      if (teamContext === undefined && pendingWorkspaceOnlyOrientation !== undefined) {
+        adaptiveContextNote = [adaptiveContextNote, pendingWorkspaceOnlyOrientation.note]
+          .filter(Boolean)
+          .join("\n\n");
+        if (pendingAdaptiveCommit !== undefined) {
+          pendingContextInjectionBytes += pendingWorkspaceOnlyOrientation.contextInjectionBytes;
+          pendingPersistScratchpad = true;
+        } else {
+          yield* pendingWorkspaceOnlyOrientation.recordTelemetry();
         }
       }
       if (manualResume && unsentResumeMessage === undefined && session.resumeTurn === undefined) {
@@ -3600,30 +6904,8 @@ export const layer: Layer.Layer<
         layerService: layerWorkspaceRunState,
         fallbackStateDir: serverConfig.stateDir,
       });
-      let workspaceBoundaryOrdinal = 0;
-      const freshContextRuns = projection.runs.filter(
-        (candidate) => candidate.freshContext === true,
-      );
-      if (freshContextRuns.length > 0) {
-        const missingFreshRunIds = freshContextRuns
-          .filter((candidate) => candidate.id !== run.id)
-          .map((candidate) => candidate.id);
-        const freshRunItems =
-          missingFreshRunIds.length === 0
-            ? projection.turnItems
-            : yield* projectionStore
-                .getThreadRecords(input.threadId, ["turnItems"], {
-                  turnItemTypes: ["user_message"],
-                  turnItemRunIds: missingFreshRunIds,
-                })
-                .pipe(
-                  Effect.map((records) => [...projection.turnItems, ...records.turnItems]),
-                  Effect.catchCause(() => Effect.succeed(projection.turnItems)),
-                );
-        workspaceBoundaryOrdinal = contextBoundaryOrdinal({
-          runs: projection.runs,
-          turnItems: freshRunItems,
-        });
+      const { boundaryOrdinal: workspaceBoundaryOrdinal } = yield* readFreshBoundaryState;
+      if (workspaceBoundaryOrdinal > 0) {
         workspaceRunState.syncThreadContextBoundary(projection.thread.id, workspaceBoundaryOrdinal);
       }
       if (
@@ -3723,14 +7005,27 @@ export const layer: Layer.Layer<
         status: "running",
         startedAt: runningRunStartedAt,
       };
+      const isDeferredControlTurn = isCompactionCommandMessage(providerMessage) || goalCommand;
+      const isPromptlessResumeAttempt =
+        isPromptlessNativeResume &&
+        session.resumeTurn !== undefined &&
+        retryHandoff.attachments.length === 0 &&
+        buildPromptNote() === "" &&
+        sideChatHandoff === undefined &&
+        ((effectiveHandoffs.length === 0 && retryHandoff.handoffs.length === 0) ||
+          session.injectHistory !== undefined);
+      const retryAttachmentPolicy: OrchestrationV2RunAttemptRetryAttachmentPolicy =
+        isDeferredControlTurn || isPromptlessResumeAttempt ? "deferred" : "per_item";
       const runningAttempt: OrchestrationV2RunAttempt = {
         ...attempt,
         ...(runningProviderThread.nativeThreadRef?.nativeId == null
           ? {}
           : { nativeThreadId: runningProviderThread.nativeThreadRef.nativeId }),
+        retryAttachmentPolicy,
         status: "running",
         startedAt: now,
       };
+      let currentRunningAttempt: OrchestrationV2RunAttempt = runningAttempt;
       const runningRootNode: OrchestrationV2ExecutionNode = {
         ...rootNode,
         status: "running",
@@ -3878,14 +7173,276 @@ export const layer: Layer.Layer<
           : [];
       const hasPendingSimMemorySelection =
         teamContextSimMemory.length > 0 || delegatedSimMemory.length > 0;
+      let adaptiveCommitted = false;
+      const commitAdaptiveStateOnce = Effect.fn("ProviderTurnStartService.commitAdaptiveStateOnce")(
+        function* () {
+          if (pendingAdaptiveCommit === undefined || adaptiveCommitted) return;
+          adaptiveCommitted = true;
+          const pending = pendingAdaptiveCommit;
+          setThreadAdaptiveState(pending.scopeKey, {
+            decision: pending.decision,
+            lastTransitionTurnCount: pending.lastTransitionTurnCount,
+            consecutiveCalmTurns: pending.consecutiveCalmTurns,
+          });
+          if (pending.startTelemetryScope) {
+            yield* pending.telemetryMonitor.startScope(pending.scopeKey, {
+              mode: pending.decision.resolvedMode,
+              usageSaver: pending.usageSaverSettings,
+            });
+          }
+          const postInjectionRawTelemetry =
+            pendingContextInjectionBytes > 0
+              ? yield* pending.telemetryMonitor.recordContextInjection({
+                  scopeKey: pending.scopeKey,
+                  bytes: pendingContextInjectionBytes,
+                })
+              : undefined;
+          const latestRawTelemetry =
+            postInjectionRawTelemetry ??
+            (yield* pending.telemetryMonitor.getSnapshot(pending.scopeKey));
+          const latestRecoveryCount = Math.max(
+            pending.rawTelemetry.recoveryCount,
+            latestRawTelemetry.recoveryCount,
+          );
+          const shouldPersistScratchpad =
+            pendingPersistScratchpad ||
+            ((pending.hasPersistableState ?? pending.persistScratchpad) &&
+              latestRecoveryCount > (pending.existingPersistedTelemetry?.recoveryCount ?? 0));
+          if (shouldPersistScratchpad) {
+            const teamScope = yield* teamScratchpadScope(pending.teamThreadId);
+            const reportingBase: ExecutionTelemetrySnapshot = {
+              ...pending.rawTelemetry,
+              recoveryCount: latestRecoveryCount,
+              ...(postInjectionRawTelemetry !== undefined
+                ? { contextInjectionBytes: postInjectionRawTelemetry.contextInjectionBytes }
+                : {}),
+            };
+            yield* recordAdaptiveStateToScratchpadStore(teamScope, {
+              adaptiveDecision: pending.decision,
+              ...(pending.modeTransition !== undefined
+                ? { modeTransition: pending.modeTransition }
+                : {}),
+              resolveTelemetry: Effect.fn(
+                "ProviderTurnStartService.resolveAdaptiveCommitTelemetry",
+              )(function* (persistedTelemetry) {
+                const pendingDeltas = yield* pending.counterObservation.readPendingDeltas();
+                const telemetry = mergeTelemetrySnapshotsWithDeltas(
+                  reportingBase,
+                  persistedTelemetry ?? pending.existingPersistedTelemetry,
+                  pendingDeltas,
+                );
+                return {
+                  telemetry,
+                  onPublished: () => pending.counterObservation.acknowledge(),
+                };
+              }),
+            });
+          } else {
+            yield* pending.counterObservation.acknowledge();
+          }
+        },
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+        Effect.provideService(ServerConfig.ServerConfig, serverConfig),
+        Effect.provideService(ProviderAdapter.ProviderPromptDelivery, undefined),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Failed to commit accepted adaptive state", {
+            runId: run.id,
+            cause,
+          }),
+        ),
+      );
+      const makePromptDeliveryReceipt = (handlers: {
+        readonly onAccepted: () => Effect.Effect<void>;
+        readonly onUnsent?: () => Effect.Effect<void>;
+        readonly outerSettle?: ProviderAdapter.ProviderPromptDeliverySettle | undefined;
+      }) => {
+        let claimed = false;
+        let settled = false;
+        const settleOnce = (
+          outcome: ProviderAdapter.ProviderPromptDeliveryOutcome,
+        ): Effect.Effect<void> =>
+          Effect.suspend(() => {
+            if (settled) return Effect.void;
+            settled = true;
+            const forwardOuter = handlers.outerSettle?.(outcome) ?? Effect.void;
+            if (outcome === "accepted") {
+              return forwardOuter.pipe(
+                Effect.andThen(handlers.onAccepted()),
+                Effect.provideService(ProviderAdapter.ProviderPromptDelivery, undefined),
+              );
+            }
+            if (outcome === "unsent") {
+              return forwardOuter.pipe(
+                Effect.andThen(handlers.onUnsent?.() ?? Effect.void),
+                Effect.provideService(ProviderAdapter.ProviderPromptDelivery, undefined),
+              );
+            }
+            return forwardOuter.pipe(
+              Effect.provideService(ProviderAdapter.ProviderPromptDelivery, undefined),
+            );
+          });
+        const receipt: ProviderAdapter.ProviderPromptDeliveryReceipt = {
+          claim: () => {
+            if (claimed) return () => Effect.void;
+            claimed = true;
+            return settleOnce;
+          },
+        };
+        return {
+          receipt,
+          isClaimed: () => claimed,
+          settleUnclaimedSuccess: () =>
+            Effect.suspend(() => (claimed ? Effect.void : settleOnce("accepted"))),
+          settleUnclaimedRefusal: () =>
+            Effect.suspend(() => (claimed ? Effect.void : settleOnce("unsent"))),
+        };
+      };
       const startWithHandoffs = Effect.fn("ProviderTurnStartService.startWithHandoffs")(
         function* (turnInput: Parameters<typeof session.startTurn>[0], compact = false) {
+          const hasFreshWorkspaceContext =
+            teamContext !== undefined && hasPreinjectedWorkspaceContextTag(teamContext);
+          const hasFreshTeamState =
+            (adaptiveContextNote !== undefined &&
+              hasPreinjectedTeamStateTag(adaptiveContextNote)) ||
+            (teamContext !== undefined && hasPreinjectedTeamStateTag(teamContext));
+          const currentBoundRoot =
+            adaptiveBoundWorkspaceRoot ??
+            boundRunWorkspaceRoot(projection.runs) ??
+            projection.thread.worktreePath ??
+            resolvedRuntimePolicy.cwd ??
+            undefined;
+          const rawDeliveryHandoffs = [...effectiveHandoffs, ...retryHandoff.handoffs];
+          const structuredReconciled = yield* reconcileStructuredHandoffsForDelivery(
+            rawDeliveryHandoffs,
+            runningProviderThread.nativeThreadRef?.nativeId ?? undefined,
+            replayOriginalPrompt?.handoffId,
+          );
+          const originalSummaryById = new Map<OrchestrationV2ContextHandoff["id"], string>();
+          // Reconcile transient delivery copies so structured history, legacy summaries,
+          // verbatim replay, and durable persisted fields stay untouched.
+          const deliveryHandoffs = structuredReconciled.handoffs.map((handoff) => {
+            if (
+              handoff.history !== undefined ||
+              handoff.id === replayOriginalPrompt?.handoffId ||
+              handoff.summaryText.length === 0
+            ) {
+              return handoff;
+            }
+            const reconciledSummary = reconcileLegacyHandoffSummary({
+              summaryText: handoff.summaryText,
+              hasFreshHostEnvironment: hostEnvironmentNote !== undefined,
+              hasFreshWorkspaceContext,
+              hasFreshTeamState,
+              boundWorkspaceRoot: currentBoundRoot,
+              adaptiveInstructionOptions,
+              isSoloWorkspaceRoute,
+            });
+            if (reconciledSummary === handoff.summaryText) {
+              return handoff;
+            }
+            originalSummaryById.set(handoff.id, handoff.summaryText);
+            return { ...handoff, summaryText: reconciledSummary };
+          });
+          const injectedExcludedResumeHandoffs = new Map<
+            OrchestrationV2ContextHandoff["id"],
+            {
+              readonly handoff: OrchestrationV2ContextHandoff;
+              readonly excludedResumeItemIds: ReadonlyArray<OrchestrationV2TurnItem["id"]>;
+            }
+          >();
+          const persistReconciledHandoff = Effect.fn(
+            "ProviderTurnStartService.persistReconciledHandoff",
+          )(function* (handoff: OrchestrationV2ContextHandoff) {
+            const originalSummaryText = originalSummaryById.get(handoff.id);
+            const originalHistory = structuredReconciled.originalHistoryById.get(handoff.id);
+            const excludedResumeItemIds = structuredReconciled.excludedResumeItemIdsByHandoffId.get(
+              handoff.id,
+            );
+            const excludedStoppedItemIds =
+              structuredReconciled.excludedStoppedItemIdsByHandoffId.get(handoff.id);
+            // Native injection settles before prompt acceptance; credit withheld resume items
+            // only on inline delivery (post-acceptance) or in recordAcceptedDelivery below.
+            // Stopped unsent items are always recorded as omitted so they never resurface.
+            const withResumeDelivery =
+              handoff.delivery !== undefined &&
+              handoff.delivery.status === "inline" &&
+              excludedResumeItemIds !== undefined &&
+              excludedResumeItemIds.length > 0
+                ? {
+                    ...handoff.delivery,
+                    itemIds: Array.from(
+                      new Set([...handoff.delivery.itemIds, ...excludedResumeItemIds]),
+                    ),
+                  }
+                : handoff.delivery;
+            const delivery =
+              withResumeDelivery !== undefined &&
+              excludedStoppedItemIds !== undefined &&
+              excludedStoppedItemIds.length > 0
+                ? {
+                    ...withResumeDelivery,
+                    omittedItemIds: Array.from(
+                      new Set([
+                        ...(withResumeDelivery.omittedItemIds ?? []),
+                        ...excludedStoppedItemIds,
+                      ]),
+                    ),
+                  }
+                : withResumeDelivery;
+            const activeReplay = replayOriginalPrompt;
+            const replayConstrainedDelivery =
+              activeReplay !== undefined &&
+              handoff.id === activeReplay.handoffId &&
+              delivery !== undefined
+                ? (() => {
+                    const sourceMessages = (originalHistory ?? handoff.history)?.messages ?? [];
+                    const replayedIds = sourceMessages.some(
+                      (candidate) => candidate.itemId === activeReplay.itemId,
+                    )
+                      ? [activeReplay.itemId]
+                      : [];
+                    const omittedReplayIds = sourceMessages
+                      .filter((candidate) => candidate.itemId !== activeReplay.itemId)
+                      .map((candidate) => candidate.itemId);
+                    return {
+                      ...delivery,
+                      itemIds: replayedIds,
+                      omittedItemIds: Array.from(
+                        new Set([...(delivery.omittedItemIds ?? []), ...omittedReplayIds]),
+                      ),
+                    };
+                  })()
+                : delivery;
+            const payload: OrchestrationV2ContextHandoff = {
+              ...handoff,
+              ...(originalSummaryText === undefined ? {} : { summaryText: originalSummaryText }),
+              ...(originalHistory === undefined ? {} : { history: originalHistory }),
+              ...(replayConstrainedDelivery === undefined
+                ? {}
+                : { delivery: replayConstrainedDelivery }),
+            };
+            if (
+              replayConstrainedDelivery?.status === "injected" &&
+              excludedResumeItemIds !== undefined &&
+              excludedResumeItemIds.length > 0
+            ) {
+              injectedExcludedResumeHandoffs.set(handoff.id, {
+                handoff: payload,
+                excludedResumeItemIds,
+              });
+            }
+            return yield* persistHandoff(payload);
+          });
           const delivery = yield* deliverContextHandoffs({
-            handoffs: [...effectiveHandoffs, ...retryHandoff.handoffs],
+            handoffs: deliveryHandoffs,
             deferInline: compact || goalCommand,
             providerThread: runningProviderThread,
-            budget,
-            alreadyDeliveredItemIds: deliveredItemIds,
+            budget: budget(compact || goalCommand ? [] : retryHandoff.attachments),
+            alreadyDeliveredItemIds: new Set([
+              ...deliveredItemIds,
+              ...retryHandoff.nativeAcceptedItemIds,
+            ]),
             canReadThreads,
             replayOriginalPrompt,
             ...(session.injectHistory === undefined
@@ -3897,11 +7454,11 @@ export const layer: Layer.Layer<
                       ...history,
                     }),
                 }),
-            persist: persistHandoff,
+            persist: persistReconciledHandoff,
           });
           if (!(yield* isCurrentAttemptInStatus("running"))) return;
           const pendingPreinjectedLessons =
-            preinjectedLessons === undefined
+            !isSoloWorkspaceRoute && preinjectedLessons === undefined
               ? yield* provideLessonSeedStorage(
                   readPendingPreinjectedLessonSeed(projection.thread.id, run.id),
                 )
@@ -3914,24 +7471,7 @@ export const layer: Layer.Layer<
               ? ""
               : sideChatHandoff.summaryText;
           const inlineDeliveryContext = delivery.context === userText ? "" : delivery.context;
-          const basePromptNote = buildPromptNote();
-          const deliveredWorkspaceContext =
-            teamContext !== undefined && hasPreinjectedWorkspaceContextTag(inlineDeliveryContext);
-          const deliveredHostEnvironment =
-            hostEnvironmentNote !== undefined && hasHostEnvironmentTag(inlineDeliveryContext);
-          const effectivePromptNote =
-            deliveredWorkspaceContext || deliveredHostEnvironment
-              ? [
-                  restartNote,
-                  modelSwitchNote,
-                  deliveredHostEnvironment ? undefined : hostEnvironmentNote,
-                  deliveredWorkspaceContext ? undefined : teamContext,
-                  adaptiveContextNote,
-                  compactionLedgerNote,
-                ]
-                  .filter(Boolean)
-                  .join("\n\n")
-              : basePromptNote;
+          const effectivePromptNote = buildPromptNote();
           const hasPreinjectedInPrompt =
             hasPreinjectedWorkspaceContextTag(effectivePromptNote) ||
             hasPreinjectedWorkspaceContextTag(inlineDeliveryContext) ||
@@ -3974,6 +7514,35 @@ export const layer: Layer.Layer<
               : effectiveUserText;
           const text = goalCommand ? userText : withInlineContext(context, requestText);
           const resumeTurn = turnInput.resume && !prompted ? session.resumeTurn : undefined;
+          const actualRetryAttachmentPolicy: OrchestrationV2RunAttemptRetryAttachmentPolicy =
+            compact || goalCommand || resumeTurn !== undefined ? "deferred" : "per_item";
+          if (actualRetryAttachmentPolicy !== currentRunningAttempt.retryAttachmentPolicy) {
+            const updatedAttempt: OrchestrationV2RunAttempt = {
+              ...currentRunningAttempt,
+              retryAttachmentPolicy: actualRetryAttachmentPolicy,
+            };
+            const policyUpdatedAt = yield* DateTime.now;
+            const policyWrite = yield* eventSink.writeIfRunCurrent({
+              threadId: projection.thread.id,
+              runId: run.id,
+              activeAttemptId: attempt.id,
+              expectedStatus: "running",
+              events: [
+                {
+                  id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+                  type: "run-attempt.updated",
+                  threadId: projection.thread.id,
+                  runId: run.id,
+                  nodeId: rootNode.id,
+                  providerInstanceId: run.providerInstanceId,
+                  occurredAt: policyUpdatedAt,
+                  payload: updatedAttempt,
+                },
+              ],
+            });
+            if (!policyWrite.committed) return;
+            currentRunningAttempt = updatedAttempt;
+          }
           const operation =
             resumeTurn !== undefined
               ? resumeTurn({ ...resumeInput, messageId: resumeMessage.messageId })
@@ -3990,143 +7559,276 @@ export const layer: Layer.Layer<
                     ? {}
                     : { inlineContextLength: text.length - effectiveUserText.length }),
                 });
-          yield* operation.pipe(
-            // Clear pending handoff markers for refused prompts so the next turn retains the native session.
-            Effect.tapError((error) =>
-              Effect.gen(function* () {
-                if (!refusedBeforePrompt(error)) return;
-                yield* delivery.unsent.pipe(
-                  Effect.catchCause(() =>
-                    Effect.logWarning("Failed to restore unsent context handoffs", {
-                      runId: run.id,
+          const isContinuationTurn =
+            turnInput.message.createdBy === "agent" &&
+            turnInput.message.creationSource === "provider";
+          const isOrdinaryPrompt =
+            !compact &&
+            !goalCommand &&
+            resumeTurn === undefined &&
+            !(turnInput.resume && !prompted) &&
+            !isContinuationTurn;
+          const recordAcceptedDelivery = Effect.fn(
+            "ProviderTurnStartService.recordAcceptedHandoffDelivery",
+          )(
+            function* () {
+              yield* commitAdaptiveStateOnce();
+              if (!compact && !goalCommand && resumeTurn === undefined) {
+                let deliveredPreinjectedLessons = isSoloWorkspaceRoute
+                  ? preinjectedLessons !== undefined &&
+                    teamContext !== undefined &&
+                    teamContext.includes(preinjectedLessons.block) &&
+                    context.includes(preinjectedLessons.block)
+                    ? preinjectedLessons
+                    : undefined
+                  : effectivePreinjectedLessons !== undefined &&
+                      text.includes(effectivePreinjectedLessons.block)
+                    ? effectivePreinjectedLessons
+                    : undefined;
+                if (
+                  !isSoloWorkspaceRoute &&
+                  deliveredPreinjectedLessons === undefined &&
+                  hasPreinjectedWorkspaceContextTag(text)
+                ) {
+                  const promptTask = firstUserMessage?.text ?? providerMessage.text;
+                  const inferredPromptRole = normalizeDelegatedRole(
+                    delegatedRoleFromPrompt(promptTask),
+                  )?.toLowerCase();
+                  const reconstructedRole = isSoloWorkspaceRoute
+                    ? undefined
+                    : isLessonRole(inferredPromptRole)
+                      ? inferredPromptRole
+                      : hasAgentTeamLeadPreamble(promptTask)
+                        ? "orchestrator"
+                        : undefined;
+                  const binding =
+                    earliestWorkspacePreparedRun(projection.runs)?.lessonRootBinding ??
+                    run.lessonRootBinding;
+                  const authorizedBinding =
+                    binding?.projectId === projection.thread.projectId ? binding : undefined;
+                  deliveredPreinjectedLessons = yield* provideSimContextEnv(
+                    provideLessonSeedStorage(
+                      reconstructPreinjectedLessonsFromPrompt({
+                        deliveredPrompt: text,
+                        lessonRootBinding: authorizedBinding,
+                        role: reconstructedRole,
+                      }),
+                    ),
+                  );
+                }
+                if (
+                  deliveredPreinjectedLessons !== undefined &&
+                  (yield* isCurrentAttemptInStatus("running").pipe(
+                    Effect.orElseSucceed(() => false),
+                  ))
+                ) {
+                  workspaceRunState.seedPreinjectedLessonRead({
+                    ...deliveredPreinjectedLessons,
+                    threadId: projection.thread.id,
+                    sessionKey: `provider-thread:${providerThread.id}`,
+                  });
+                  if (pendingPreinjectedLessons === deliveredPreinjectedLessons) {
+                    yield* provideLessonSeedStorage(
+                      consumePersistedPendingPreinjectedLessonSeed(
+                        projection.thread.id,
+                        run.id,
+                        pendingPreinjectedLessons,
+                      ),
+                    );
+                  }
+                }
+              }
+              const acceptedSimMemoryRefs =
+                compact || goalCommand || resumeTurn !== undefined
+                  ? []
+                  : teamContextSimMemory.length > 0
+                    ? teamContextSimMemory
+                    : delegatedSimMemory.length > 0 &&
+                        (hasPreinjectedWorkspaceContextTag(effectiveUserText) ||
+                          hasPreinjectedWorkspaceContextTag(reconciledDeliveryContext))
+                      ? delegatedSimMemory
+                      : [];
+              if (Option.isSome(layerSimMemory) && acceptedSimMemoryRefs.length > 0) {
+                const simMemory = layerSimMemory.value;
+                const simRun: SimMemoryService.SimRunRef = {
+                  threadId: projection.thread.id,
+                  runId: run.id,
+                  model: run.modelSelection.model,
+                  providerInstanceId: run.providerInstanceId,
+                };
+                yield* Effect.gen(function* () {
+                  if (!(yield* isCurrentAttemptInStatus("running"))) return;
+                  yield* simMemory
+                    .recordInjection(
+                      simRun,
+                      acceptedSimMemoryRefs.map((ref) => ref.recordId),
+                    )
+                    .pipe(
+                      Effect.provideService(SimMemoryService.SimMemoryAcceptedSelection, {
+                        run: simRun,
+                        records: acceptedSimMemoryRefs,
+                      }),
+                    );
+                }).pipe(
+                  Effect.catchCause((cause) =>
+                    Effect.logWarning("Failed to record accepted SIM memory injections", {
+                      threadId: simRun.threadId,
+                      runId: simRun.runId,
+                      model: simRun.model,
+                      cause,
                     }),
-                  ),
-                );
-              }),
-            ),
-          );
-          if (!compact && !goalCommand && resumeTurn === undefined) {
-            let deliveredPreinjectedLessons =
-              effectivePreinjectedLessons !== undefined &&
-              text.includes(effectivePreinjectedLessons.block)
-                ? effectivePreinjectedLessons
-                : undefined;
-            if (
-              deliveredPreinjectedLessons === undefined &&
-              hasPreinjectedWorkspaceContextTag(text)
-            ) {
-              const promptTask = firstUserMessage?.text ?? providerMessage.text;
-              const inferredPromptRole = normalizeDelegatedRole(
-                delegatedRoleFromPrompt(promptTask),
-              )?.toLowerCase();
-              const reconstructedRole = isLessonRole(inferredPromptRole)
-                ? inferredPromptRole
-                : hasAgentTeamLeadPreamble(promptTask)
-                  ? "orchestrator"
-                  : undefined;
-              const binding =
-                earliestWorkspacePreparedRun(projection.runs)?.lessonRootBinding ??
-                run.lessonRootBinding;
-              const authorizedBinding =
-                binding?.projectId === projection.thread.projectId ? binding : undefined;
-              deliveredPreinjectedLessons = yield* provideSimContextEnv(
-                provideLessonSeedStorage(
-                  reconstructPreinjectedLessonsFromPrompt({
-                    deliveredPrompt: text,
-                    lessonRootBinding: authorizedBinding,
-                    role: reconstructedRole,
-                  }),
-                ),
-              );
-            }
-            if (
-              deliveredPreinjectedLessons !== undefined &&
-              (yield* isCurrentAttemptInStatus("running").pipe(Effect.orElseSucceed(() => false)))
-            ) {
-              workspaceRunState.seedPreinjectedLessonRead({
-                ...deliveredPreinjectedLessons,
-                threadId: projection.thread.id,
-                sessionKey: `provider-thread:${providerThread.id}`,
-              });
-              if (pendingPreinjectedLessons === deliveredPreinjectedLessons) {
-                yield* provideLessonSeedStorage(
-                  consumePersistedPendingPreinjectedLessonSeed(
-                    projection.thread.id,
-                    run.id,
-                    pendingPreinjectedLessons,
                   ),
                 );
               }
-            }
-          }
-          const acceptedSimMemoryRefs =
-            compact || goalCommand || resumeTurn !== undefined
-              ? []
-              : teamContextSimMemory.length > 0 && !deliveredWorkspaceContext
-                ? teamContextSimMemory
-                : delegatedSimMemory.length > 0 &&
-                    (hasPreinjectedWorkspaceContextTag(effectiveUserText) ||
-                      hasPreinjectedWorkspaceContextTag(reconciledDeliveryContext))
-                  ? delegatedSimMemory
-                  : [];
-          if (Option.isSome(layerSimMemory) && acceptedSimMemoryRefs.length > 0) {
-            const simMemory = layerSimMemory.value;
-            const simRun: SimMemoryService.SimRunRef = {
-              threadId: projection.thread.id,
-              runId: run.id,
-              model: run.modelSelection.model,
-              providerInstanceId: run.providerInstanceId,
-            };
-            yield* Effect.gen(function* () {
-              if (!(yield* isCurrentAttemptInStatus("running"))) return;
-              yield* simMemory
-                .recordInjection(
-                  simRun,
-                  acceptedSimMemoryRefs.map((ref) => ref.recordId),
-                )
-                .pipe(
-                  Effect.provideService(SimMemoryService.SimMemoryAcceptedSelection, {
-                    run: simRun,
-                    records: acceptedSimMemoryRefs,
-                  }),
-                );
-            }).pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning("Failed to record accepted SIM memory injections", {
-                  threadId: simRun.threadId,
-                  runId: simRun.runId,
-                  model: simRun.model,
-                  cause,
+              // After provider acceptance, failed delivery bookkeeping must not stop live ingestion.
+              const nativeThreadId = runningProviderThread.nativeThreadRef?.nativeId;
+              const acceptedAttachmentSourceItems =
+                compact || goalCommand || resumeTurn !== undefined
+                  ? []
+                  : retryHandoff.attachmentSourceItems;
+              yield* Effect.forEach(
+                [
+                  delivery.delivered,
+                  ...Array.from(injectedExcludedResumeHandoffs.values()).map(
+                    ({ handoff, excludedResumeItemIds }) =>
+                      persistHandoff({
+                        ...handoff,
+                        delivery: {
+                          ...handoff.delivery!,
+                          itemIds: Array.from(
+                            new Set([...handoff.delivery!.itemIds, ...excludedResumeItemIds]),
+                          ),
+                        },
+                      }),
+                  ),
+                  ...(acceptedAttachmentSourceItems.length === 0
+                    ? []
+                    : [
+                        Effect.gen(function* () {
+                          const acceptedAt = yield* DateTime.now;
+                          const receiptEvents = yield* Effect.forEach(
+                            acceptedAttachmentSourceItems,
+                            (sourceItem) =>
+                              Effect.map(
+                                idAllocator.allocate.event({ threadId: projection.thread.id }),
+                                (id) => ({
+                                  id,
+                                  type: "turn-item.updated" as const,
+                                  threadId: projection.thread.id,
+                                  ...(sourceItem.runId === null ? {} : { runId: sourceItem.runId }),
+                                  ...(sourceItem.nodeId === null
+                                    ? {}
+                                    : { nodeId: sourceItem.nodeId }),
+                                  providerInstanceId: run.providerInstanceId,
+                                  occurredAt: acceptedAt,
+                                  payload: {
+                                    ...sourceItem,
+                                    retryAttachmentsAcceptedByAttemptId: attempt.id,
+                                  },
+                                }),
+                              ),
+                          );
+                          yield* eventSink.write({ events: receiptEvents });
+                        }),
+                      ]),
+                  ...(nativeThreadId == null
+                    ? []
+                    : structuredReconciled.supersededResumeOnlyHandoffs.map((handoff) =>
+                        persistHandoff({
+                          ...handoff,
+                          delivery: {
+                            nativeThreadId,
+                            status: "inline" as const,
+                            itemIds: (handoff.history?.messages ?? []).map((msg) => msg.itemId),
+                            ...(handoff.history?.omittedItemIds !== undefined &&
+                            handoff.history.omittedItemIds.length > 0
+                              ? { omittedItemIds: handoff.history.omittedItemIds }
+                              : {}),
+                          },
+                        }),
+                      )),
+                  ...(nativeThreadId == null
+                    ? []
+                    : structuredReconciled.supersededStoppedOnlyHandoffs.map((handoff) =>
+                        persistHandoff({
+                          ...handoff,
+                          delivery: {
+                            nativeThreadId,
+                            status: "inline" as const,
+                            itemIds: [],
+                            omittedItemIds: Array.from(
+                              new Set([
+                                ...(handoff.history?.omittedItemIds ?? []),
+                                ...(handoff.history?.messages ?? []).map((msg) => msg.itemId),
+                              ]),
+                            ),
+                          },
+                        }),
+                      )),
+                  ...(sideChatContext === "" ||
+                  sideChatHandoff === undefined ||
+                  nativeThreadId == null
+                    ? []
+                    : [
+                        persistHandoff({
+                          ...sideChatHandoff,
+                          toProviderThreadId: runningProviderThread.id,
+                          delivery: { nativeThreadId, status: "inline" as const, itemIds: [] },
+                        }),
+                      ]),
+                ],
+                (record) =>
+                  record.pipe(
+                    Effect.catchCause(() =>
+                      Effect.logWarning("Failed to record accepted context handoff delivery", {
+                        runId: run.id,
+                        deliveryStatus: "pending",
+                      }),
+                    ),
+                  ),
+                { discard: true },
+              );
+            },
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+            Effect.provideService(ServerConfig.ServerConfig, serverConfig),
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to record accepted prompt delivery bookkeeping", {
+                runId: run.id,
+                cause,
+              }),
+            ),
+          );
+          const recordUnsentDelivery = () =>
+            delivery.unsent.pipe(
+              Effect.catchCause(() =>
+                Effect.logWarning("Failed to restore unsent context handoffs", {
+                  runId: run.id,
                 }),
               ),
             );
-          }
-          // After provider acceptance, failed delivery bookkeeping must not stop live ingestion.
-          const nativeThreadId = runningProviderThread.nativeThreadRef?.nativeId;
-          yield* Effect.forEach(
-            [
-              delivery.delivered,
-              ...(sideChatContext === "" || sideChatHandoff === undefined || nativeThreadId == null
-                ? []
-                : [
-                    persistHandoff({
-                      ...sideChatHandoff,
-                      toProviderThreadId: runningProviderThread.id,
-                      delivery: { nativeThreadId, status: "inline" as const, itemIds: [] },
-                    }),
-                  ]),
-            ],
-            (record) =>
-              record.pipe(
-                Effect.catchCause(() =>
-                  Effect.logWarning("Failed to record accepted context handoff delivery", {
-                    runId: run.id,
-                    deliveryStatus: "pending",
-                  }),
-                ),
-              ),
-            { discard: true },
+          const outerDelivery = isOrdinaryPrompt
+            ? yield* ProviderAdapter.ProviderPromptDelivery
+            : undefined;
+          const deliveryReceipt = makePromptDeliveryReceipt({
+            onAccepted: recordAcceptedDelivery,
+            onUnsent: recordUnsentDelivery,
+            outerSettle: outerDelivery?.claim(),
+          });
+          yield* operation.pipe(
+            Effect.provideService(
+              ProviderAdapter.ProviderPromptDelivery,
+              isOrdinaryPrompt ? deliveryReceipt.receipt : undefined,
+            ),
+            // Clear pending handoff markers for unclaimed refused prompts so the next turn retains the native session.
+            Effect.tapError((error) =>
+              Effect.gen(function* () {
+                if (deliveryReceipt.isClaimed() || !refusedBeforePrompt(error)) return;
+                yield* deliveryReceipt.settleUnclaimedRefusal();
+              }),
+            ),
           );
+          yield* deliveryReceipt.settleUnclaimedSuccess();
         },
         Effect.mapError((cause) =>
           cause._tag === "ProviderAdapterTurnStartError"
@@ -4143,7 +7845,7 @@ export const layer: Layer.Layer<
       const promptNote = buildPromptNote();
       const hasPreinjectedInDirectPrompt =
         hasPreinjectedWorkspaceContextTag(promptNote) ||
-        hasPreinjectedWorkspaceContextTag(userText);
+        (!isSoloWorkspaceRoute && hasPreinjectedWorkspaceContextTag(userText));
       const needsDelegatedPreambleReconcile =
         !goalCommand &&
         !isCompactionCommandMessage(providerMessage) &&
@@ -4152,10 +7854,41 @@ export const layer: Layer.Layer<
         reconcilePreinjectedStandingPreamble(userText, {
           hasPreinjectedContext: hasPreinjectedInDirectPrompt,
         }) !== userText;
-      const deliverySession =
+      const startDirectWithAdaptiveCommit = Effect.fn(
+        "ProviderTurnStartService.startDirectWithAdaptiveCommit",
+      )(function* (turnInput: Parameters<typeof session.startTurn>[0], compact = false) {
+        const { message: resumeMessage, resume: _resumeIntent, ...resumeInput } = turnInput;
+        const isContinuationTurn =
+          turnInput.message.createdBy === "agent" &&
+          turnInput.message.creationSource === "provider";
+        const isOrdinaryPrompt =
+          !compact && !goalCommand && !turnInput.resume && !isContinuationTurn;
+        const outerDelivery = isOrdinaryPrompt
+          ? yield* ProviderAdapter.ProviderPromptDelivery
+          : undefined;
+        const deliveryReceipt = makePromptDeliveryReceipt({
+          onAccepted: commitAdaptiveStateOnce,
+          outerSettle: outerDelivery?.claim(),
+        });
+        const operation =
+          turnInput.resume && session.resumeTurn !== undefined
+            ? session.resumeTurn({ ...resumeInput, messageId: resumeMessage.messageId })
+            : compact && session.compactThread !== undefined
+              ? session.compactThread(turnInput)
+              : session.startTurn(turnInput);
+        yield* operation.pipe(
+          Effect.provideService(
+            ProviderAdapter.ProviderPromptDelivery,
+            isOrdinaryPrompt ? deliveryReceipt.receipt : undefined,
+          ),
+        );
+        yield* deliveryReceipt.settleUnclaimedSuccess();
+      });
+      const needsHandoffDelivery = !(
         effectiveHandoffs.length === 0 &&
         retryHandoff.handoffs.length === 0 &&
         retryHandoff.attachments.length === 0 &&
+        retryHandoff.attachmentSourceItems.length === 0 &&
         sideChatHandoff === undefined &&
         promptNote === "" &&
         !noteContinuation &&
@@ -4163,11 +7896,16 @@ export const layer: Layer.Layer<
         preinjectedLessons === undefined &&
         !hasPreinjectedInDirectPrompt &&
         !needsDelegatedPreambleReconcile &&
-        (yield* provideLessonSeedStorage(
-          readPendingPreinjectedLessonSeed(projection.thread.id, run.id),
-        )) === undefined
-          ? session
-          : makeDeliverySession(session, startWithHandoffs);
+        (isSoloWorkspaceRoute ||
+          (yield* provideLessonSeedStorage(
+            readPendingPreinjectedLessonSeed(projection.thread.id, run.id),
+          )) === undefined)
+      );
+      const deliverySession = needsHandoffDelivery
+        ? makeDeliverySession(session, startWithHandoffs)
+        : pendingAdaptiveCommit !== undefined
+          ? makeDeliverySession(session, startDirectWithAdaptiveCommit)
+          : session;
       const providerTurn = runExecution
         .startRootRun({
           commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
@@ -4178,7 +7916,8 @@ export const layer: Layer.Layer<
           rootNode: runningRootNode,
           checkpointScope,
           providerThread: runningProviderThread,
-          attempt: runningAttempt,
+          attempt: currentRunningAttempt,
+          getAttempt: () => currentRunningAttempt,
           attemptId: attempt.id,
           baseline,
           loadInheritedBackgroundTurnItems: runControls.loadInheritedBackgroundTurnItems,
@@ -4196,6 +7935,7 @@ export const layer: Layer.Layer<
                 .map((turn) => turn.ordinal),
             ) + 1,
           resume: manualResume && unsentResumeMessage === undefined,
+          allowPromptedResumeFallback: needsHandoffDelivery,
           nativeThreadHasTurns,
           shouldStartProviderTurn: runControls.shouldStartProviderTurn,
           shouldFinalizeRun: runControls.shouldFinalizeRun,

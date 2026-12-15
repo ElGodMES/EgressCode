@@ -10,6 +10,10 @@ import {
   type ThreadPullRequestLink,
 } from "@egresscode/contracts";
 import { resolveSelectableModel, type SelectableModelOption } from "@egresscode/shared/model";
+import {
+  canAutomaticallySelectProvider,
+  isExplicitBillingProviderDriver,
+} from "@egresscode/shared/usageLimits";
 import type { AsyncResult } from "effect/reactivity";
 import type { PromptLinkPullRequest, PromptLinkRepository } from "@egresscode/shared/promptLinks";
 import {
@@ -87,10 +91,19 @@ export function pickPromptLinkPullRequestThread(
 
 const PROVIDER_ALIASES: Record<string, string> = { claude: "claudeagent" };
 
+function resolvePromptLinkDriver(provider: string): string {
+  const normalized = provider.trim().toLowerCase();
+  return PROVIDER_ALIASES[normalized] ?? normalized;
+}
+
+export function promptLinkRequiresExplicitSelection(provider: string | null | undefined): boolean {
+  return provider != null && isExplicitBillingProviderDriver(resolvePromptLinkDriver(provider));
+}
+
 /**
  * `exact` is false when the instance exists but the model does not, so its default model
- * stands in. Null when no usable instance of that provider exists; the user's default
- * applies then.
+ * stands in. Null when no usable instance of that provider exists, or when the requested driver
+ * requires an explicit local account/model choice.
  */
 export function resolvePromptLinkModelSelection(
   providers: ReadonlyArray<
@@ -102,12 +115,14 @@ export function resolvePromptLinkModelSelection(
   >,
   request: { readonly provider: string; readonly model: string | null },
 ): { readonly selection: ModelSelection; readonly exact: boolean } | null {
-  const driver = PROVIDER_ALIASES[request.provider] ?? request.provider;
+  const driver = resolvePromptLinkDriver(request.provider);
+  if (isExplicitBillingProviderDriver(driver)) return null;
   const usable = providers.filter(
     (provider) =>
       provider.driver.toLowerCase() === driver &&
       provider.enabled &&
-      provider.availability !== "unavailable",
+      provider.availability !== "unavailable" &&
+      canAutomaticallySelectProvider(provider, { providers }),
   );
   const instance =
     usable.find((provider) => provider.status === "ready") ??

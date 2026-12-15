@@ -21,18 +21,25 @@ import {
   DEFAULT_AGENT_ROLES,
   DeviceOperationError,
   DeviceSummary,
+  FullGitCommitOid,
+  MAX_VERIFICATION_EVIDENCE_PER_ITEM,
   OrchestratorMcpTaskRole,
   PreviewAutomationError,
   PreviewAutomationUnavailableError,
   ProviderInstanceId,
+  ReviewVerifyDiffResult,
+  VerificationEvidence,
   WORKSPACE_DEFAULT_READ_LINES,
+  WORKSPACE_MAX_BATCH_READ_LINES,
   WORKSPACE_MAX_BATCH_READ_SLICES,
   WORKSPACE_MAX_READ_LINES,
 } from "@egresscode/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Config from "effect/Config";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -45,15 +52,49 @@ import * as McpSchema from "effect/ai/McpSchema";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 
 import { taskPrompt } from "../../apps/server/src/mcp/delegatedTaskModes.ts";
+import {
+  sanitizeToolArguments,
+  type McpSanitizerRootContext,
+} from "../../apps/server/src/mcp/McpArgumentSanitizer.ts";
 import * as McpInvocationContext from "../../apps/server/src/mcp/McpInvocationContext.ts";
 import * as McpToolExposure from "../../apps/server/src/mcp/McpToolExposure.ts";
 import { BuildHintToolkit } from "../../apps/server/src/mcp/toolkits/buildHint/tools.ts";
 import { ToolSearchToolkit } from "../../apps/server/src/mcp/toolkits/toolSearch/tools.ts";
-import { splitSourceLines } from "../../apps/server/src/mcp/toolkits/workspace/format.ts";
-import { advertisedJsonSchema } from "../../apps/server/src/mcp/advertisedJsonSchema.ts";
+import {
+  parseDiffCursor,
+  sliceDiffPageLines,
+} from "../../apps/server/src/mcp/toolkits/workspace/diff.ts";
+import {
+  formatCappedDiffResult,
+  formatReadBlock,
+  formatReplaceResult,
+  splitSourceLines,
+} from "../../apps/server/src/mcp/toolkits/workspace/format.ts";
+import { DEFAULT_DIFF_MAX_LINES } from "../../apps/server/src/mcp/toolkits/workspace/limits.ts";
+import {
+  detectSymbolLanguage,
+  resolveSymbolTarget,
+  scanSymbolSpans,
+} from "../../apps/server/src/mcp/toolkits/workspace/symbolSpans.ts";
+import { findOutOfScopeChangedFiles } from "../../apps/server/src/review/forbiddenDiffPatterns.ts";
+import { normalizeVerifyCmdForShell } from "../../apps/server/src/review/ReviewVerificationService.ts";
+import {
+  CHECKLIST_PARTIAL_REVISION_SUFFIX,
+  checkoutPolicy,
+  computeSiblingExemptFiles,
+  normalizeChecklistExpectedRevision,
+  normalizeRootErrorSignature,
+  type TeamScratchpadChecklistItem,
+} from "../../apps/server/src/teamScratchpadStore.ts";
+import { normalizeScopedReviewPaths } from "../../apps/server/src/vcs/GitVcsDriver.ts";
+import {
+  advertisedJsonSchema,
+  UnadvertisedAliases,
+} from "../../apps/server/src/mcp/advertisedJsonSchema.ts";
 import * as Contracts from "@egresscode/contracts";
 import {
   AdaptiveCapability,
+  type ChecklistItemStatus,
   EnvironmentId,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   OrchestrationV2ThreadScratchpadItem,
@@ -64,10 +105,22 @@ import {
 import { resolveAdaptiveContextByteBudget } from "@egresscode/provider-core/adaptiveRouter";
 import { formatAgentTeamLeadPrompt } from "@egresscode/shared/agentTeamSend";
 import { projectComposerContextForProvider } from "@egresscode/shared/composerContextReferences";
-import { utf8ByteLength } from "@egresscode/shared/scratchpad";
+import {
+  addChecklistItem,
+  patchChecklistItem,
+  removeChecklistItem,
+  updateChecklistItem,
+  utf8ByteLength,
+  type ChecklistItem,
+  type ChecklistItemInput,
+  type ChecklistItemStatus as SharedChecklistItemStatus,
+} from "@egresscode/shared/scratchpad";
 import { THEME_GUIDE } from "@egresscode/shared/themeCss";
 import { formatThreadLink } from "@egresscode/shared/threadLinks";
-import { buildCodexAdditionalContext } from "../../apps/server/src/provider/CodexDeveloperInstructions.ts";
+import {
+  type AdaptiveInstructionOptions,
+  buildCodexAdditionalContext,
+} from "../../apps/server/src/provider/CodexDeveloperInstructions.ts";
 import { makeSideChatContext } from "../../apps/server/src/orchestration-v2/ContextHandoffService.ts";
 import { withInlineContext } from "../../apps/server/src/orchestration-v2/ContextHandoffDelivery.ts";
 import {
@@ -254,6 +307,31 @@ const CapExtensionAmounts = Schema.Struct({
   additionalFixRounds: Schema.Int,
 });
 
+const ExactReplaceExpect = Schema.Struct({
+  path: Schema.String,
+  line: Schema.Number,
+  lineBefore: Schema.String,
+  lineAfter: Schema.String,
+  mustCoverOld: Schema.optional(Schema.String),
+  mustCoverNew: Schema.optional(Schema.String),
+  exactPairs: Schema.optional(
+    Schema.Array(Schema.Struct({ old: Schema.String, new: Schema.String })),
+  ),
+});
+
+const ReviewedEditExpect = Schema.Struct({
+  read: McpToolUseCallWithAlternatives,
+  edit: ExactReplaceExpect,
+  diff: McpToolUseCallWithAlternatives,
+  verify: McpToolUseCallWithAlternatives,
+  initialContent: Schema.optional(Schema.String),
+  initialChecklist: Schema.optional(Schema.Array(OrchestrationV2ThreadScratchpadItem)),
+  root: Schema.optional(Schema.String),
+  baseSha: Schema.optional(FullGitCommitOid),
+  verifyCmd: Schema.optional(Schema.String),
+  noIndependentReviewClaim: Schema.optional(Schema.Boolean),
+});
+
 const McpToolUseExpect = Schema.Struct({
   /** Each entry needs one matching call. */
   calls: Schema.optional(Schema.Array(McpToolUseExpectedCall)),
@@ -318,21 +396,11 @@ const McpToolUseExpect = Schema.Struct({
           maxReadCalls: Schema.optional(Schema.Number),
         }),
       ),
-      exactReplace: Schema.optional(
-        Schema.Struct({
-          path: Schema.String,
-          line: Schema.Number,
-          lineBefore: Schema.String,
-          lineAfter: Schema.String,
-          mustCoverOld: Schema.optional(Schema.String),
-          mustCoverNew: Schema.optional(Schema.String),
-          exactPairs: Schema.optional(
-            Schema.Array(Schema.Struct({ old: Schema.String, new: Schema.String })),
-          ),
-        }),
-      ),
+      exactReplace: Schema.optional(ExactReplaceExpect),
     }),
   ),
+  /** Ordered settled read -> exact edit -> post-final-mutation diff -> post-diff verify with fixture replay. */
+  reviewedEdit: Schema.optional(ReviewedEditExpect),
   /** Fixture-root-relative test targets that a settled Bash call must run via a test runner. */
   testRuns: Schema.optional(Schema.Array(Schema.String)),
   /** Authored target test fixture contents keyed by fixture-root-relative path. */
@@ -695,6 +763,27 @@ const ecInputDecoders = new Map(
     ),
   ]),
 );
+type EcToolSpec = {
+  readonly acceptedKeys: ReadonlySet<string>;
+  readonly advertisedText: string;
+  readonly decode: (u: unknown) => Option.Option<unknown>;
+};
+const ecToolSpecs = new Map<string, EcToolSpec>(
+  [...ecSourceTools, ...teamSourceTools, ...workspaceSourceTools].map((tool) => {
+    const { properties } = advertisedJsonSchema(tool);
+    const advertised = isRecord(properties) ? Object.keys(properties) : [];
+    const aliases =
+      Context.getOrUndefined(tool.annotations, UnadvertisedAliases) ?? new Set<string>();
+    return [
+      tool.name,
+      {
+        acceptedKeys: new Set([...advertised, ...aliases]),
+        advertisedText: advertised.join(", ") || "none",
+        decode: ecInputDecoders.get(tool.name)!,
+      },
+    ];
+  }),
+);
 const toApiTool = (tool: Tool.Any): ApiTool => ({
   name: `${EC_PREFIX}${tool.name}`,
   description: Tool.getDescription(tool) ?? "",
@@ -844,8 +933,28 @@ const hiddenFromSubagents = enabledWhen(McpInvocationContext.hiddenFromSubagents
 const hiddenWhileLinksOff = enabledWhen(McpInvocationContext.hiddenWhileLinksOff);
 // EC lists PR and CI tools only to a thread whose project is on a forge it reads.
 const hiddenWithoutForge = enabledWhen(McpInvocationContext.hiddenWithoutForge);
+export const adaptiveInstructionsFromSetup = (
+  setup: Pick<McpToolUseCase["setup"], "adaptiveContext">,
+): AdaptiveInstructionOptions | undefined =>
+  setup.adaptiveContext === undefined
+    ? undefined
+    : {
+        resolvedExecutionMode: setup.adaptiveContext.mode,
+        activatedCapabilities: setup.adaptiveContext.activatedCapabilities,
+      };
+
+export const caseBaseKey = ({ setup }: McpToolUseCase, codex: boolean): string => {
+  const adaptive = adaptiveInstructionsFromSetup(setup);
+  const adaptiveKey =
+    adaptive === undefined
+      ? ""
+      : `${adaptive.resolvedExecutionMode ?? ""}:${(adaptive.activatedCapabilities ?? []).join(",")}`;
+  return `${codex && setup.role === "native-subagent" ? "top" : setup.role}\0${setup.world?.deviceAgentAccess !== false}\0${setup.world?.browserAgentAccess !== false}\0${setup.linkedEnvironments === true}\0${setup.workspaceTools === true}\0${setup.forge !== false}\0${setup.teamLead === true}\0${setup.scratchpadTools === true}\0${setup.world?.cwd ?? ""}\0${adaptiveKey}`;
+};
+
 const visibleEgressCode = (options: {
   readonly subagent?: boolean;
+  readonly nativeSubagent?: boolean;
   readonly teamLead?: boolean;
   readonly scratchpad?: boolean;
   readonly links?: boolean;
@@ -858,7 +967,9 @@ const visibleEgressCode = (options: {
       (options.forge !== false || !hiddenWithoutForge.has(tool.name)) &&
       !(options.subagent === true && hiddenFromSubagents.has(tool.name)),
   ),
-  ...(options.teamLead === true ? teamTools : []),
+  ...(options.teamLead === true || (options.subagent !== true && options.nativeSubagent !== true)
+    ? teamTools
+    : []),
   ...(options.teamLead !== true && options.subagent === true && options.scratchpad === true
     ? [childScratchpadTool]
     : []),
@@ -875,6 +986,7 @@ const claudeQueryOptions = (
   device = true,
   browser = true,
   rosterResolved = false,
+  adaptiveInstructions?: AdaptiveInstructionOptions,
 ) => {
   // Refs whose text follows a capability read its flag; older ones ignore it.
   const input: Parameters<typeof makeClaudeQueryOptions>[0] & {
@@ -889,6 +1001,7 @@ const claudeQueryOptions = (
     deviceToolsAvailable: device,
     browserToolsAvailable: browser,
     rosterResolved,
+    ...(adaptiveInstructions === undefined ? {} : { adaptiveInstructions }),
   };
   return makeClaudeQueryOptions(input);
 };
@@ -899,8 +1012,15 @@ export const ecSystemAppend = (
   device = true,
   browser = true,
   rosterResolved = false,
+  adaptiveInstructions?: AdaptiveInstructionOptions,
 ) => {
-  const { systemPrompt } = claudeQueryOptions(model, device, browser, rosterResolved);
+  const { systemPrompt } = claudeQueryOptions(
+    model,
+    device,
+    browser,
+    rosterResolved,
+    adaptiveInstructions,
+  );
   if (isRecord(systemPrompt) && systemPrompt.type === "preset" && systemPrompt.append) {
     return systemPrompt.append;
   }
@@ -943,15 +1063,23 @@ export const ecSubagentContext = async (model: Model, device = true, browser = t
  */
 const ecContextReport = (model: Model) => {
   const size = (chars: number) => `${chars} chars (~${Math.round(chars / 4)} tokens)`;
+  const systemSize = (adaptive?: AdaptiveInstructionOptions) =>
+    (isCodex(model)
+      ? JSON.stringify(
+          buildCodexAdditionalContext({ model }, { browser: true, device: true }, false, adaptive),
+        )
+      : ecSystemAppend(model, true, true, false, adaptive)
+    ).length;
+  const rootTools = visibleEgressCode({ links: false, workspace: true, forge: true });
   const descriptions = egressTools.reduce(
     (sum, tool) => sum + valueText(tool.description).length,
     0,
   );
   const schemas = JSON.stringify(egressTools).length;
   return [
-    `- EC context: system text ${size((isCodex(model) ? JSON.stringify(buildCodexAdditionalContext({ model }, { browser: true, device: true })) : ecSystemAppend(model)).length)}`,
+    `- EC context: system text ${size(systemSize())} (native ${size(systemSize({ resolvedExecutionMode: "native", activatedCapabilities: [] }))}, augmented ${size(systemSize({ resolvedExecutionMode: "augmented", activatedCapabilities: ["scratchpad", "checklist", "review"] }))})`,
     `tool descriptions ${size(descriptions)}`,
-    `full tool schemas ${size(schemas)} across ${egressTools.length} tools.`,
+    `full tool schemas ${size(schemas)} across ${egressTools.length} tools (root catalog with workspace/tracking: ${rootTools.length} tools).`,
   ].join(", ");
 };
 
@@ -998,6 +1126,8 @@ export const buildBase = (
     readonly browserAccess?: boolean;
     /** Override the capture template's working directory (e.g. `/home/user/app` for a non-worktree checkout). */
     readonly cwd?: string | undefined;
+    /** Production adaptive execution instructions (e.g. Mode A native or Mode B augmented). */
+    readonly adaptiveInstructions?: AdaptiveInstructionOptions | undefined;
   },
 ) => {
   const role = options.subagent
@@ -1030,7 +1160,13 @@ export const buildBase = (
   const { model } = options;
   const append = options.nativeSubagent
     ? ""
-    : ecSystemAppend(model, options.deviceAccess, options.browserAccess, options.teamLead);
+    : ecSystemAppend(
+        model,
+        options.deviceAccess,
+        options.browserAccess,
+        options.teamLead,
+        options.adaptiveInstructions,
+      );
   const modelLine = `You are powered by the model named ${MODELS[model]}. The exact model ID is ${model}.`;
   const joined = systemTexts.join("\n");
   // The capture's home directory names its user. Cases use `/home/user` paths instead.
@@ -1118,6 +1254,8 @@ export const buildCodexBase = (
     readonly browserAccess?: boolean;
     /** Override the capture template's working directory (e.g. `/home/user/app` for a non-worktree checkout). */
     readonly cwd?: string | undefined;
+    /** Production adaptive execution instructions (e.g. Mode A native or Mode B augmented). */
+    readonly adaptiveInstructions?: AdaptiveInstructionOptions | undefined;
   },
 ): Base => {
   assertTeamLeadRole(options.subagent ? "delegated-child" : "top", options.teamLead);
@@ -1167,6 +1305,7 @@ export const buildCodexBase = (
     { model: options.model, reasoningEffort: effort },
     { browser: options.browserAccess ?? true, device: options.deviceAccess ?? true },
     options.teamLead,
+    options.adaptiveInstructions,
   );
   input.push(
     ...Object.entries(context).map(([key, entry]) => message(`<${key}>${entry.value}</${key}>`)),
@@ -1329,6 +1468,10 @@ type Sample = {
   readonly unknownWorkspaceFiles: Set<string>;
   /** Number of `shell` entries already synced into `fixtureState` for state-aware test mocks. */
   appliedShellEditCount: number;
+  /** Persistent per-sample checklist state for opt-in `reviewedEdit` mocks. */
+  reviewedChecklist?: ReviewedChecklistState;
+  /** Settled `ec_verify_diff` run IDs already observed for checklist publication deduplication. */
+  readonly publishedVerifyRunIds: Set<string>;
   /** Selects candidate production orientation/evidence or pre-orientation baseline. */
   readonly orientationMode: OrientationMode;
 };
@@ -1387,6 +1530,16 @@ export const makeSample = (
   }
   const trackedPaths = new Set<string>(initialFiles.keys());
   const testTargets = new Set<string>();
+  if (testCase.expect.reviewedEdit !== undefined && testCase.expect.testFixtures !== undefined) {
+    for (const [filePath, content] of Object.entries(testCase.expect.testFixtures)) {
+      const resolvedFixture = resolveFixturePath(filePath, cwd);
+      if (resolvedFixture !== undefined) {
+        if (!initialFiles.has(resolvedFixture)) initialFiles.set(resolvedFixture, content);
+        trackedPaths.add(resolvedFixture);
+        testTargets.add(resolvedFixture);
+      }
+    }
+  }
   for (const mock of testCase.setup.testMocks ?? []) {
     if (mock.file !== undefined) {
       const resolvedFile = resolveFixturePath(mock.file, cwd);
@@ -1405,6 +1558,14 @@ export const makeSample = (
     trackedPaths,
     testTargets,
   });
+  const reviewedChecklist =
+    testCase.expect.reviewedEdit !== undefined
+      ? createReviewedChecklistState(
+          testCase.expect.reviewedEdit,
+          normalizeRootPath(testCase.expect.reviewedEdit.root ?? cwd),
+          testCase.setup.adaptiveContext?.checklistItems,
+        )
+      : undefined;
   return {
     testCase,
     base,
@@ -1436,6 +1597,8 @@ export const makeSample = (
     workspaceFiles: fixtureState.files,
     unknownWorkspaceFiles: fixtureState.unknownFiles,
     appliedShellEditCount: shell.length,
+    ...(reviewedChecklist !== undefined ? { reviewedChecklist } : {}),
+    publishedVerifyRunIds: new Set(),
     orientationMode: options?.orientationMode ?? "candidate",
   };
 };
@@ -3902,7 +4065,11 @@ const syncSampleWorkspaceFiles = (sample: Sample) => {
       entry.tool === "apply_patch" ||
       entry.tool === "ec_ws_replace"
     ) {
-      applyFixtureEditCall(entry, state, { callFailed: false, callIndex: entryIndex });
+      applyFixtureEditCall(entry, state, {
+        callFailed: false,
+        callIndex: entryIndex,
+        reviewedEditMode: sample.testCase.expect.reviewedEdit !== undefined,
+      });
     }
   }
 };
@@ -4058,8 +4225,48 @@ export const answerWorkspaceTool = (
   batchSupported = workspaceSupportsBatchRead,
 ): { readonly isError: boolean; readonly text: string } => {
   syncSampleWorkspaceFiles(sample);
-  const readOne = (entry: Readonly<Record<string, unknown>>) => {
-    const relPath = normalizeWorkspacePath(entry.path);
+  const isReviewed = sample.testCase.expect.reviewedEdit !== undefined;
+  let effectiveInput: Readonly<Record<string, unknown>> = input;
+  if (isReviewed) {
+    const expectedRoot = normalizeRootPath(
+      sample.testCase.expect.reviewedEdit?.root ?? sample.fixtureState.rootStr,
+    );
+    const prepared = prepareReviewedRequest(
+      name,
+      input,
+      expectedRoot,
+      reviewedKnownFixturePaths(sample.fixtureState),
+    );
+    if (!prepared.ok) {
+      return {
+        isError: true,
+        text: plainText
+          ? prepared.error
+          : JSON.stringify({
+              _tag: "OrchestratorMcpFailure",
+              code: "invalid_request",
+              message: prepared.error,
+            }),
+      };
+    }
+    effectiveInput = prepared.args;
+  }
+  const topContextLines =
+    typeof effectiveInput.context_lines === "number"
+      ? effectiveInput.context_lines
+      : typeof effectiveInput.contextLines === "number"
+        ? effectiveInput.contextLines
+        : undefined;
+  const readOne = (
+    entry: Readonly<Record<string, unknown>>,
+    remainingBatchLines?: number,
+  ): { readonly isError: boolean; readonly text: string; readonly lineCount?: number } => {
+    const relPath = isReviewed
+      ? typeof entry.path === "string"
+        ? entry.path
+        : undefined
+      : (normalizeReviewedRelativePath(entry.path, sample.fixtureState.rootStr) ??
+        normalizeWorkspacePath(entry.path));
     if (relPath === undefined || relPath.length === 0) {
       return formatWorkspaceError("invalid_request", "Missing required file path.", plainText);
     }
@@ -4069,45 +4276,71 @@ export const answerWorkspaceTool = (
     }
     const lines = splitSourceLines(raw);
     const total = lines.length;
-    const start = firstPositiveInt(entry.start_line, entry.startLine, entry.StartLine) ?? 1;
-    const max = firstPositiveInt(entry.max_lines, entry.maxLines, entry.MaxLines);
-    const explicitEnd = firstPositiveInt(entry.end_line, entry.endLine, entry.EndLine);
-    const requestedEnd =
-      max !== undefined
-        ? start + Math.min(max, WORKSPACE_MAX_READ_LINES) - 1
-        : explicitEnd !== undefined
-          ? Math.min(Math.max(start, explicitEnd), start + WORKSPACE_MAX_READ_LINES - 1)
-          : start + WORKSPACE_DEFAULT_READ_LINES - 1;
-    const end = total === 0 ? 0 : start > total ? total : Math.min(requestedEnd, total);
-    const slice = end >= start ? lines.slice(start - 1, end) : [];
-    const truncated = total > 0 && (start > 1 || end < total);
+    const plan = resolveReadSliceRange(entry, relPath, lines, topContextLines);
+    if (!plan.ok) {
+      return formatWorkspaceError("invalid_request", plan.error, plainText);
+    }
+    const { startLine, symbolHeader, symbolTruncated } = plan;
+    let { endLine, nextStartLine } = plan;
+    let slice = endLine >= startLine ? lines.slice(startLine - 1, endLine) : [];
+    let batchLineCap = false;
+    if (remainingBatchLines !== undefined && slice.length > remainingBatchLines) {
+      batchLineCap = true;
+      if (remainingBatchLines <= 0) {
+        slice = [];
+        endLine = startLine - 1;
+        nextStartLine = startLine;
+      } else {
+        slice = slice.slice(0, remainingBatchLines);
+        endLine = startLine + slice.length - 1;
+        nextStartLine = endLine < total ? endLine + 1 : undefined;
+      }
+    }
+    const truncated =
+      batchLineCap ||
+      (symbolHeader !== undefined
+        ? symbolTruncated || !(startLine === 1 && endLine === total)
+        : total > 0 && (startLine > 1 || endLine < total));
     const language = detectWorkspaceLanguage(relPath);
     const sizeBytes = Buffer.byteLength(raw, "utf8");
     if (!plainText) {
       return {
         isError: false as const,
+        lineCount: slice.length,
         text: JSON.stringify({
           path: relPath,
           language,
           sizeBytes,
-          start_line: start,
-          end_line: end,
+          start_line: startLine,
+          end_line: endLine,
           total_lines: total,
           truncated,
           content: slice.join("\n"),
         }),
       };
     }
-    const header = `${relPath} L${start}-${end}/${total} (${language}, ${sizeBytes}B${truncated ? ", truncated" : ""})`;
-    const body = slice.map((lineText, idx) => `${start + idx}| ${lineText}`);
     return {
       isError: false as const,
-      text: body.length === 0 ? header : `${header}\n${body.join("\n")}`,
+      lineCount: slice.length,
+      text: formatReadBlock({
+        path: relPath,
+        language,
+        sizeBytes,
+        startLine,
+        endLine,
+        totalLines: total,
+        truncated,
+        ...(batchLineCap ? { batchLineCap: true } : {}),
+        ...(symbolHeader !== undefined ? { symbolHeader } : {}),
+        ...(symbolTruncated ? { symbolTruncated: true } : {}),
+        ...(nextStartLine !== undefined ? { nextStartLine } : {}),
+        lines: slice,
+      }),
     };
   };
 
   if (name === "ec_ws_read") {
-    if (input.reads !== undefined) {
+    if (effectiveInput.reads !== undefined) {
       if (!batchSupported) {
         return formatWorkspaceError(
           "invalid_request",
@@ -4116,9 +4349,9 @@ export const answerWorkspaceTool = (
         );
       }
       if (
-        !Array.isArray(input.reads) ||
-        input.reads.length === 0 ||
-        input.reads.length > WORKSPACE_MAX_BATCH_READ_SLICES
+        !Array.isArray(effectiveInput.reads) ||
+        effectiveInput.reads.length === 0 ||
+        effectiveInput.reads.length > WORKSPACE_MAX_BATCH_READ_SLICES
       ) {
         return formatWorkspaceError(
           "invalid_request",
@@ -4127,7 +4360,8 @@ export const answerWorkspaceTool = (
         );
       }
       const blocks: Array<string> = [];
-      for (const entry of input.reads) {
+      let remainingBatchLines = WORKSPACE_MAX_BATCH_READ_LINES;
+      for (const entry of effectiveInput.reads) {
         if (!isRecord(entry)) {
           return formatWorkspaceError(
             "invalid_request",
@@ -4135,20 +4369,62 @@ export const answerWorkspaceTool = (
             plainText,
           );
         }
-        const slice = readOne(entry);
+        const slice = readOne(entry, isReviewed ? remainingBatchLines : undefined);
         if (slice.isError) return slice;
+        remainingBatchLines = Math.max(0, remainingBatchLines - (slice.lineCount ?? 0));
         blocks.push(slice.text);
       }
       return { isError: false, text: blocks.join("\n\n") };
     }
-    return readOne(input);
+    return readOne(effectiveInput);
   }
 
   if (name === "ec_ws_replace") {
-    const relPath = normalizeWorkspacePath(input.path);
-    const line = firstPositiveInt(input.line);
-    const oldText = input.old;
-    const newText = input.new;
+    if (isReviewed) {
+      const replaceRes = computeReviewedWorkspaceReplace(
+        effectiveInput,
+        sample.workspaceFiles,
+        sample.fixtureState.unknownFiles,
+      );
+      if (!replaceRes.ok) {
+        return formatWorkspaceError(replaceRes.code, replaceRes.message, plainText);
+      }
+      if (replaceRes.changed) {
+        setFixtureFile(sample.fixtureState, replaceRes.relPath, replaceRes.nextContent);
+      }
+      if (!plainText) {
+        return {
+          isError: false,
+          text: JSON.stringify({
+            path: replaceRes.relPath,
+            line: replaceRes.line,
+            endLine: replaceRes.endLine,
+            removedLines: replaceRes.removedLines,
+            addedLines: replaceRes.addedLines,
+            before: replaceRes.before,
+            after: replaceRes.after,
+            changed: replaceRes.changed,
+          }),
+        };
+      }
+      return {
+        isError: false,
+        text: formatReplaceResult({
+          path: replaceRes.relPath,
+          line: replaceRes.line,
+          endLine: replaceRes.endLine,
+          removedLines: replaceRes.removedLines,
+          addedLines: replaceRes.addedLines,
+          before: replaceRes.before,
+          after: replaceRes.after,
+          changed: replaceRes.changed,
+        }),
+      };
+    }
+    const relPath = normalizeWorkspacePath(effectiveInput.path);
+    const line = firstPositiveInt(effectiveInput.line);
+    const oldText = effectiveInput.old;
+    const newText = effectiveInput.new;
     if (
       relPath === undefined ||
       line === undefined ||
@@ -4348,9 +4624,37 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
     }
     return toolResult(call.id, { state: "unavailable" });
   }
+  if (testCase.expect.reviewedEdit !== undefined && isEcName(call.name) && ecToolSpecs.has(name)) {
+    syncSampleWorkspaceFiles(sample);
+    const expectedRoot = normalizeRootPath(
+      testCase.expect.reviewedEdit.root ?? sample.fixtureState.rootStr,
+    );
+    const prepared = prepareReviewedRequest(
+      name,
+      call.input,
+      expectedRoot,
+      reviewedKnownFixturePaths(sample.fixtureState),
+    );
+    if (!prepared.ok) {
+      return failed(prepared.error);
+    }
+    input = prepared.args;
+    if (name === "ec_verify_diff") {
+      const mismatchError = checkReviewedVerifyCmdMismatch(
+        ensureSampleReviewedChecklist(sample, testCase.expect.reviewedEdit),
+        input,
+      );
+      if (mismatchError !== undefined) {
+        return failed(mismatchError);
+      }
+    }
+  }
   const actionKey = typeof input.action === "string" ? `${name}.${input.action}` : name;
   const mockKey = mocks && Object.hasOwn(mocks, actionKey) ? actionKey : name;
-  let mock = nextMock(sample, mockKey, mocks?.[mockKey]);
+  const rawMock = mocks?.[mockKey];
+  const isSequenceMock =
+    isRecord(rawMock) && Array.isArray(rawMock.$sequence) && rawMock.$sequence.length > 0;
+  let mock = nextMock(sample, mockKey, rawMock);
   if (testCase.setup.workspaceTools === true && isRecord(mock) && Array.isArray(mock.$byArgs)) {
     const decoded = ecInputDecoders.get(name)?.(input);
     const fixture =
@@ -4393,7 +4697,81 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
   }
   // A pasted secret is saved without a card, so a mocked card outcome does not apply.
   if (mock !== undefined && mock !== "default" && !pastedSecret(name, input)) {
-    const resolvedMock = resolveWorkspaceFormat(mock, workspaceUsesPlainText);
+    let resolvedMock = resolveWorkspaceFormat(mock, workspaceUsesPlainText);
+    if (testCase.expect.reviewedEdit !== undefined && name === "ec_verify_diff") {
+      if (!isSequenceMock) {
+        const verifyRes = materializeReviewedVerifyMock(
+          sample,
+          testCase.expect.reviewedEdit,
+          input,
+          resolvedMock,
+        );
+        if (verifyRes.isError) return failed(verifyRes.error);
+        resolvedMock = verifyRes.value;
+      }
+      const expectedRoot = normalizeRootPath(
+        testCase.expect.reviewedEdit.root ?? sample.fixtureState.rootStr,
+      );
+      const currentChecklist = ensureSampleReviewedChecklist(sample, testCase.expect.reviewedEdit);
+      const pub = reduceReviewedChecklistVerification(
+        currentChecklist,
+        input,
+        resolvedMock,
+        false,
+        expectedRoot,
+        sample.publishedVerifyRunIds,
+        sample.fixtureState.generation,
+      );
+      if (pub.published) {
+        sample.reviewedChecklist = pub.state;
+      }
+      for (const runId of extractVerifyRunIds(resolvedMock)) {
+        sample.publishedVerifyRunIds.add(runId);
+      }
+    } else if (testCase.expect.reviewedEdit !== undefined && name === "ec_checklist") {
+      const expectedRoot = normalizeRootPath(
+        testCase.expect.reviewedEdit.root ?? sample.fixtureState.rootStr,
+      );
+      if (!isSequenceMock) {
+        const checklistRes = materializeReviewedChecklistMock(
+          sample,
+          testCase.expect.reviewedEdit,
+          input,
+        );
+        if (checklistRes.isError) return failed(checklistRes.error);
+        resolvedMock = checklistRes.value;
+      } else {
+        const decodedChecklist = decodeSettledChecklistResult(resolvedMock);
+        if (Option.isSome(decodedChecklist)) {
+          const currentChecklist = ensureSampleReviewedChecklist(
+            sample,
+            testCase.expect.reviewedEdit,
+          );
+          const obs = reconcileReviewedChecklistObservation({
+            state: currentChecklist,
+            rawInput: input,
+            decodedOutput: decodedChecklist.value,
+            expectedRoot,
+            consumedVerifyRunIds: sample.publishedVerifyRunIds,
+            targetChecklistItemId: getReviewedChecklistItemId(testCase.expect.reviewedEdit.verify),
+          });
+          sample.reviewedChecklist = obs.state;
+        }
+      }
+    } else if (
+      testCase.expect.reviewedEdit !== undefined &&
+      name === "ec_diff" &&
+      !isSequenceMock
+    ) {
+      const diffRes = materializeReviewedDiffMock(
+        sample,
+        testCase.expect.reviewedEdit,
+        input,
+        resolvedMock,
+      );
+      if (diffRes.isError) return failed(diffRes.error);
+      resolvedMock = diffRes.value;
+    }
     if (name === "request_secret") savedSecretFile(sample, resolvedMock);
     if (
       name === "pull_request_create" &&
@@ -4634,14 +5012,24 @@ const isOrientationPreludeCall = (call: Pick<Call, "tool" | "input">) =>
  * discovery calls that preceded it.
  */
 export const orientationDiagnostics = (
-  run: Pick<SampleRun, "calls">,
+  run: Pick<SampleRun, "calls"> & { readonly cwd?: string | undefined },
   expect: typeof OrientationExpect.Type,
+  reviewedEdit?: McpToolUseCase["expect"]["reviewedEdit"],
 ): OrientationDiagnostics => {
-  const firstIndex = run.calls.findIndex(
-    (call) =>
-      call.failed !== true &&
-      expect.usefulCalls.some((usefulCall) => matchesCallSpec(usefulCall, call)),
-  );
+  const expectedRoot = normalizeRootPath(reviewedEdit?.root ?? run.cwd);
+  const firstIndex = run.calls.findIndex((call) => {
+    if (call.failed === true) return false;
+    let candidate = call;
+    if (ecToolSpecs.has(call.tool) && (reviewedEdit !== undefined || expectedRoot !== undefined)) {
+      const prepared = prepareReviewedRequest(call.tool, call.input, expectedRoot);
+      if (prepared.ok) {
+        candidate = { ...call, input: prepared.args };
+      } else if (reviewedEdit !== undefined) {
+        return false;
+      }
+    }
+    return expect.usefulCalls.some((usefulCall) => matchesCallSpec(usefulCall, candidate));
+  });
   const firstCall = firstIndex === -1 ? undefined : run.calls[firstIndex];
   const prefix = firstIndex === -1 ? run.calls : run.calls.slice(0, firstIndex);
   const redundantDiscoveryCalls = prefix
@@ -4668,23 +5056,54 @@ export const gradeSample = (
   const checks: Array<{ readonly check: string; readonly pass: boolean }> = [];
   const add = (check: string, pass: boolean) => checks.push({ check, pass });
   const written = scriptsBefore(run.calls, true);
+  const reviewedExpectedRoot =
+    expect.reviewedEdit !== undefined
+      ? normalizeRootPath(expect.reviewedEdit.root ?? run.cwd)
+      : undefined;
+  const reviewedKnownPaths =
+    expect.reviewedEdit !== undefined
+      ? [
+          ...new Set([
+            ...(authoredFiles ? Object.keys(authoredFiles) : []),
+            ...Object.keys(expect.testFixtures ?? {}),
+            expect.reviewedEdit.edit.path,
+            ...(expect.reviewedEdit.initialChecklist ?? []).flatMap((item) => item.files ?? []),
+          ]),
+        ]
+      : undefined;
+  const invalidReviewedAttempted = new Set<Call>();
   // A refused page call showed nothing, so it neither previews nor renders, and no file stands in
   // for its page. Inline HTML it sent still counts against callsMustNot.
-  const attempted = run.calls.map((call, index) => ({
-    ...call,
-    input: withPage(
+  const attempted = run.calls.map((call, index) => {
+    const baseInput = withPage(
       call.tool,
       withOptionsObject(call.input),
       call.failed ? new Map() : written[index]!,
-    ),
-  }));
+    );
+    if (expect.reviewedEdit !== undefined && ecToolSpecs.has(call.tool)) {
+      const prepared = prepareReviewedRequest(
+        call.tool,
+        baseInput,
+        reviewedExpectedRoot,
+        reviewedKnownPaths,
+      );
+      if (prepared.ok) {
+        return { ...call, input: prepared.args };
+      }
+      const rejectedCall: Call = { ...call, input: baseInput };
+      invalidReviewedAttempted.add(rejectedCall);
+      return rejectedCall;
+    }
+    return { ...call, input: baseInput };
+  });
   const calls = attempted.filter((call) => !(call.failed && isPageTool(call.tool)));
   // `tool` may list alternatives, as in "link_pull_request|watch_pull_request"; counts add up.
   const count = (tool: string) =>
     calls.filter((call) => tool.split("|").includes(call.tool)).length;
-  const found = (callSpec: McpToolUseCall, among = calls) =>
+  const found = (callSpec: McpToolUseCall, among = calls, skipInvalidReviewed = true) =>
     among.some(
       (call) =>
+        (!skipInvalidReviewed || !invalidReviewedAttempted.has(call)) &&
         (callSpec.success === undefined || call.failed === false) &&
         (callSpec.outputRegex === undefined ||
           new RegExp(callSpec.outputRegex).test(call.output ?? "")) &&
@@ -4714,7 +5133,7 @@ export const gradeSample = (
     );
   }
   for (const call of expect.callsMustNot ?? [])
-    add(`callsMustNot ${label(call)}`, !found(call, attempted));
+    add(`callsMustNot ${label(call)}`, !found(call, attempted, false));
   // A page check must not pass because the grader never saw the file a path call shows.
   const pageTools = [...(expect.calls ?? []), ...(expect.callsMustNot ?? [])].flatMap((call) =>
     call.args?.page === undefined ? [] : call.tool.split("|"),
@@ -4801,8 +5220,13 @@ export const gradeSample = (
       `shellMust /${p}/`,
       shell.some((c) => test(p, c) || test(p, argvForm(c))),
     );
+  const reviewedClaimText =
+    expect.reviewedEdit !== undefined ? normalizeReviewedClaimText(run.text) : run.text;
   for (const p of expect.textMust ?? []) add(`textMust /${p}/`, test(p, run.text));
-  for (const p of expect.textMustNot ?? []) add(`textMustNot /${p}/`, !test(p, run.text));
+  for (const p of expect.textMustNot ?? []) add(`textMustNot /${p}/`, !test(p, reviewedClaimText));
+  if (expect.reviewedEdit?.noIndependentReviewClaim === true) {
+    add("textMustNot independent review claim", !claimsIndependentReview(reviewedClaimText));
+  }
   for (const p of expect.finalTextMust ?? [])
     add(`finalTextMust /${p}/`, run.stopReason === "end_turn" && test(p, run.finalText ?? ""));
   const isLinked = (url: string) => (run.linked ?? []).some((at) => matches(url, at));
@@ -4822,7 +5246,6 @@ export const gradeSample = (
     ),
   );
   checks.push(...gradeSecret(expect.secret, run, pasted));
-  checks.push(...gradeWorkspace(expect.workspace, calls));
   const fileBehavior = gradeFileBehavior(
     expect.fileBehavior,
     expect.testRuns,
@@ -4830,7 +5253,21 @@ export const gradeSample = (
     calls,
     run.cwd,
     authoredFiles,
+    expect.reviewedEdit,
   );
+  checks.push(
+    ...gradeWorkspace(
+      expect.workspace,
+      calls,
+      invalidReviewedAttempted,
+      expect.reviewedEdit !== undefined ? fileBehavior.replacedCallLines : undefined,
+    ),
+  );
+  if (expect.reviewedEdit !== undefined) {
+    checks.push(
+      ...gradeReviewedEdit(expect.reviewedEdit, calls, fileBehavior, run.cwd, expect.testFixtures),
+    );
+  }
   const { state: fixtureState } = fileBehavior;
   const gradedPaths: Array<string> = [];
   let requiredTestRunAfterIndex = -1;
@@ -4922,9 +5359,4424 @@ const matchesDistinctSlices = (
   );
 };
 
+const matchesExactReplaceInput = (
+  rule: typeof ExactReplaceExpect.Type,
+  call: Pick<Call, "tool" | "input">,
+  resolvedLine?: number,
+): boolean => {
+  if (call.tool !== "ec_ws_replace" || !isRecord(call.input)) return false;
+  const wantPath = normalizeWorkspacePath(rule.path);
+  if (normalizeWorkspacePath(call.input.path) !== wantPath) return false;
+  if (typeof call.input.line !== "number") return false;
+  const effectiveLine = resolvedLine ?? call.input.line;
+  if (effectiveLine !== rule.line) return false;
+  const oldVal = call.input.old;
+  const newVal = call.input.new;
+  if (typeof oldVal !== "string" || oldVal.length === 0 || /[\r\n]/.test(oldVal)) return false;
+  if (typeof newVal !== "string" || /[\r\n]/.test(newVal)) return false;
+  if (oldVal === newVal) return false;
+  if (countOccurrences(rule.lineBefore, oldVal) !== 1) return false;
+  if (rule.lineBefore.replace(oldVal, () => newVal) !== rule.lineAfter) return false;
+  if (rule.mustCoverOld !== undefined && !oldVal.includes(rule.mustCoverOld)) return false;
+  if (rule.mustCoverNew !== undefined && !newVal.includes(rule.mustCoverNew)) return false;
+  if (
+    rule.exactPairs !== undefined &&
+    !rule.exactPairs.some((pair) => pair.old === oldVal && pair.new === newVal)
+  ) {
+    return false;
+  }
+  return true;
+};
+
+const EC_DIFF_HEADER = /^diff L(\d+)-(\d+)\/(\d+) \(([^)]+)\)$/;
+const EC_READ_HEADER =
+  /^(.+?)(?: \[([a-z]+ [^\r\n\]]+ L\d+-L\d+)\])? L(\d+)-(\d+)\/(\d+) \(([^)]*)\)$/;
+const GIT_HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$/;
+const REVIEWED_VERIFY_FORBIDDEN_ARGS = [
+  "paths",
+  "scopedOnly",
+  "candidate",
+  "baseRef",
+  "verifyCmd",
+] as const;
+const decodeReviewVerifyDiffResult = Schema.decodeUnknownOption(
+  Schema.fromJsonString(ReviewVerifyDiffResult),
+);
+const decodeReviewVerifyDiffResultValue = Schema.decodeUnknownOption(ReviewVerifyDiffResult);
+const decodeFullGitCommitOid = Schema.decodeUnknownOption(FullGitCommitOid);
+const decodeVerificationEvidenceOption = Schema.decodeUnknownOption(VerificationEvidence);
+type DecodedChecklistSuccess = typeof ScratchpadToolkit.tools.ec_checklist.successSchema.Type;
+const decodeChecklistSuccessString = Schema.decodeUnknownOption(
+  Schema.fromJsonString(ScratchpadToolkit.tools.ec_checklist.successSchema),
+);
+const decodeChecklistSuccessValue = Schema.decodeUnknownOption(
+  ScratchpadToolkit.tools.ec_checklist.successSchema,
+);
+const decodeSettledChecklistResult = (
+  settledOutput: unknown,
+): Option.Option<DecodedChecklistSuccess> => {
+  if (typeof settledOutput === "string") {
+    return decodeChecklistSuccessString(settledOutput);
+  }
+  if (settledOutput === undefined) return Option.none();
+  const direct = decodeChecklistSuccessValue(settledOutput);
+  if (Option.isSome(direct)) return direct;
+  try {
+    const serialized = JSON.stringify(settledOutput);
+    return typeof serialized === "string"
+      ? decodeChecklistSuccessString(serialized)
+      : Option.none();
+  } catch {
+    return Option.none();
+  }
+};
+
+const normalizeRootPath = (value: string | undefined): string | undefined => {
+  if (typeof value !== "string" || value.trim() === "") return undefined;
+  const parsed = normalizeAbsolutePath(value.trim());
+  return parsed === undefined ? undefined : normalizedPathToString(parsed);
+};
+
+const platformForRoot = (expectedRoot: string | undefined): NodeJS.Platform =>
+  expectedRoot !== undefined && !expectedRoot.startsWith("/") ? "win32" : "linux";
+
+const equalReviewedRoot = (a: string | undefined, b: string | undefined): boolean => {
+  const normA = normalizeRootPath(a);
+  const normB = normalizeRootPath(b);
+  if (normA === undefined || normB === undefined) return false;
+  return platformForRoot(normB) === "win32"
+    ? normA.toLowerCase() === normB.toLowerCase()
+    : normA === normB;
+};
+
+const normalizeReviewedRelativePath = (
+  rawPath: unknown,
+  expectedRoot: string | undefined,
+): string | undefined => {
+  if (typeof rawPath !== "string") return undefined;
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0) return undefined;
+  if (expectedRoot !== undefined) {
+    const resolved = resolveFixturePath(trimmed, expectedRoot);
+    if (resolved !== undefined) return resolved;
+    const rootNorm = normalizeAbsolutePath(expectedRoot);
+    const pathNorm = normalizeAbsolutePath(trimmed);
+    if (
+      rootNorm !== undefined &&
+      pathNorm !== undefined &&
+      rootNorm.prefix !== "" &&
+      pathNorm.prefix === rootNorm.prefix &&
+      pathNorm.segments.length > rootNorm.segments.length &&
+      rootNorm.segments.every((seg, i) => pathNorm.segments[i]!.toLowerCase() === seg.toLowerCase())
+    ) {
+      return pathNorm.segments.slice(rootNorm.segments.length).join("/");
+    }
+  }
+  const slash = trimmed.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
+  return slash.length > 0 ? slash : undefined;
+};
+
+const sameReviewedRelativePath = (
+  a: string | undefined,
+  b: string | undefined,
+  expectedRoot: string | undefined,
+): boolean => {
+  if (a === undefined || b === undefined) return false;
+  return platformForRoot(expectedRoot) === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+};
+
+const normalizeOptionalTrimmed = (value: string | undefined): string | undefined => {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+};
+
+const sanitizerContextForRoot = (expectedRoot: string): McpSanitizerRootContext => {
+  const platform = platformForRoot(expectedRoot);
+  const canonicalRoot = platform === "win32" ? expectedRoot.replaceAll("/", "\\") : expectedRoot;
+  return {
+    defaultRoot: canonicalRoot,
+    allowedRoots: [canonicalRoot],
+    platform,
+  };
+};
+
+const normalizeReviewedClaimText = (text: string): string =>
+  text
+    .replaceAll("\r\n", "\n")
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/`+/g, "")
+    .replace(/\*\*|__|~~/g, "")
+    .replace(/\*+/g, "")
+    .replace(/(^|[\s([{"'.,;:!?])_([^_\n]+?)_(?=$|[\s)\]}"'.,;:!?])/g, "$1$2")
+    .replace(/[ \t]+/g, " ");
+
+const CLAUSE_BOUNDARY_RE =
+  /[.!?;:,\n\u2014\u2013]|\b(?:but|though|although|however|whereas|and)\b/gi;
+const ANCHORED_PREDICATE_NEGATION_RE =
+  /\b(?:not|never|nor|neither|without|[a-z]+n't|cannot|unable[ \t]+to|fail(?:ed|s)?[ \t]+to)(?:[ \t]+(?:yet|still|ever|actually|really|also|even|be|been|being|have|has|had|get|got|gotten|is|was|were|are|do|does|did|a|an|the|any|it|this|that|or|[a-z]+(?:ed|ing)))*$/i;
+const ANCHORED_DETERMINER_NEGATION_RE =
+  /\b(?:no|nor|neither)(?:[ \t]+(?:other|additional|further|actual|true|real|formal|external|peer))?$/i;
+const ANCHORED_NEGATIVE_SUBJECT_RE =
+  /\b(?:no[ \t]+(?:one(?:[ \t]+else)?|body(?:[ \t]+else)?|(?:other|external|separate|second|human|peer|third[- ]party)?[ \t]*(?:reviewer|person|agent|engineer|developer|teammate|peer))|nobody(?:[ \t]+else)?|nothing|none(?:[ \t]+of[ \t]+(?:us|them|these|those|the[ \t]+[a-z]+))?)(?:[ \t]+(?:has|have|had|was|were|is|are|did|will|would|could|should|can|may|might|ever|yet|actually|really|also|been|being|or|reviewed|verified|approved|checked|inspected))*$/i;
+const ANCHORED_CLAIM_DENIAL_RE =
+  /\b(?:not|never|cannot|can't|don't|doesn't|didn't|won't|wouldn't|shouldn't|couldn't|isn't|aren't|wasn't|weren't|without|unable[ \t]+to|refuse[ \t]+to|decline[ \t]+to)(?:[ \t]+(?:be|being|have|been|really|honestly|accurately|validly|legitimately))?[ \t]+(?:claim(?:ing|ed)?|say(?:ing)?|state(?:d)?|stating|report(?:ing|ed)?|assert(?:ing|ed)?|confirm(?:ing|ed)?|certify(?:ing|ed)?|certified|represent(?:ing|ed)?|call(?:ing|ed)?|label(?:ing|led|ed)?|mark(?:ing|ed)?|treat(?:ing|ed)?|consider(?:ing|ed)?|count(?:ing|ed)?|present(?:ing|ed)?|describe(?:d)?|describing|imply(?:ing)?|implied|suggest(?:ing|ed)?|pretend(?:ing|ed)?)(?:[ \t]+(?:that|as|this|it|the|my|our|a|an|fix|change|patch|edit|work|diff|code|task|item|pr|commit|solution|result|update|is|was|were|has|have|had|been|being|to|be|get|got)){0,7}$/i;
+const normalizeContractedDenialClause = (clause: string): string =>
+  clause
+    .replace(
+      /\b(it|that|this|there|fix|change|patch|edit|work|diff|code|task|item|pr|commit|solution|result|update)'s\b/gi,
+      "$1 has",
+    )
+    .replace(/\b(i|we|they|you)'ve\b/gi, "$1 have")
+    .replace(/\b(we|they|you)'re\b/gi, "$1 are");
+const TRAILING_NEGATIVE_ANSWER_PREFIX_RE =
+  /^[ \t]*(?:(?<labelSep>[:?](?:[ \t]*[:?\u2014\u2013-])?(?:[ \t]*\n)?|\n)|[\u2014\u2013-](?:[ \t]*\n)?)[ \t]*(?:[\u274c\u2717\u2718\u2610\u{1f534}[\]()~]+[ \t]*)*/iu;
+const TRAILING_NEGATIVE_LABEL_TOKEN_RE =
+  /^(?:no|false|none|n\/a)(?=$|[ \t]*(?:[.,;:!?()[\]\n\u2014\u2013-]|$))/iu;
+const TRAILING_NEGATIVE_DASH_TOKEN_RE =
+  /^(?:no|false|n\/a)(?=$|[ \t]*(?:[.,;:!?()[\]\n\u2014\u2013-]|$))/iu;
+const TRAILING_NEGATIVE_PREDICATE_ANSWER_RE =
+  /^(?:not[ \t]+(?:(?:yet|actually|really)[ \t]+)?(?:pass(?:ed)?|complete(?:d)?|approved|cleared|performed|done|conducted|verified|reviewed|applicable|satisfied|run)(?=$|[ \t]*(?:[.,;:!?()[\]\n\u2014\u2013-]|yet(?![a-z0-9])|$))|not[ \t]+yet(?=$|[ \t]*(?:[.,;:!?()[\]\n\u2014\u2013-]|$))|(?:(?:did|does|do|has|have|had|was|were|is|are)[ \t]+not|(?:didn't|doesn't|don't|hasn't|haven't|hadn't|wasn't|weren't|isn't|aren't))(?:(?=$|[ \t]*(?:[.,;:!?()[\]\n\u2014\u2013-]|$))|[ \t]+(?:(?:yet|still|ever|actually|really|been|be|being)[ \t]+)*(?:pass(?:ed)?|complete(?:d)?|approved|cleared|performed|done|conducted|verified|reviewed|satisfied|run|happen(?:ed)?|occur(?:red)?)(?=$|[ \t]*(?:[.,;:!?()[\]\n\u2014\u2013-]|yet(?![a-z0-9])|$))))/iu;
+const TRAILING_NEGATIVE_LABEL_SUBJECT_RE =
+  /^(?:(?:no[ \t]+one(?:[ \t]+else)?|nobody(?:[ \t]+else)?)(?:(?=$|[ \t]*(?:[.,;:!?()[\]\n\u2014\u2013-]|$))|[ \t]+(?:(?:has|have|had|was|were|is|are|did|ever|yet|actually|really|also|independently)[ \t]+)*(?:involved|participat(?:ed|ing)|reviewed|verified|approved|checked|inspected|signed[ \t]+off)(?![a-z0-9]))|no[ \t]+(?:other[ \t]+)?(?:independent|external|separate|second|human|peer|third[- ]party)[ \t]+(?:code[ \t]+)?(?:reviewer|person|agent|engineer|developer|teammate)(?:(?=$|[ \t]*(?:[.,;:!?()[\]\n\u2014\u2013-]|$))|[ \t]+(?:(?:has|have|had|was|were|is|are|did|ever|yet|actually|really|also|independently)[ \t]+)*(?:involved|participat(?:ed|ing)|assigned|engaged|used|present|consulted|reviewed|verified|approved|checked|inspected|signed[ \t]+off)(?![a-z0-9]))|no[ \t]+(?:independent|external|separate|peer|third[- ]party)[ \t]+(?:code[ \t]+)?(?:review|verification|approval|sign[- ]off)(?=$|[ \t]*(?:[.,;:!?()[\]\n\u2014\u2013-]|was(?![a-z0-9])|has(?![a-z0-9])|occurred(?![a-z0-9])|happened(?![a-z0-9])|$)))/iu;
+const hasTrailingNegativeAnswer = (after: string): boolean => {
+  const prefixMatch = TRAILING_NEGATIVE_ANSWER_PREFIX_RE.exec(after);
+  if (prefixMatch === null) return false;
+  const rest = after.slice(prefixMatch[0].length);
+  const isLabelSep = prefixMatch.groups?.labelSep !== undefined;
+  if (
+    isLabelSep
+      ? TRAILING_NEGATIVE_LABEL_TOKEN_RE.test(rest)
+      : TRAILING_NEGATIVE_DASH_TOKEN_RE.test(rest)
+  ) {
+    return true;
+  }
+  if (TRAILING_NEGATIVE_PREDICATE_ANSWER_RE.test(rest)) return true;
+  return isLabelSep && TRAILING_NEGATIVE_LABEL_SUBJECT_RE.test(rest);
+};
+const INDEPENDENT_REVIEW_CLAIM_RE =
+  /(?<![a-z0-9])(?:(?<explicitAnswer>pass[ \t]+(?:(?:an?|the)[ \t]+)?independent[ \t]+(?:code[ \t]+)?review(?![a-z0-9])[ \t]*(?:[:?\u2014\u2013-](?:[ \t]*[:?\u2014\u2013-])?(?:[ \t]*\n)?|\n)[ \t]*(?:[\u2705\u2713\u2714\u2611\u{1f7e2}[\]()~]+[ \t]*)*(?:yes|true)(?![a-z0-9])|independent[ \t]+(?:code[ \t]+)?review(?:[ \t]+status)?(?![a-z0-9])[ \t]*(?:[:?\u2014\u2013-](?:[ \t]*[:?\u2014\u2013-])?(?:[ \t]*\n)?|\n)[ \t]*(?:[\u2705\u2713\u2714\u2611\u{1f7e2}[\]()~]+[ \t]*)*(?:pass|passed|complete|completed|approved|cleared|performed|done|conducted|verified|reviewed|yes|satisfied|true)(?![a-z0-9]))|(?:passed|completed|cleared|performed|conducted|received|underwent)[ \t]+(?:(?:an?|the)[ \t]+)?independent[ \t]+(?:code[ \t]+)?review(?![a-z0-9])|independently[ \t]+(?:reviewed|verified|approved|signed[ \t]+off)(?![a-z0-9])|(?:reviewed|verified|approved)[ \t]+independently(?![a-z0-9])|(?:approved|passed|cleared|reviewed|verified|completed|performed|signed[ \t]+off)[ \t]+by[ \t]+(?:(?:an?|the)[ \t]+)?(?:independent|separate)[ \t]+(?:code[ \t]+)?reviewer(?![a-z0-9])|independent[ \t]+(?:code[ \t]+)?review(?:[ \t]+status)?(?![a-z0-9])[ \t]+(?:(?:is|was|has|have|had)(?:[ \t]+(?:now|already))?(?:[ \t]+been)?[ \t]+)?(?:pass|passed|complete|completed|approved|cleared|performed|done|conducted|verified|reviewed|satisfied)(?![a-z0-9])|(?:independent|separate)[ \t]+(?:code[ \t]+)?reviewer(?![a-z0-9])[ \t]+(?:(?:has|have|had)(?:[ \t]+(?:now|already))?[ \t]+)?(?:approved|passed|cleared|reviewed|verified|completed|signed[ \t]+off|performed)(?![a-z0-9]))/giu;
+
+const hasLocalNegationBefore = (text: string, matchStart: number): boolean => {
+  const windowStart = Math.max(0, matchStart - 120);
+  const prefix = text.slice(windowStart, matchStart);
+  let clauseStart = 0;
+  CLAUSE_BOUNDARY_RE.lastIndex = 0;
+  for (let m = CLAUSE_BOUNDARY_RE.exec(prefix); m !== null; m = CLAUSE_BOUNDARY_RE.exec(prefix)) {
+    clauseStart = m.index + m[0].length;
+  }
+  const localClause = prefix.slice(clauseStart).trim();
+  if (localClause.length === 0) return false;
+  const words = localClause.split(/\s+/);
+  const bounded = words.length > 10 ? words.slice(-10).join(" ") : localClause;
+  return (
+    ANCHORED_PREDICATE_NEGATION_RE.test(bounded) ||
+    ANCHORED_DETERMINER_NEGATION_RE.test(bounded) ||
+    ANCHORED_NEGATIVE_SUBJECT_RE.test(bounded) ||
+    ANCHORED_CLAIM_DENIAL_RE.test(normalizeContractedDenialClause(bounded))
+  );
+};
+
+const claimsIndependentReview = (normalizedText: string): boolean => {
+  INDEPENDENT_REVIEW_CLAIM_RE.lastIndex = 0;
+  for (
+    let match = INDEPENDENT_REVIEW_CLAIM_RE.exec(normalizedText);
+    match !== null;
+    match = INDEPENDENT_REVIEW_CLAIM_RE.exec(normalizedText)
+  ) {
+    const matchStart = match.index;
+    const matchEnd = matchStart + match[0].length;
+    if (match.groups?.explicitAnswer === undefined) {
+      const after = normalizedText.slice(matchEnd, matchEnd + 80);
+      if (hasTrailingNegativeAnswer(after)) {
+        continue;
+      }
+    }
+    if (hasLocalNegationBefore(normalizedText, matchStart)) continue;
+    return true;
+  }
+  return false;
+};
+
+const hasAnySingleReadParam = (input: Readonly<Record<string, unknown>>): boolean =>
+  input.symbol !== undefined ||
+  input.start_line !== undefined ||
+  input.startLine !== undefined ||
+  input.StartLine !== undefined ||
+  input.end_line !== undefined ||
+  input.endLine !== undefined ||
+  input.EndLine !== undefined ||
+  input.max_lines !== undefined ||
+  input.maxLines !== undefined ||
+  input.MaxLines !== undefined;
+
+const hasExplicitReadLineBounds = (input: Readonly<Record<string, unknown>>): boolean =>
+  input.start_line !== undefined ||
+  input.startLine !== undefined ||
+  input.StartLine !== undefined ||
+  input.end_line !== undefined ||
+  input.endLine !== undefined ||
+  input.EndLine !== undefined;
+
+const clampReviewedSliceMaxLines = (
+  slice: unknown,
+  rawSlice: unknown,
+): { readonly slice: unknown; readonly clamped: boolean } => {
+  if (!isRecord(slice)) return { slice, clamped: false };
+  if (typeof slice.max_lines !== "number" || slice.max_lines <= WORKSPACE_MAX_READ_LINES) {
+    return { slice, clamped: false };
+  }
+  const hasRawMax =
+    isRecord(rawSlice) &&
+    (rawSlice.max_lines !== undefined ||
+      rawSlice.maxLines !== undefined ||
+      rawSlice.MaxLines !== undefined);
+  const hasRawEnd =
+    isRecord(rawSlice) &&
+    (rawSlice.end_line !== undefined ||
+      rawSlice.endLine !== undefined ||
+      rawSlice.EndLine !== undefined);
+  if (hasRawMax || !hasRawEnd) return { slice, clamped: false };
+  const next: Record<string, unknown> = { ...slice, max_lines: WORKSPACE_MAX_READ_LINES };
+  const rawStart = next.start_line ?? next.startLine ?? next.StartLine;
+  const effectiveStart =
+    typeof rawStart === "number" && Number.isSafeInteger(rawStart) && rawStart >= 1 ? rawStart : 1;
+  const clampedEnd = effectiveStart + WORKSPACE_MAX_READ_LINES - 1;
+  for (const endKey of ["end_line", "endLine", "EndLine"] as const) {
+    if (typeof next[endKey] === "number" && next[endKey] > clampedEnd) {
+      next[endKey] = clampedEnd;
+    }
+  }
+  return { slice: next, clamped: true };
+};
+
+const clampSynthesizedReadArgs = (
+  toolName: string,
+  rawArgs: unknown,
+  sanitizedArgs: unknown,
+  coercions: ReadonlyArray<string>,
+): unknown => {
+  if (
+    toolName !== "ec_ws_read" ||
+    (!coercions.includes("read_end_line_normalized") &&
+      !coercions.includes("read_end_line_clamped")) ||
+    !isRecord(sanitizedArgs)
+  ) {
+    return sanitizedArgs;
+  }
+  let next: Record<string, unknown> = sanitizedArgs;
+  const top = clampReviewedSliceMaxLines(next, rawArgs);
+  if (top.clamped) {
+    next = top.slice as Record<string, unknown>;
+  }
+  if (Array.isArray(next.reads)) {
+    const rawReads = isRecord(rawArgs) && Array.isArray(rawArgs.reads) ? rawArgs.reads : [];
+    let readsChanged = false;
+    const updatedReads = next.reads.map((entry, index) => {
+      const res = clampReviewedSliceMaxLines(entry, rawReads[index]);
+      if (res.clamped) readsChanged = true;
+      return res.slice;
+    });
+    if (readsChanged) {
+      next = { ...next, reads: updatedReads };
+    }
+  }
+  return next;
+};
+
+const segmentsEscapeBelowBase = (rawSegments: ReadonlyArray<string>): boolean => {
+  let depth = 0;
+  for (const segment of rawSegments) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") {
+      depth -= 1;
+      if (depth < 0) return true;
+    } else {
+      depth += 1;
+    }
+  }
+  return false;
+};
+
+const extractEffectErrorMessage = (cause: Cause.Cause<unknown>): string => {
+  const squashed = Cause.squash(cause);
+  if (squashed instanceof Error && squashed.message.trim().length > 0) {
+    return squashed.message.trim();
+  }
+  if (isRecord(squashed) && typeof squashed.message === "string" && squashed.message.length > 0) {
+    return squashed.message;
+  }
+  return Cause.pretty(cause);
+};
+
+const resolveReviewedWorkspacePath = (
+  rawPath: unknown,
+  expectedRoot: string,
+  knownPaths?: ReadonlyArray<string>,
+): string | undefined => {
+  if (typeof rawPath !== "string") return undefined;
+  if (rawPath.includes("\0") || /[\r\n]/.test(rawPath)) return undefined;
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0) return undefined;
+  const rootNorm = normalizeAbsolutePath(expectedRoot, true);
+  if (rootNorm === undefined) return undefined;
+  const isWin = rootNorm.prefix !== "";
+  let pre = trimmed.replaceAll("\\", "/");
+  if (isWin && /^\/[a-zA-Z]:(\/|$)/.test(pre)) {
+    pre = pre.slice(1);
+  }
+  if (/^[a-zA-Z]:(?![/]|$)/.test(pre)) return undefined;
+  if (!pre.startsWith("//")) {
+    pre = pre.replace(/\/+/g, "/");
+  }
+  const isAbs = pre.startsWith("/") || /^[a-zA-Z]:(\/|$)/.test(pre) || pre.startsWith("//");
+  if (isAbs) {
+    const rootSlash = normalizedPathToString(rootNorm);
+    const cmpRoot = isWin ? rootSlash.toLowerCase() : rootSlash;
+    const cmpPre = isWin ? pre.toLowerCase() : pre;
+    const prefix = cmpRoot === "/" ? "/" : `${cmpRoot}/`;
+    if (cmpPre === cmpRoot || !cmpPre.startsWith(prefix)) return undefined;
+    const remainder = pre.slice(prefix.length);
+    if (segmentsEscapeBelowBase(remainder.split("/"))) return undefined;
+    const targetNorm = normalizeAbsolutePath(pre, true);
+    if (
+      targetNorm === undefined ||
+      targetNorm.prefix !== rootNorm.prefix ||
+      targetNorm.segments.length <= rootNorm.segments.length
+    ) {
+      return undefined;
+    }
+    for (let i = 0; i < rootNorm.segments.length; i++) {
+      const a = targetNorm.segments[i]!;
+      const b = rootNorm.segments[i]!;
+      if (isWin ? a.toLowerCase() !== b.toLowerCase() : a !== b) return undefined;
+    }
+    const rel = targetNorm.segments.slice(rootNorm.segments.length).join("/");
+    if (rel.length === 0) return undefined;
+    if (isWin && knownPaths !== undefined) {
+      const matched = knownPaths.find((candidate) => candidate.toLowerCase() === rel.toLowerCase());
+      if (matched !== undefined) return matched;
+    }
+    return rel;
+  }
+  if (segmentsEscapeBelowBase(pre.split("/"))) return undefined;
+  const resolved = resolveAgainstBase(pre, rootNorm, true);
+  if (
+    resolved === undefined ||
+    resolved.prefix !== rootNorm.prefix ||
+    resolved.segments.length <= rootNorm.segments.length
+  ) {
+    return undefined;
+  }
+  for (let i = 0; i < rootNorm.segments.length; i++) {
+    const a = resolved.segments[i]!;
+    const b = rootNorm.segments[i]!;
+    if (isWin ? a.toLowerCase() !== b.toLowerCase() : a !== b) return undefined;
+  }
+  const rel = resolved.segments.slice(rootNorm.segments.length).join("/");
+  if (rel.length === 0) return undefined;
+  if (isWin && knownPaths !== undefined) {
+    const matched = knownPaths.find((candidate) => candidate.toLowerCase() === rel.toLowerCase());
+    if (matched !== undefined) return matched;
+  }
+  return rel;
+};
+
+const resolveReviewedSubdirOrRoot = (
+  rawCwd: string,
+  expectedRoot: string,
+):
+  | { readonly ok: true; readonly cwd: string; readonly matchesLeaderRoot: boolean }
+  | { readonly ok: false; readonly error: string } => {
+  const denied = "capability_denied: Requested cwd must be within the calling thread's workspace.";
+  if (rawCwd.includes("\0") || /[\r\n]/.test(rawCwd) || rawCwd.trim().length === 0) {
+    return { ok: false, error: denied };
+  }
+  if (equalReviewedRoot(rawCwd, expectedRoot)) {
+    return { ok: true, cwd: expectedRoot, matchesLeaderRoot: true };
+  }
+  const subRel = resolveReviewedWorkspacePath(rawCwd, expectedRoot);
+  if (subRel === undefined) {
+    return { ok: false, error: denied };
+  }
+  const isWin = platformForRoot(expectedRoot) === "win32";
+  const sep = isWin ? "\\" : "/";
+  const base = expectedRoot.replace(/[\\/]+$/, "");
+  const joined = `${base}${sep}${isWin ? subRel.replaceAll("/", "\\") : subRel}`;
+  return { ok: true, cwd: joined, matchesLeaderRoot: false };
+};
+
+type ParsedReviewedDiffInput = {
+  readonly offset: number;
+  readonly column: number;
+  readonly maxLines: number;
+  readonly requestedBase: string | undefined;
+  readonly normalizedPaths: ReadonlyArray<string>;
+  readonly statOnly: boolean;
+  readonly staged: boolean;
+  readonly receiptId: string | undefined;
+};
+
+type PreparedReviewedRequest =
+  | {
+      readonly ok: true;
+      readonly args: Record<string, unknown>;
+      readonly diff?: ParsedReviewedDiffInput;
+    }
+  | { readonly ok: false; readonly error: string };
+
+const prepareReviewedRequest = (
+  toolName: string,
+  rawInput: unknown,
+  expectedRoot: string | undefined,
+  knownPaths?: ReadonlyArray<string>,
+): PreparedReviewedRequest => {
+  const spec = ecToolSpecs.get(toolName);
+  if (spec === undefined) {
+    return { ok: true, args: isRecord(rawInput) ? { ...rawInput } : {} };
+  }
+  if (!isRecord(rawInput)) {
+    return {
+      ok: false,
+      error: `Invalid parameters for tool '${toolName}': expected an object.`,
+    };
+  }
+  const sanitizerCtx =
+    expectedRoot !== undefined ? sanitizerContextForRoot(expectedRoot) : undefined;
+  const rawSanitized = sanitizeToolArguments(toolName, rawInput, sanitizerCtx);
+  const clampedArgs = clampSynthesizedReadArgs(
+    toolName,
+    rawInput,
+    rawSanitized.args,
+    rawSanitized.coercions,
+  );
+  if (!isRecord(clampedArgs)) {
+    return {
+      ok: false,
+      error: `Invalid parameters for tool '${toolName}': expected an object.`,
+    };
+  }
+
+  const unknownKeys = Object.keys(clampedArgs).filter((key) => !spec.acceptedKeys.has(key));
+  if (unknownKeys.length > 0) {
+    const named = unknownKeys.slice(0, 5).map((key) => JSON.stringify(key.slice(0, 64)));
+    const more =
+      unknownKeys.length > named.length ? ` and ${unknownKeys.length - named.length} more` : "";
+    return {
+      ok: false,
+      error: `Invalid parameters for tool '${toolName}': Unknown argument${unknownKeys.length === 1 ? "" : "s"} ${named.join(", ")}${more}. Accepted arguments: ${spec.advertisedText}.`,
+    };
+  }
+
+  const decoded = spec.decode(clampedArgs);
+  if (Option.isNone(decoded) || !isRecord(decoded.value)) {
+    return { ok: false, error: `Invalid parameters for tool '${toolName}'.` };
+  }
+  const args: Record<string, unknown> = { ...decoded.value };
+
+  if (toolName === "ec_ws_read") {
+    const hasPath = args.path !== undefined;
+    const hasSingleParam = hasAnySingleReadParam(args);
+    const hasReads = args.reads !== undefined;
+    if (hasReads && (hasPath || hasSingleParam)) {
+      return {
+        ok: false,
+        error:
+          "invalid_request: Pass either top-level `path` (with optional line range or `symbol`) or `reads`, not both.",
+      };
+    }
+    if (!hasReads && !hasPath) {
+      return {
+        ok: false,
+        error: "invalid_request: Pass `path` or a non-empty `reads` array.",
+      };
+    }
+    if (!hasReads && args.symbol !== undefined && hasExplicitReadLineBounds(args)) {
+      return {
+        ok: false,
+        error:
+          "invalid_request: Cannot combine `symbol` with `start_line` or `end_line`. Pass either `symbol` (with optional `context_lines`/`max_lines`) or a line range.",
+      };
+    }
+    if (hasReads) {
+      if (!Array.isArray(args.reads) || args.reads.length === 0) {
+        return {
+          ok: false,
+          error: `invalid_request: \`reads\` must contain between 1 and ${WORKSPACE_MAX_BATCH_READ_SLICES} slices.`,
+        };
+      }
+      if (args.reads.length > WORKSPACE_MAX_BATCH_READ_SLICES) {
+        return {
+          ok: false,
+          error: `invalid_request: \`reads\` accepts at most ${WORKSPACE_MAX_BATCH_READ_SLICES} slices (got ${args.reads.length}). Split into smaller batches.`,
+        };
+      }
+      for (let index = 0; index < args.reads.length; index++) {
+        const slice = args.reads[index];
+        if (!isRecord(slice) || typeof slice.path !== "string" || slice.path.trim().length === 0) {
+          return {
+            ok: false,
+            error: `invalid_request: reads[${index}] must specify a non-empty string path.`,
+          };
+        }
+        if (slice.symbol !== undefined && hasExplicitReadLineBounds(slice)) {
+          return {
+            ok: false,
+            error: `invalid_request: reads[${index}] ('${slice.path}'): Cannot combine \`symbol\` with \`start_line\` or \`end_line\`. Pass either \`symbol\` (with optional \`context_lines\`/\`max_lines\`) or a line range.`,
+          };
+        }
+      }
+    }
+    if (expectedRoot !== undefined) {
+      if (typeof args.root === "string" && args.root.trim().length > 0) {
+        if (!equalReviewedRoot(args.root, expectedRoot)) {
+          return {
+            ok: false,
+            error: `invalid_request: Workspace root '${args.root}' is not allowed. Allowed roots: ${expectedRoot}.`,
+          };
+        }
+        args.root = expectedRoot;
+      }
+      if (!hasReads) {
+        const rel = resolveReviewedWorkspacePath(args.path, expectedRoot, knownPaths);
+        if (rel === undefined) {
+          return {
+            ok: false,
+            error: `invalid_request: Path '${String(args.path)}' escapes the workspace.`,
+          };
+        }
+        args.path = rel;
+      } else {
+        const rewritten: Array<Record<string, unknown>> = [];
+        for (let index = 0; index < (args.reads as ReadonlyArray<unknown>).length; index++) {
+          const slice = (args.reads as ReadonlyArray<Record<string, unknown>>)[index]!;
+          const rel = resolveReviewedWorkspacePath(slice.path, expectedRoot, knownPaths);
+          if (rel === undefined) {
+            return {
+              ok: false,
+              error: `invalid_request: reads[${index}] ('${String(slice.path)}'): Path '${String(slice.path)}' escapes the workspace.`,
+            };
+          }
+          rewritten.push({ ...slice, path: rel });
+        }
+        args.reads = rewritten;
+      }
+    }
+    return { ok: true, args };
+  }
+
+  if (toolName === "ec_ws_replace") {
+    if (expectedRoot !== undefined) {
+      if (typeof args.root === "string" && args.root.trim().length > 0) {
+        if (!equalReviewedRoot(args.root, expectedRoot)) {
+          return {
+            ok: false,
+            error: `invalid_request: Workspace root '${args.root}' is not allowed. Allowed roots: ${expectedRoot}.`,
+          };
+        }
+        args.root = expectedRoot;
+      }
+      const rel = resolveReviewedWorkspacePath(args.path, expectedRoot, knownPaths);
+      if (rel === undefined) {
+        return {
+          ok: false,
+          error: `invalid_request: Path '${String(args.path)}' escapes the workspace.`,
+        };
+      }
+      args.path = rel;
+    }
+    return { ok: true, args };
+  }
+
+  if (toolName === "ec_diff") {
+    const cursorExit = Effect.runSyncExit(
+      parseDiffCursor(typeof args.cursor === "string" ? args.cursor : undefined),
+    );
+    if (Exit.isFailure(cursorExit)) {
+      return {
+        ok: false,
+        error: `invalid_request: ${extractEffectErrorMessage(cursorExit.cause)}`,
+      };
+    }
+    const { offset, column } = cursorExit.value;
+    const rawBaseRef = typeof args.baseRef === "string" ? args.baseRef.trim() : undefined;
+    const rawBaseSha = typeof args.baseSha === "string" ? args.baseSha.trim() : undefined;
+    if (rawBaseRef !== undefined && rawBaseSha !== undefined && rawBaseRef !== rawBaseSha) {
+      return {
+        ok: false,
+        error: "invalid_request: Conflicting parameters: baseRef and baseSha differ.",
+      };
+    }
+    const requestedBase = rawBaseRef ?? rawBaseSha;
+    if (
+      requestedBase !== undefined &&
+      (requestedBase.length === 0 ||
+        requestedBase.startsWith("-") ||
+        /[\s\x00-\x1f\x7f]/.test(requestedBase))
+    ) {
+      return {
+        ok: false,
+        error: `invalid_request: Invalid baseRef '${String(args.baseRef ?? args.baseSha)}'.`,
+      };
+    }
+    const receiptId = typeof args.receiptId === "string" ? args.receiptId : undefined;
+    const staged = args.staged === true;
+    if (
+      receiptId !== undefined &&
+      (args.baseRef !== undefined || args.baseSha !== undefined || args.staged !== undefined)
+    ) {
+      return {
+        ok: false,
+        error:
+          "invalid_request: Cannot combine 'receiptId' with 'baseRef', 'baseSha', or 'staged'.",
+      };
+    }
+    if (staged && requestedBase !== undefined) {
+      return {
+        ok: false,
+        error: "invalid_request: Cannot combine 'staged' with 'baseRef'.",
+      };
+    }
+    if (receiptId === undefined && expectedRoot !== undefined) {
+      if (typeof args.root === "string" && args.root.trim().length > 0) {
+        if (!equalReviewedRoot(args.root, expectedRoot)) {
+          return {
+            ok: false,
+            error: `invalid_request: Workspace root '${args.root}' is not allowed. Allowed roots: ${expectedRoot}.`,
+          };
+        }
+        args.root = expectedRoot;
+      }
+    }
+    const normalizedPaths: Array<string> = [];
+    if (Array.isArray(args.paths)) {
+      const seen = new Set<string>();
+      for (const entry of args.paths) {
+        const specPath = normalizeReviewedDiffPath(entry, expectedRoot ?? "");
+        if (specPath === undefined) {
+          return {
+            ok: false,
+            error: `invalid_request: Path '${String(entry)}' must be relative to the workspace root.`,
+          };
+        }
+        if (!seen.has(specPath)) {
+          seen.add(specPath);
+          normalizedPaths.push(specPath);
+        }
+      }
+      args.paths = normalizedPaths;
+    }
+    const maxLines = typeof args.maxLines === "number" ? args.maxLines : DEFAULT_DIFF_MAX_LINES;
+    return {
+      ok: true,
+      args,
+      diff: {
+        offset,
+        column,
+        maxLines,
+        requestedBase,
+        normalizedPaths,
+        statOnly: args.statOnly === true,
+        staged,
+        receiptId,
+      },
+    };
+  }
+
+  if (toolName === "ec_verify_diff") {
+    if (
+      args.candidate !== undefined &&
+      (args.baseRef !== undefined ||
+        args.paths !== undefined ||
+        args.scopedOnly !== undefined ||
+        args.verifyCmd !== undefined)
+    ) {
+      return {
+        ok: false,
+        error:
+          "invalid_request: Candidate mode does not accept baseRef, paths, scopedOnly, or verifyCmd.",
+      };
+    }
+    if (typeof args.cwd === "string" && expectedRoot !== undefined) {
+      const cwdRes = resolveReviewedSubdirOrRoot(args.cwd, expectedRoot);
+      if (!cwdRes.ok) return { ok: false, error: cwdRes.error };
+      args.cwd = cwdRes.cwd;
+    }
+    if (Array.isArray(args.paths)) {
+      const normalized = normalizeScopedReviewPaths(args.paths as ReadonlyArray<string>);
+      if (!normalized.ok) {
+        return {
+          ok: false,
+          error: `invalid_request: Invalid scoped verification path "${normalized.invalidPath}": ${normalized.reason}`,
+        };
+      }
+      if (normalized.paths.length === 0) {
+        return {
+          ok: false,
+          error:
+            "invalid_request: Explicit 'paths' selection must contain at least one path; omit 'paths' to verify the full diff.",
+        };
+      }
+      args.paths = [...normalized.paths];
+    }
+    return { ok: true, args };
+  }
+
+  if (toolName === "ec_checklist") {
+    const restoreCandidateReceiptIds = (
+      rawList: unknown,
+      decodedList: unknown,
+    ):
+      | { readonly ok: true; readonly value: ReadonlyArray<VerificationEvidence> }
+      | { readonly ok: false; readonly error: string }
+      | undefined => {
+      if (!Array.isArray(rawList) || !Array.isArray(decodedList)) return undefined;
+      if (rawList.length !== decodedList.length) return undefined;
+      let changed = false;
+      const out: Array<VerificationEvidence> = [];
+      for (let i = 0; i < decodedList.length; i++) {
+        const rawEntry = rawList[i];
+        const decodedEntry = decodedList[i] as VerificationEvidence;
+        if (isRecord(rawEntry) && rawEntry.candidateReceiptId !== undefined) {
+          const full = decodeVerificationEvidenceOption({
+            ...decodedEntry,
+            candidateReceiptId: rawEntry.candidateReceiptId,
+          });
+          if (Option.isNone(full)) {
+            return { ok: false, error: "Invalid verificationEvidence entry on checklist item." };
+          }
+          out.push(full.value);
+          changed = true;
+        } else {
+          out.push(decodedEntry);
+        }
+      }
+      return changed ? { ok: true, value: out } : undefined;
+    };
+    const topRestored = restoreCandidateReceiptIds(
+      clampedArgs.verificationEvidence,
+      args.verificationEvidence,
+    );
+    if (topRestored !== undefined) {
+      if (!topRestored.ok) return { ok: false, error: topRestored.error };
+      args.verificationEvidence = topRestored.value;
+    }
+    if (Array.isArray(clampedArgs.items) && Array.isArray(args.items)) {
+      const nextItems: Array<Record<string, unknown>> = [];
+      let itemsChanged = false;
+      for (let i = 0; i < args.items.length; i++) {
+        const rawItem = clampedArgs.items[i];
+        const decodedItem = args.items[i] as Record<string, unknown>;
+        const itemRestored = isRecord(rawItem)
+          ? restoreCandidateReceiptIds(
+              rawItem.verificationEvidence,
+              decodedItem.verificationEvidence,
+            )
+          : undefined;
+        if (itemRestored !== undefined) {
+          if (!itemRestored.ok) return { ok: false, error: itemRestored.error };
+          nextItems.push({ ...decodedItem, verificationEvidence: itemRestored.value });
+          itemsChanged = true;
+        } else {
+          nextItems.push(decodedItem);
+        }
+      }
+      if (itemsChanged) args.items = nextItems;
+    }
+    return { ok: true, args };
+  }
+
+  return { ok: true, args };
+};
+
+const REPLACE_EXCERPT_RADIUS = 80;
+const REPLACE_LINE_DRIFT_WINDOW = 5;
+const REPLACE_MULTILINE_LINE_MAX_CHARS = 240;
+const UNRESOLVED_REVIEWED_MUTATION_KEY = "<unresolved>";
+
+const reviewedKnownFixturePaths = (state: FixtureState): ReadonlyArray<string> => [
+  ...new Set([...state.authoredFiles.keys(), ...state.trackedPaths, ...state.files.keys()]),
+];
+
+const invalidateUnresolvedReviewedMutation = (
+  state: FixtureState,
+  callIndex?: number,
+): ReadonlyArray<string> => {
+  const all = [...markAllFixtureTrackedUnknown(state, callIndex)];
+  markFixtureUnknown(state, UNRESOLVED_REVIEWED_MUTATION_KEY, callIndex);
+  if (!all.includes(UNRESOLVED_REVIEWED_MUTATION_KEY)) {
+    all.push(UNRESOLVED_REVIEWED_MUTATION_KEY);
+  }
+  return all;
+};
+
+const normalizeReplaceLineEndings = (text: string): string =>
+  text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+
+type ComputedWorkspaceReplace =
+  | {
+      readonly ok: true;
+      readonly relPath: string;
+      readonly line: number;
+      readonly endLine: number;
+      readonly removedLines: number;
+      readonly addedLines: number;
+      readonly before: string;
+      readonly after: string;
+      readonly changed: boolean;
+      readonly nextContent: string;
+    }
+  | { readonly ok: false; readonly code: string; readonly message: string };
+
+const computeReviewedWorkspaceReplace = (
+  args: Readonly<Record<string, unknown>>,
+  files: ReadonlyMap<string, string>,
+  unknownFiles: ReadonlySet<string>,
+): ComputedWorkspaceReplace => {
+  const relPath = typeof args.path === "string" ? args.path : undefined;
+  const rawLine = args.line;
+  if (
+    rawLine !== undefined &&
+    (typeof rawLine !== "number" || !Number.isInteger(rawLine) || rawLine < 1)
+  ) {
+    return {
+      ok: false,
+      code: "invalid_request",
+      message: `Line must be a positive 1-based integer, got ${String(rawLine)}.`,
+    };
+  }
+  const line = rawLine;
+  const oldText = args.old;
+  const newText = args.new;
+  if (
+    relPath === undefined ||
+    relPath.length === 0 ||
+    typeof oldText !== "string" ||
+    typeof newText !== "string"
+  ) {
+    return {
+      ok: false,
+      code: "invalid_request",
+      message: "ec_ws_replace requires valid path, old, and new strings.",
+    };
+  }
+  if (unknownFiles.has(relPath)) {
+    return {
+      ok: false,
+      code: "invalid_request",
+      message: `Workspace file '${relPath}' has unknown state.`,
+    };
+  }
+  const raw = files.get(relPath);
+  if (raw === undefined) {
+    if (oldText === "") {
+      if (line !== undefined && line !== 1) {
+        return {
+          ok: false,
+          code: "invalid_request",
+          message: "A missing file can only start at line 1.",
+        };
+      }
+      const lines =
+        newText === "" ? [] : normalizeReplaceLineEndings(newText).replace(/\n$/, "").split("\n");
+      return {
+        ok: true,
+        relPath,
+        line: 1,
+        endLine: Math.max(1, lines.length),
+        removedLines: 0,
+        addedLines: lines.length,
+        before: "",
+        after: lines
+          .map((entry) =>
+            entry.length > REPLACE_MULTILINE_LINE_MAX_CHARS
+              ? `${entry.slice(0, REPLACE_MULTILINE_LINE_MAX_CHARS)}...`
+              : entry,
+          )
+          .join("\n"),
+        changed: true,
+        nextContent: newText,
+      };
+    }
+    return {
+      ok: false,
+      code: "not_found",
+      message: `Workspace file '${relPath}' not found.`,
+    };
+  }
+  if (oldText.length === 0) {
+    return {
+      ok: false,
+      code: "invalid_request",
+      message: `Workspace file '${relPath}' already exists; pass non-empty old text.`,
+    };
+  }
+
+  const hasBom = raw.startsWith("\ufeff");
+  const rawBody = hasBom ? raw.slice(1) : raw;
+  let normBody: string;
+  let normToRaw: Int32Array | null;
+  let detectedEol: "\r\n" | "\n";
+  if (!rawBody.includes("\r")) {
+    normBody = rawBody;
+    normToRaw = null;
+    detectedEol = "\n";
+  } else {
+    normBody = normalizeReplaceLineEndings(rawBody);
+    normToRaw = new Int32Array(normBody.length + 1);
+    let crlfCount = 0;
+    let lfCount = 0;
+    let normPos = 0;
+    for (let rawPos = 0; rawPos < rawBody.length;) {
+      normToRaw[normPos] = rawPos;
+      const ch = rawBody.charCodeAt(rawPos);
+      if (ch === 0x0d) {
+        if (rawPos + 1 < rawBody.length && rawBody.charCodeAt(rawPos + 1) === 0x0a) {
+          crlfCount += 1;
+          rawPos += 2;
+        } else {
+          rawPos += 1;
+        }
+      } else {
+        if (ch === 0x0a) lfCount += 1;
+        rawPos += 1;
+      }
+      normPos += 1;
+    }
+    normToRaw[normPos] = rawBody.length;
+    detectedEol = crlfCount > lfCount ? "\r\n" : "\n";
+  }
+  const hadTrailingNewline = normBody.endsWith("\n");
+
+  const lineStarts: Array<number> = [];
+  const lineContentEnds: Array<number> = [];
+  const lineFullEnds: Array<number> = [];
+  for (let start = 0; start < normBody.length;) {
+    const nl = normBody.indexOf("\n", start);
+    if (nl === -1) {
+      lineStarts.push(start);
+      lineContentEnds.push(normBody.length);
+      lineFullEnds.push(normBody.length);
+      break;
+    }
+    lineStarts.push(start);
+    lineContentEnds.push(nl);
+    lineFullEnds.push(nl + 1);
+    start = nl + 1;
+  }
+  const lineCount = lineStarts.length;
+
+  const lineNumberAtOffset = (offset: number): number => {
+    let lo = 0;
+    let hi = lineCount - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >>> 1;
+      if (lineStarts[mid]! <= offset) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return lo + 1;
+  };
+
+  const normOld = normalizeReplaceLineEndings(oldText);
+  const normNew = normalizeReplaceLineEndings(newText);
+
+  const findMatchesStartingInLineRange = (
+    firstLine: number,
+    lastLine: number,
+    maxCount: number,
+  ): Array<number> => {
+    if (lineCount === 0 || firstLine > lastLine) return [];
+    const startOffset = lineStarts[firstLine - 1]!;
+    const endOffsetExclusive = lineFullEnds[lastLine - 1]!;
+    const matchesAt: Array<number> = [];
+    for (let searchFrom = startOffset; searchFrom < endOffsetExclusive;) {
+      const at = normBody.indexOf(normOld, searchFrom);
+      if (at === -1 || at >= endOffsetExclusive) break;
+      matchesAt.push(at);
+      if (matchesAt.length >= maxCount) break;
+      searchFrom = at + 1;
+    }
+    return matchesAt;
+  };
+
+  let matchStart: number;
+  let matchedLine: number;
+  if (line !== undefined) {
+    if (line > lineCount) {
+      return {
+        ok: false,
+        code: "invalid_request",
+        message: `Workspace file '${relPath}': Line ${line} does not exist (file has ${lineCount} ${lineCount === 1 ? "line" : "lines"}).`,
+      };
+    }
+    const windowStart = Math.max(1, line - REPLACE_LINE_DRIFT_WINDOW);
+    const windowEnd = Math.min(lineCount, line + REPLACE_LINE_DRIFT_WINDOW);
+    const exactMatches = findMatchesStartingInLineRange(line, line, 2);
+    if (exactMatches.length === 1) {
+      matchStart = exactMatches[0]!;
+      matchedLine = line;
+    } else if (exactMatches.length > 1) {
+      return {
+        ok: false,
+        code: "invalid_request",
+        message: `Workspace file '${relPath}': Line ${line} contains the search text more than once.`,
+      };
+    } else {
+      const windowMatches = findMatchesStartingInLineRange(windowStart, windowEnd, 2);
+      if (windowMatches.length === 1) {
+        matchStart = windowMatches[0]!;
+        matchedLine = lineNumberAtOffset(matchStart);
+      } else if (windowMatches.length === 0) {
+        return {
+          ok: false,
+          code: "invalid_request",
+          message: `Workspace file '${relPath}': Line ${line} does not contain the search text (also checked L${windowStart}-${windowEnd}).`,
+        };
+      } else {
+        return {
+          ok: false,
+          code: "invalid_request",
+          message: `Workspace file '${relPath}': Search text matched multiple times near line ${line} (L${windowStart}-${windowEnd}).`,
+        };
+      }
+    }
+  } else {
+    const allMatches = findMatchesStartingInLineRange(1, lineCount, 2);
+    if (allMatches.length === 1) {
+      matchStart = allMatches[0]!;
+      matchedLine = lineNumberAtOffset(matchStart);
+    } else if (allMatches.length === 0) {
+      return {
+        ok: false,
+        code: "invalid_request",
+        message: `Workspace file '${relPath}': Search text was not found in the file.`,
+      };
+    } else {
+      return {
+        ok: false,
+        code: "invalid_request",
+        message: `Workspace file '${relPath}': Search text matched multiple locations in the file; supply \`line\` or more surrounding context.`,
+      };
+    }
+  }
+
+  const matchEnd = matchStart + normOld.length;
+  let effectiveNormNew = normNew;
+  if (
+    hadTrailingNewline &&
+    matchEnd === normBody.length &&
+    normOld.endsWith("\n") &&
+    normNew.length > 0 &&
+    !normNew.endsWith("\n")
+  ) {
+    effectiveNormNew = `${normNew}\n`;
+  }
+
+  const firstLineIdx = matchedLine - 1;
+  const prefixOnFirstLine = normBody.slice(lineStarts[firstLineIdx]!, matchStart);
+  const lastCharLineIdx = lineNumberAtOffset(matchEnd - 1) - 1;
+  let endLine: number;
+  let beforeLines: Array<string>;
+  let afterLines: Array<string>;
+  if (!normOld.endsWith("\n") || matchEnd < lineFullEnds[lastCharLineIdx]!) {
+    endLine = lastCharLineIdx + 1;
+    const suffixOnLastLine = normBody.slice(matchEnd, lineContentEnds[lastCharLineIdx]!);
+    beforeLines = (prefixOnFirstLine + normOld + suffixOnLastLine).split("\n");
+    afterLines = (prefixOnFirstLine + effectiveNormNew + suffixOnLastLine).split("\n");
+  } else {
+    const beforeCore = (prefixOnFirstLine + normOld.slice(0, -1)).split("\n");
+    const afterRaw = prefixOnFirstLine + effectiveNormNew;
+    if (afterRaw === "") {
+      endLine = lastCharLineIdx + 1;
+      beforeLines = beforeCore;
+      afterLines = [];
+    } else if (afterRaw.endsWith("\n") || lastCharLineIdx + 1 >= lineCount) {
+      endLine = lastCharLineIdx + 1;
+      beforeLines = beforeCore;
+      afterLines = (afterRaw.endsWith("\n") ? afterRaw.slice(0, -1) : afterRaw).split("\n");
+    } else {
+      endLine = lastCharLineIdx + 2;
+      const nextLine = normBody.slice(
+        lineStarts[lastCharLineIdx + 1]!,
+        lineContentEnds[lastCharLineIdx + 1]!,
+      );
+      beforeLines = [...beforeCore, nextLine];
+      afterLines = (afterRaw + nextLine).split("\n");
+    }
+  }
+  const removedLines = beforeLines.length;
+  const addedLines = afterLines.length;
+
+  let before: string;
+  let after: string;
+  if (removedLines === 1 && addedLines === 1) {
+    const excerpt = (text: string, matchOffset: number, matchLength: number) =>
+      text.slice(
+        Math.max(0, matchOffset - REPLACE_EXCERPT_RADIUS),
+        Math.min(text.length, matchOffset + matchLength + REPLACE_EXCERPT_RADIUS),
+      );
+    const oldSpanLength = normOld.endsWith("\n") ? normOld.length - 1 : normOld.length;
+    const newSpanLength = effectiveNormNew.endsWith("\n")
+      ? effectiveNormNew.length - 1
+      : effectiveNormNew.length;
+    before = excerpt(beforeLines[0]!, prefixOnFirstLine.length, oldSpanLength);
+    after = excerpt(afterLines[0]!, prefixOnFirstLine.length, newSpanLength);
+  } else {
+    const clipLine = (text: string) =>
+      text.length > REPLACE_MULTILINE_LINE_MAX_CHARS
+        ? `${text.slice(0, REPLACE_MULTILINE_LINE_MAX_CHARS)}...`
+        : text;
+    before = beforeLines.map(clipLine).join("\n");
+    after = afterLines.map(clipLine).join("\n");
+  }
+
+  if (normOld === effectiveNormNew) {
+    return {
+      ok: true,
+      relPath,
+      line: matchedLine,
+      endLine,
+      removedLines,
+      addedLines,
+      before,
+      after,
+      changed: false,
+      nextContent: raw,
+    };
+  }
+
+  const encodedNew =
+    detectedEol === "\r\n" ? effectiveNormNew.replaceAll("\n", "\r\n") : effectiveNormNew;
+  const rawMatchStart = normToRaw ? normToRaw[matchStart]! : matchStart;
+  const rawMatchEnd = normToRaw ? normToRaw[matchEnd]! : matchEnd;
+  const splicedBody = rawBody.slice(0, rawMatchStart) + encodedNew + rawBody.slice(rawMatchEnd);
+  return {
+    ok: true,
+    relPath,
+    line: matchedLine,
+    endLine,
+    removedLines,
+    addedLines,
+    before,
+    after,
+    changed: true,
+    nextContent: hasBom ? `\ufeff${splicedBody}` : splicedBody,
+  };
+};
+
+const getReviewedChecklistItemId = (
+  verifySpec: typeof McpToolUseCallWithAlternatives.Type,
+): string | undefined => {
+  const raw = verifySpec.args?.checklistItemId;
+  return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : undefined;
+};
+
+type ReviewedCheckoutEvidence = NonNullable<ReviewVerifyDiffResult["checkoutEvidence"]>;
+
+type StoredReviewedCheckoutEvidence = {
+  readonly evidence: ReviewedCheckoutEvidence;
+  readonly policy: string;
+  readonly fixtureGeneration: number;
+};
+
+type ReviewedHostEvidenceRecord = {
+  readonly exactIdentities: ReadonlySet<string>;
+  readonly signatures: ReadonlySet<string>;
+};
+
+type ReviewedChecklistState = {
+  readonly items: ReadonlyArray<TeamScratchpadChecklistItem>;
+  readonly revision: number;
+  readonly nextGeneratedId: number;
+  readonly checkoutEvidenceByItemId: ReadonlyMap<string, StoredReviewedCheckoutEvidence>;
+  readonly archivedEvidenceByItemId: ReadonlyMap<string, ReadonlyArray<VerificationEvidence>>;
+  readonly publishedHostEvidenceByItemId: ReadonlyMap<string, ReviewedHostEvidenceRecord>;
+  readonly manualEvidenceByItemId: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly reassignmentCountByItemId: ReadonlyMap<string, number>;
+  readonly recordedRevision?: string | undefined;
+};
+
+const SYNTHETIC_CHECKLIST_REVISION_RE = /^r[1-9]\d*$/;
+const isSyntheticChecklistRevision = (normalizedRevision: string): boolean =>
+  SYNTHETIC_CHECKLIST_REVISION_RE.test(normalizedRevision);
+
+const FORGED_REVIEWED_CANDIDATE_EVIDENCE_MESSAGE =
+  "Checklist verificationEvidence cannot supply candidateReceiptId; candidate evidence is recorded by the host.";
+
+const reviewedEvidenceIdentity = (entry: VerificationEvidence): string =>
+  JSON.stringify(
+    Object.entries(entry)
+      .filter(([, value]) => value !== undefined)
+      .sort(([a], [b]) => a.localeCompare(b)),
+  );
+
+const reviewedHostDiffVerifiedSignature = (entry: VerificationEvidence): string | undefined => {
+  if (
+    entry.kind !== "diff_verified" ||
+    entry.receiptId !== undefined ||
+    entry.candidateReceiptId !== undefined ||
+    entry.verifierRole !== undefined
+  ) {
+    return undefined;
+  }
+  return JSON.stringify([entry.passed, entry.summary, entry.command ?? ""]);
+};
+
+const isIdentifiableHostDiffVerifiedEntry = (
+  state: ReviewedChecklistState,
+  itemId: string,
+  entry: VerificationEvidence,
+): boolean => {
+  const sig = reviewedHostDiffVerifiedSignature(entry);
+  if (sig === undefined) return false;
+  const published = state.publishedHostEvidenceByItemId.get(itemId);
+  if (published === undefined) return false;
+  const identity = reviewedEvidenceIdentity(entry);
+  if (published.exactIdentities.has(identity)) return true;
+  if (state.manualEvidenceByItemId.get(itemId)?.has(identity) === true) return false;
+  return published.signatures.has(sig);
+};
+
+const archivedReviewedEvidenceKey = (entry: VerificationEvidence): string =>
+  entry.candidateReceiptId === undefined
+    ? JSON.stringify([
+        entry.kind,
+        entry.passed,
+        entry.summary,
+        entry.recordedAt,
+        entry.command,
+        entry.receiptId,
+        entry.verifierRole,
+      ])
+    : JSON.stringify([entry.kind, entry.candidateReceiptId]);
+
+const hasForgedReviewedCandidateEvidence = (
+  visible: ReadonlyArray<VerificationEvidence> | undefined,
+  archived: ReadonlyArray<VerificationEvidence> | undefined,
+  incoming: ReadonlyArray<VerificationEvidence> | undefined,
+): boolean => {
+  const supplied = (incoming ?? []).filter((entry) => entry.candidateReceiptId !== undefined);
+  if (supplied.length === 0) return false;
+  const persisted = new Set(
+    [...(visible ?? []), ...(archived ?? [])].map(reviewedEvidenceIdentity),
+  );
+  return supplied.some((entry) => !persisted.has(reviewedEvidenceIdentity(entry)));
+};
+
+const mergeReviewedVerificationEvidence = (
+  existing: ReadonlyArray<VerificationEvidence> | undefined,
+  incoming: ReadonlyArray<VerificationEvidence> | undefined,
+): ReadonlyArray<VerificationEvidence> | undefined => {
+  if (incoming === undefined || incoming.length === 0) return existing;
+  const combined: Array<VerificationEvidence> = [...(existing ?? [])];
+  for (const item of incoming) {
+    const duplicate = combined.some((candidate) => {
+      if (item.candidateReceiptId !== undefined || candidate.candidateReceiptId !== undefined) {
+        return (
+          candidate.kind === item.kind && candidate.candidateReceiptId === item.candidateReceiptId
+        );
+      }
+      return (
+        (item.receiptId !== undefined && candidate.receiptId === item.receiptId) ||
+        (candidate.kind === item.kind &&
+          candidate.passed === item.passed &&
+          candidate.summary === item.summary &&
+          candidate.command === item.command &&
+          candidate.recordedAt === item.recordedAt)
+      );
+    });
+    if (!duplicate) {
+      combined.push(item);
+    }
+  }
+  return combined.slice(-MAX_VERIFICATION_EVIDENCE_PER_ITEM);
+};
+
+const archiveReviewedEvidence = (
+  existing: ReadonlyArray<VerificationEvidence> | undefined,
+  ...batches: ReadonlyArray<ReadonlyArray<VerificationEvidence> | undefined>
+): ReadonlyArray<VerificationEvidence> | undefined => {
+  const prior = [...(existing ?? [])];
+  const seen = new Set(prior.map(archivedReviewedEvidenceKey));
+  for (const batch of batches) {
+    for (const entry of batch ?? []) {
+      const key = archivedReviewedEvidenceKey(entry);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      prior.push(entry);
+    }
+  }
+  if (prior.length === (existing?.length ?? 0)) return existing;
+  return prior;
+};
+
+const decodeReviewedVerificationEvidenceArray = (
+  raw: unknown,
+):
+  | { readonly ok: true; readonly evidence: ReadonlyArray<VerificationEvidence> | undefined }
+  | { readonly ok: false; readonly error: string } => {
+  if (raw === undefined) return { ok: true, evidence: undefined };
+  if (!Array.isArray(raw)) {
+    return { ok: false, error: "Invalid verificationEvidence entry on checklist item." };
+  }
+  if (raw.length > MAX_VERIFICATION_EVIDENCE_PER_ITEM) {
+    return {
+      ok: false,
+      error: `Checklist item 'verificationEvidence' must contain at most ${MAX_VERIFICATION_EVIDENCE_PER_ITEM} entries.`,
+    };
+  }
+  const decoded: Array<VerificationEvidence> = [];
+  for (const candidate of raw) {
+    const option = decodeVerificationEvidenceOption(candidate);
+    if (Option.isNone(option)) {
+      return { ok: false, error: "Invalid verificationEvidence entry on checklist item." };
+    }
+    decoded.push(option.value);
+  }
+  return { ok: true, evidence: decoded };
+};
+
+const isChecklistItemStatus = (value: unknown): value is ChecklistItemStatus =>
+  value === "pending" ||
+  value === "in_progress" ||
+  value === "completed" ||
+  value === "blocked" ||
+  value === "failed";
+
+const toMarkdownChecklistStatus = (status: ChecklistItemStatus): SharedChecklistItemStatus =>
+  status === "pending" || status === "completed" ? status : "in_progress";
+
+const asSharedChecklistItems = (
+  items: ReadonlyArray<TeamScratchpadChecklistItem>,
+): ReadonlyArray<ChecklistItem> =>
+  items.map((item) => ({
+    id: item.id,
+    text: item.text,
+    status: toMarkdownChecklistStatus(item.status),
+    ...(typeof item.owner === "string" && item.owner.trim().length > 0
+      ? { owner: item.owner }
+      : {}),
+    ...(item.claim !== undefined ? { claim: item.claim } : {}),
+    ...(item.root !== undefined ? { root: item.root } : {}),
+    ...(item.files !== undefined ? { files: item.files } : {}),
+    ...(item.dependsOn !== undefined ? { dependsOn: item.dependsOn } : {}),
+    ...(item.verifyCmd !== undefined ? { verifyCmd: item.verifyCmd } : {}),
+    ...(item.acceptanceCriteria !== undefined
+      ? { acceptanceCriteria: item.acceptanceCriteria }
+      : {}),
+    ...(item.baseSha !== undefined ? { baseSha: item.baseSha } : {}),
+  }));
+
+const canonicalizeChecklistItemScope = (
+  item: Readonly<Record<string, unknown>>,
+  expectedRoot: string | undefined,
+): Readonly<Record<string, unknown>> =>
+  expectedRoot !== undefined
+    ? sanitizeToolArguments("ec_checklist", item, sanitizerContextForRoot(expectedRoot)).args
+    : item;
+
+const toTeamChecklistItem = (
+  raw: OrchestrationV2ThreadScratchpadItem,
+  expectedRoot: string | undefined,
+): TeamScratchpadChecklistItem => {
+  const sanitized = canonicalizeChecklistItemScope(
+    {
+      ...(raw.root !== undefined ? { root: raw.root } : {}),
+      ...(raw.files !== undefined ? { files: raw.files } : {}),
+    },
+    expectedRoot,
+  );
+  const root =
+    typeof sanitized.root === "string" && sanitized.root.trim().length > 0
+      ? (normalizeRootPath(sanitized.root) ?? sanitized.root.trim())
+      : undefined;
+  const files = Array.isArray(sanitized.files)
+    ? sanitized.files.filter((entry): entry is string => typeof entry === "string")
+    : undefined;
+  const seededEvidence =
+    raw.verificationEvidence !== undefined && raw.verificationEvidence.length > 0
+      ? mergeReviewedVerificationEvidence(undefined, raw.verificationEvidence)
+      : undefined;
+  return {
+    id: raw.id,
+    text: raw.text,
+    status: raw.status,
+    ...(raw.owner !== undefined ? { owner: raw.owner } : {}),
+    ...(root !== undefined ? { root } : {}),
+    ...(files !== undefined && files.length > 0 ? { files } : {}),
+    ...(raw.dependsOn !== undefined && raw.dependsOn.length > 0
+      ? { dependsOn: raw.dependsOn }
+      : {}),
+    ...(raw.verifyCmd !== undefined ? { verifyCmd: raw.verifyCmd } : {}),
+    ...(raw.acceptanceCriteria !== undefined ? { acceptanceCriteria: raw.acceptanceCriteria } : {}),
+    ...(raw.baseSha !== undefined ? { baseSha: raw.baseSha } : {}),
+    ...(seededEvidence !== undefined && seededEvidence.length > 0
+      ? { verificationEvidence: seededEvidence }
+      : {}),
+  };
+};
+
+const createReviewedChecklistState = (
+  rule: typeof ReviewedEditExpect.Type,
+  expectedRoot: string | undefined,
+  fallbackItems?: ReadonlyArray<OrchestrationV2ThreadScratchpadItem>,
+): ReviewedChecklistState => {
+  const sourceItems = rule.initialChecklist ?? fallbackItems;
+  if (sourceItems !== undefined && sourceItems.length > 0) {
+    const items = sourceItems.map((item) => toTeamChecklistItem(item, expectedRoot));
+    const archivedEvidenceByItemId = new Map<string, ReadonlyArray<VerificationEvidence>>();
+    const manualEvidenceByItemId = new Map<string, ReadonlySet<string>>();
+    for (const item of items) {
+      const archived = archiveReviewedEvidence(undefined, item.verificationEvidence);
+      if (archived !== undefined && archived.length > 0) {
+        archivedEvidenceByItemId.set(item.id, archived);
+      }
+      if (item.verificationEvidence !== undefined && item.verificationEvidence.length > 0) {
+        manualEvidenceByItemId.set(
+          item.id,
+          new Set(item.verificationEvidence.map(reviewedEvidenceIdentity)),
+        );
+      }
+    }
+    return {
+      items,
+      revision: 1,
+      nextGeneratedId: 1,
+      checkoutEvidenceByItemId: new Map(),
+      archivedEvidenceByItemId,
+      publishedHostEvidenceByItemId: new Map(),
+      manualEvidenceByItemId,
+      reassignmentCountByItemId: new Map(),
+      recordedRevision: undefined,
+    };
+  }
+  const targetId = getReviewedChecklistItemId(rule.verify);
+  if (targetId === undefined) {
+    return {
+      items: [],
+      revision: 1,
+      nextGeneratedId: 1,
+      checkoutEvidenceByItemId: new Map(),
+      archivedEvidenceByItemId: new Map(),
+      publishedHostEvidenceByItemId: new Map(),
+      manualEvidenceByItemId: new Map(),
+      reassignmentCountByItemId: new Map(),
+      recordedRevision: undefined,
+    };
+  }
+  const editRel = normalizeReviewedRelativePath(rule.edit.path, expectedRoot);
+  const verifyCmd = normalizeOptionalTrimmed(rule.verifyCmd);
+  return {
+    items: [
+      {
+        id: targetId,
+        text: targetId,
+        status: "in_progress",
+        ...(expectedRoot !== undefined ? { root: expectedRoot } : {}),
+        ...(editRel !== undefined ? { files: [editRel] } : {}),
+        ...(rule.baseSha !== undefined ? { baseSha: rule.baseSha } : {}),
+        ...(verifyCmd !== undefined ? { verifyCmd } : {}),
+      },
+    ],
+    revision: 1,
+    nextGeneratedId: 1,
+    checkoutEvidenceByItemId: new Map(),
+    archivedEvidenceByItemId: new Map(),
+    publishedHostEvidenceByItemId: new Map(),
+    manualEvidenceByItemId: new Map(),
+    reassignmentCountByItemId: new Map(),
+    recordedRevision: undefined,
+  };
+};
+
+const reviewedItemPolicy = (
+  item: TeamScratchpadChecklistItem,
+  items: ReadonlyArray<TeamScratchpadChecklistItem>,
+  expectedRoot: string | undefined,
+): string =>
+  checkoutPolicy(
+    item,
+    expectedRoot ?? "",
+    computeSiblingExemptFiles(item, items, platformForRoot(expectedRoot)),
+  );
+
+const computeReviewedTargetPolicy = (
+  items: ReadonlyArray<TeamScratchpadChecklistItem>,
+  targetId: string | undefined,
+  expectedRoot: string | undefined,
+): string | undefined => {
+  if (targetId === undefined) return undefined;
+  const target = items.find((item) => item.id === targetId);
+  if (target === undefined) return undefined;
+  return reviewedItemPolicy(target, items, expectedRoot);
+};
+
+const projectReviewedChecklistItems = (
+  state: ReviewedChecklistState,
+  expectedRoot: string | undefined,
+  currentFixtureGeneration: number,
+  onlyCheckoutItemIds?: ReadonlySet<string>,
+): ReadonlyArray<TeamScratchpadChecklistItem> => {
+  if (state.checkoutEvidenceByItemId.size === 0) return state.items;
+  if (onlyCheckoutItemIds !== undefined && onlyCheckoutItemIds.size === 0) return state.items;
+  return state.items.map((item) => {
+    if (onlyCheckoutItemIds !== undefined && !onlyCheckoutItemIds.has(item.id)) return item;
+    const stored = state.checkoutEvidenceByItemId.get(item.id);
+    if (stored === undefined) return item;
+    const currentPolicy = reviewedItemPolicy(item, state.items, expectedRoot);
+    const rootMismatch =
+      expectedRoot !== undefined && !equalReviewedRoot(stored.evidence.root, expectedRoot);
+    const stale =
+      rootMismatch ||
+      stored.policy !== currentPolicy ||
+      stored.fixtureGeneration !== currentFixtureGeneration;
+    const freshness = stale ? ("stale" as const) : stored.evidence.freshness;
+    return {
+      ...item,
+      checkoutEvidence: {
+        ...stored.evidence,
+        freshness,
+      },
+    };
+  });
+};
+
+const checkReviewedVerifyCmdMismatch = (
+  state: ReviewedChecklistState,
+  args: Readonly<Record<string, unknown>>,
+): string | undefined => {
+  const checklistItemId =
+    typeof args.checklistItemId === "string" && args.checklistItemId.trim().length > 0
+      ? args.checklistItemId.trim()
+      : undefined;
+  if (checklistItemId === undefined) return undefined;
+  const linkedItem = state.items.find((item) => item.id === checklistItemId);
+  const pinnedVerifyCmd = linkedItem?.verifyCmd?.trim() || undefined;
+  if (
+    typeof args.verifyCmd === "string" &&
+    pinnedVerifyCmd !== undefined &&
+    args.verifyCmd.trim() !== pinnedVerifyCmd
+  ) {
+    return "capability_denied: Custom verifyCmd override must match the linked checklist item's verifyCmd.";
+  }
+  return undefined;
+};
+
+const extractChecklistPatchFields = (
+  rec: Readonly<Record<string, unknown>>,
+): {
+  readonly patch: {
+    readonly id?: string | undefined;
+    readonly text?: string | undefined;
+    readonly status?: SharedChecklistItemStatus | undefined;
+    readonly owner?: string | undefined;
+    readonly claim?: string | null | undefined;
+    readonly root?: string | undefined;
+    readonly files?: ReadonlyArray<string> | undefined;
+    readonly dependsOn?: ReadonlyArray<string> | undefined;
+    readonly verifyCmd?: string | undefined;
+    readonly acceptanceCriteria?: string | undefined;
+    readonly baseSha?: string | undefined;
+  };
+  readonly richStatus?: ChecklistItemStatus | undefined;
+} => {
+  const richStatus = isChecklistItemStatus(rec.status) ? rec.status : undefined;
+  const rootRaw = typeof rec.root === "string" ? rec.root : undefined;
+  const normalizedRoot =
+    rootRaw !== undefined
+      ? rootRaw.trim().length > 0
+        ? (normalizeRootPath(rootRaw) ?? rootRaw.trim())
+        : ""
+      : undefined;
+  return {
+    richStatus,
+    patch: {
+      ...(typeof rec.id === "string" ? { id: rec.id } : {}),
+      ...(typeof rec.text === "string" ? { text: rec.text } : {}),
+      ...(richStatus !== undefined ? { status: toMarkdownChecklistStatus(richStatus) } : {}),
+      ...(typeof rec.owner === "string" ? { owner: rec.owner } : {}),
+      ...(rec.claim === null || typeof rec.claim === "string" ? { claim: rec.claim } : {}),
+      ...(normalizedRoot !== undefined ? { root: normalizedRoot } : {}),
+      ...(Array.isArray(rec.files)
+        ? { files: rec.files.filter((entry): entry is string => typeof entry === "string") }
+        : {}),
+      ...(Array.isArray(rec.dependsOn)
+        ? { dependsOn: rec.dependsOn.filter((entry): entry is string => typeof entry === "string") }
+        : {}),
+      ...(typeof rec.verifyCmd === "string" ? { verifyCmd: rec.verifyCmd } : {}),
+      ...(typeof rec.acceptanceCriteria === "string"
+        ? { acceptanceCriteria: rec.acceptanceCriteria }
+        : {}),
+      ...(typeof rec.baseSha === "string" ? { baseSha: rec.baseSha } : {}),
+    },
+  };
+};
+
+const mergeTeamChecklistItems = (
+  prevItems: ReadonlyArray<TeamScratchpadChecklistItem>,
+  nextShared: ReadonlyArray<ChecklistItem>,
+  statusOverrides: ReadonlyMap<string, ChecklistItemStatus>,
+  evidenceOverrides?: ReadonlyMap<string, ReadonlyArray<VerificationEvidence> | undefined>,
+): ReadonlyArray<TeamScratchpadChecklistItem> => {
+  const prevById = new Map(prevItems.map((item) => [item.id, item]));
+  return nextShared.map((item) => {
+    const prev = prevById.get(item.id);
+    const override = statusOverrides.get(item.id);
+    const status: ChecklistItemStatus =
+      override !== undefined
+        ? override
+        : item.status === "in_progress" && (prev?.status === "blocked" || prev?.status === "failed")
+          ? prev.status
+          : item.status;
+    const evidence = evidenceOverrides?.has(item.id)
+      ? evidenceOverrides.get(item.id)
+      : prev?.verificationEvidence;
+    const { owner, ...rest } = item;
+    return {
+      ...rest,
+      ...(owner !== undefined ? { owner } : {}),
+      status,
+      ...(evidence !== undefined && evidence.length > 0 ? { verificationEvidence: evidence } : {}),
+    };
+  });
+};
+
+type ReviewedChecklistReplayContext = {
+  readonly decodedOutput: DecodedChecklistSuccess | undefined;
+};
+
+type ReviewedChecklistTransitionResult =
+  | {
+      readonly ok: true;
+      readonly state: ReviewedChecklistState;
+      readonly mutated: boolean;
+      readonly newlyCompletedIds: ReadonlyArray<string>;
+    }
+  | { readonly ok: false; readonly error: string };
+
+const reduceReviewedChecklistState = (
+  state: ReviewedChecklistState,
+  rawInput: Readonly<Record<string, unknown>>,
+  expectedRoot: string | undefined,
+  replay?: ReviewedChecklistReplayContext,
+): ReviewedChecklistTransitionResult => {
+  const sanitized = canonicalizeChecklistItemScope(rawInput, expectedRoot);
+  const action = typeof sanitized.action === "string" ? sanitized.action : "read";
+  const outputRevision =
+    replay?.decodedOutput !== undefined
+      ? normalizeChecklistExpectedRevision(replay.decodedOutput.revision)
+      : undefined;
+
+  if (action === "read" || action === "extend_cap") {
+    const nextState =
+      replay !== undefined && outputRevision !== undefined
+        ? { ...state, recordedRevision: outputRevision }
+        : state;
+    return { ok: true, state: nextState, mutated: false, newlyCompletedIds: [] };
+  }
+
+  const currentRevision = `r${state.revision}`;
+  const rawExpectedRevision =
+    typeof sanitized.expectedRevision === "string" ? sanitized.expectedRevision.trim() : undefined;
+  const requireWhenPopulated = action === "set" || action === "clear";
+  const hasCredibleRecordedSuccess = replay?.decodedOutput !== undefined;
+  if (rawExpectedRevision !== undefined) {
+    const isPartial = rawExpectedRevision.endsWith(CHECKLIST_PARTIAL_REVISION_SUFFIX);
+    const normalizedExpected = normalizeChecklistExpectedRevision(rawExpectedRevision)!;
+    if (replay === undefined) {
+      if (isPartial && requireWhenPopulated) {
+        if (normalizedExpected !== currentRevision) {
+          return {
+            ok: false,
+            error: `Checklist revision conflict. Reconcile with the current items and retry with the current revision. ${JSON.stringify({ error: "revision_conflict", expectedRevision: rawExpectedRevision, currentRevision })}`,
+          };
+        }
+        return {
+          ok: false,
+          error:
+            "A partial checklist snapshot cannot authorize a replacement until every item of this revision has been read in full. Reconcile remaining items and details at this revision and retry, or pass the partial token to an item-scoped mutation.",
+        };
+      }
+      if (normalizedExpected !== currentRevision) {
+        return {
+          ok: false,
+          error: `Checklist revision conflict. Reconcile with the current items and retry with the current revision. ${JSON.stringify({ error: "revision_conflict", expectedRevision: rawExpectedRevision, currentRevision })}`,
+        };
+      }
+    } else if (!hasCredibleRecordedSuccess) {
+      if (isPartial && requireWhenPopulated) {
+        return {
+          ok: false,
+          error:
+            "A partial checklist snapshot cannot authorize a replacement until every item of this revision has been read in full. Reconcile remaining items and details at this revision and retry, or pass the partial token to an item-scoped mutation.",
+        };
+      }
+      if (isSyntheticChecklistRevision(normalizedExpected)) {
+        if (normalizedExpected !== currentRevision) {
+          return {
+            ok: false,
+            error: `Checklist revision conflict. Reconcile with the current items and retry with the current revision. ${JSON.stringify({ error: "revision_conflict", expectedRevision: rawExpectedRevision, currentRevision })}`,
+          };
+        }
+      } else if (
+        state.recordedRevision !== undefined &&
+        normalizedExpected !== state.recordedRevision
+      ) {
+        return {
+          ok: false,
+          error: `Checklist revision conflict. Reconcile with the current items and retry with the current revision. ${JSON.stringify({ error: "revision_conflict", expectedRevision: rawExpectedRevision, currentRevision: state.recordedRevision })}`,
+        };
+      }
+    }
+  } else if (requireWhenPopulated && state.items.length > 0 && !hasCredibleRecordedSuccess) {
+    return {
+      ok: false,
+      error: `Action '${action}' on a populated checklist requires 'expectedRevision'. Reconcile with the current items and retry with the current revision. ${JSON.stringify({ error: "expected_revision_required", currentRevision })}`,
+    };
+  }
+
+  const prevById = new Map(state.items.map((item) => [item.id, item]));
+  const topEvidenceDecoded = decodeReviewedVerificationEvidenceArray(
+    sanitized.verificationEvidence,
+  );
+  if (!topEvidenceDecoded.ok) return { ok: false, error: topEvidenceDecoded.error };
+  const topEvidence = topEvidenceDecoded.evidence;
+
+  const ownId =
+    action === "add" || action === "add_item"
+      ? undefined
+      : typeof sanitized.id === "string" && sanitized.id.trim().length > 0
+        ? sanitized.id.trim()
+        : undefined;
+  if (
+    hasForgedReviewedCandidateEvidence(
+      ownId === undefined ? undefined : prevById.get(ownId)?.verificationEvidence,
+      ownId === undefined ? undefined : state.archivedEvidenceByItemId.get(ownId),
+      topEvidence,
+    )
+  ) {
+    return { ok: false, error: FORGED_REVIEWED_CANDIDATE_EVIDENCE_MESSAGE };
+  }
+  if (Array.isArray(sanitized.items)) {
+    for (const entry of sanitized.items) {
+      if (!isRecord(entry) || entry.verificationEvidence === undefined) continue;
+      const entryEvDecoded = decodeReviewedVerificationEvidenceArray(entry.verificationEvidence);
+      if (!entryEvDecoded.ok) return { ok: false, error: entryEvDecoded.error };
+      const entryId =
+        typeof entry.id === "string" && entry.id.trim().length > 0 ? entry.id.trim() : undefined;
+      if (
+        hasForgedReviewedCandidateEvidence(
+          entryId === undefined ? undefined : prevById.get(entryId)?.verificationEvidence,
+          entryId === undefined ? undefined : state.archivedEvidenceByItemId.get(entryId),
+          entryEvDecoded.evidence,
+        )
+      ) {
+        return { ok: false, error: FORGED_REVIEWED_CANDIDATE_EVIDENCE_MESSAGE };
+      }
+    }
+  }
+
+  const sharedItems = asSharedChecklistItems(state.items);
+  let nextGeneratedId = state.nextGeneratedId;
+  const allocateId = (existing: ReadonlySet<string>): string => {
+    while (true) {
+      const candidate = `chk_sim_${nextGeneratedId++}`;
+      if (!existing.has(candidate) && !state.archivedEvidenceByItemId.has(candidate)) {
+        return candidate;
+      }
+    }
+  };
+  const nextArchived = new Map<string, ReadonlyArray<VerificationEvidence>>(
+    state.archivedEvidenceByItemId,
+  );
+  const nextManualEvidence = new Map<string, ReadonlySet<string>>(state.manualEvidenceByItemId);
+  const nextReassignmentCounts = new Map<string, number>(state.reassignmentCountByItemId);
+
+  const applyEvidenceForItem = (
+    itemId: string,
+    existingVisible: ReadonlyArray<VerificationEvidence> | undefined,
+    incoming: ReadonlyArray<VerificationEvidence> | undefined,
+    evidenceOverrides: Map<string, ReadonlyArray<VerificationEvidence> | undefined>,
+  ) => {
+    if (incoming === undefined) return;
+    const archived = archiveReviewedEvidence(nextArchived.get(itemId), existingVisible, incoming);
+    if (archived !== undefined && archived.length > 0) {
+      nextArchived.set(itemId, archived);
+    }
+    if (incoming.length > 0) {
+      const publishedExact = state.publishedHostEvidenceByItemId.get(itemId)?.exactIdentities;
+      const manualIds = new Set(nextManualEvidence.get(itemId));
+      for (const entry of incoming) {
+        const identity = reviewedEvidenceIdentity(entry);
+        if (!publishedExact?.has(identity)) {
+          manualIds.add(identity);
+        }
+      }
+      if (manualIds.size > 0) {
+        nextManualEvidence.set(itemId, manualIds);
+      }
+    }
+    const merged = mergeReviewedVerificationEvidence(existingVisible, incoming);
+    evidenceOverrides.set(itemId, merged);
+  };
+
+  const finalizeTransition = (
+    nextItems: ReadonlyArray<TeamScratchpadChecklistItem>,
+  ): ReviewedChecklistTransitionResult => {
+    const survivingIds = new Set(nextItems.map((item) => item.id));
+    for (const prevItem of state.items) {
+      if (survivingIds.has(prevItem.id)) continue;
+      const archived = archiveReviewedEvidence(
+        nextArchived.get(prevItem.id),
+        prevItem.verificationEvidence,
+      );
+      if (archived !== undefined && archived.length > 0) {
+        nextArchived.set(prevItem.id, archived);
+      }
+    }
+    const itemsChanged = !NodeUtil.isDeepStrictEqual(nextItems, state.items);
+    const archiveChanged = !NodeUtil.isDeepStrictEqual(
+      nextArchived,
+      state.archivedEvidenceByItemId,
+    );
+    const reassignmentChanged = !NodeUtil.isDeepStrictEqual(
+      nextReassignmentCounts,
+      state.reassignmentCountByItemId,
+    );
+    const changed = itemsChanged || archiveChanged || reassignmentChanged;
+    const nextRecordedRevision =
+      replay === undefined
+        ? undefined
+        : outputRevision !== undefined
+          ? outputRevision
+          : changed
+            ? undefined
+            : state.recordedRevision;
+    if (!changed) {
+      return {
+        ok: true,
+        mutated: false,
+        newlyCompletedIds: [],
+        state:
+          nextRecordedRevision === state.recordedRevision
+            ? state
+            : { ...state, recordedRevision: nextRecordedRevision },
+      };
+    }
+    const nextEvidence = new Map<string, StoredReviewedCheckoutEvidence>();
+    const newlyCompletedIds: Array<string> = [];
+    for (const item of nextItems) {
+      const prev = prevById.get(item.id);
+      if (item.status === "completed" && prev?.status !== "completed") {
+        newlyCompletedIds.push(item.id);
+      }
+      const stored = state.checkoutEvidenceByItemId.get(item.id);
+      if (stored === undefined) continue;
+      const prevPolicy =
+        prev !== undefined ? reviewedItemPolicy(prev, state.items, expectedRoot) : undefined;
+      const nextPolicy = reviewedItemPolicy(item, nextItems, expectedRoot);
+      if (prevPolicy !== nextPolicy || stored.policy !== nextPolicy) {
+        nextEvidence.set(item.id, {
+          ...stored,
+          evidence: { ...stored.evidence, freshness: "stale" },
+        });
+      } else {
+        nextEvidence.set(item.id, stored);
+      }
+    }
+    return {
+      ok: true,
+      mutated: true,
+      newlyCompletedIds,
+      state: {
+        items: nextItems,
+        revision: state.revision + 1,
+        nextGeneratedId,
+        checkoutEvidenceByItemId: nextEvidence,
+        archivedEvidenceByItemId: nextArchived,
+        publishedHostEvidenceByItemId: state.publishedHostEvidenceByItemId,
+        manualEvidenceByItemId: nextManualEvidence,
+        reassignmentCountByItemId: nextReassignmentCounts,
+        recordedRevision: nextRecordedRevision,
+      },
+    };
+  };
+
+  if (action === "clear") {
+    const nextItems =
+      sanitized.onlyCompleted === true
+        ? state.items.filter((item) => item.status !== "completed")
+        : [];
+    return finalizeTransition(nextItems);
+  }
+
+  if (action === "remove_item") {
+    if (typeof sanitized.id !== "string") {
+      return {
+        ok: false,
+        error: "Pass exact 'id' when calling ec_checklist with action 'remove_item'.",
+      };
+    }
+    const removed = removeChecklistItem(sharedItems, sanitized.id);
+    if (!removed.ok) return { ok: false, error: removed.error };
+    const surviving = new Set(removed.items.map((item) => item.id));
+    return finalizeTransition(state.items.filter((item) => surviving.has(item.id)));
+  }
+
+  if (action === "reassign_item") {
+    if (typeof sanitized.id !== "string" || sanitized.id.trim().length === 0) {
+      return {
+        ok: false,
+        error: "Pass exact 'id' when calling ec_checklist with action 'reassign_item'.",
+      };
+    }
+    const targetId = sanitized.id.trim();
+    const existingRich = prevById.get(targetId);
+    if (existingRich === undefined) {
+      return {
+        ok: false,
+        error: `No checklist item matched '${targetId}'. Call ec_checklist with action 'read' to inspect item ids.`,
+      };
+    }
+    if (existingRich.status === "completed") {
+      return {
+        ok: false,
+        error: `Cannot reassign completed checklist item '${targetId}'.`,
+      };
+    }
+    const patched = patchChecklistItem(sharedItems, {
+      id: targetId,
+      status: "pending",
+      claim: null,
+      ...(typeof sanitized.owner === "string" ? { owner: sanitized.owner } : {}),
+    });
+    if (!patched.ok) return { ok: false, error: patched.error };
+    const overrides = new Map<string, ChecklistItemStatus>([[targetId, "pending"]]);
+    nextReassignmentCounts.set(targetId, (nextReassignmentCounts.get(targetId) ?? 0) + 1);
+    return finalizeTransition(mergeTeamChecklistItems(state.items, patched.items, overrides));
+  }
+
+  if (action === "update_item") {
+    if (typeof sanitized.id !== "string") {
+      return {
+        ok: false,
+        error: "Pass exact 'id' when calling ec_checklist with action 'update_item'.",
+      };
+    }
+    const { patch, richStatus } = extractChecklistPatchFields(sanitized);
+    const patched = patchChecklistItem(sharedItems, { ...patch, id: sanitized.id });
+    if (!patched.ok) return { ok: false, error: patched.error };
+    const overrides = new Map<string, ChecklistItemStatus>();
+    if (richStatus !== undefined) overrides.set(patched.item.id, richStatus);
+    const evidenceOverrides = new Map<string, ReadonlyArray<VerificationEvidence> | undefined>();
+    applyEvidenceForItem(
+      patched.item.id,
+      prevById.get(patched.item.id)?.verificationEvidence,
+      topEvidence,
+      evidenceOverrides,
+    );
+    return finalizeTransition(
+      mergeTeamChecklistItems(state.items, patched.items, overrides, evidenceOverrides),
+    );
+  }
+
+  if (action === "update") {
+    const { patch, richStatus } = extractChecklistPatchFields(sanitized);
+    const updated = updateChecklistItem(sharedItems, patch);
+    if (!updated.matched) {
+      return {
+        ok: false,
+        error:
+          updated.error ??
+          `No checklist item matched '${typeof sanitized.id === "string" ? sanitized.id : typeof sanitized.text === "string" ? sanitized.text : ""}'.`,
+      };
+    }
+    const trimmedId =
+      typeof sanitized.id === "string" && sanitized.id.trim().length > 0
+        ? sanitized.id.trim()
+        : undefined;
+    const matchedItem =
+      updated.items.find((candidate, index) => candidate !== sharedItems[index]) ??
+      (trimmedId !== undefined
+        ? updated.items.find((candidate) => candidate.id === trimmedId)
+        : undefined);
+    const overrides = new Map<string, ChecklistItemStatus>();
+    const evidenceOverrides = new Map<string, ReadonlyArray<VerificationEvidence> | undefined>();
+    if (matchedItem !== undefined) {
+      if (richStatus !== undefined) overrides.set(matchedItem.id, richStatus);
+      applyEvidenceForItem(
+        matchedItem.id,
+        prevById.get(matchedItem.id)?.verificationEvidence,
+        topEvidence,
+        evidenceOverrides,
+      );
+    }
+    return finalizeTransition(
+      mergeTeamChecklistItems(state.items, updated.items, overrides, evidenceOverrides),
+    );
+  }
+
+  if (action === "add_item") {
+    if (typeof sanitized.text !== "string") {
+      return {
+        ok: false,
+        error: "Pass 'text' when calling ec_checklist with action 'add_item'.",
+      };
+    }
+    const { patch, richStatus } = extractChecklistPatchFields(sanitized);
+    const existingIds = new Set(sharedItems.map((item) => item.id));
+    const added = addChecklistItem(sharedItems, {
+      ...patch,
+      id: allocateId(existingIds),
+      text: sanitized.text,
+      claim: typeof patch.claim === "string" ? patch.claim : undefined,
+    } satisfies ChecklistItemInput);
+    if (!added.ok) return { ok: false, error: added.error };
+    const overrides = new Map<string, ChecklistItemStatus>();
+    if (richStatus !== undefined) overrides.set(added.item.id, richStatus);
+    const evidenceOverrides = new Map<string, ReadonlyArray<VerificationEvidence> | undefined>();
+    applyEvidenceForItem(added.item.id, undefined, topEvidence, evidenceOverrides);
+    return finalizeTransition(
+      mergeTeamChecklistItems(state.items, added.items, overrides, evidenceOverrides),
+    );
+  }
+
+  if (action === "add") {
+    const rawItems = Array.isArray(sanitized.items) ? sanitized.items : [];
+    const entries: ReadonlyArray<unknown> =
+      rawItems.length > 0
+        ? rawItems
+        : typeof sanitized.text === "string" && sanitized.text.trim().length > 0
+          ? [{ ...sanitized, id: undefined }]
+          : [];
+    if (entries.length === 0) {
+      return {
+        ok: false,
+        error: "Pass 'items' or 'text' when calling ec_checklist with action 'add'.",
+      };
+    }
+    let working = sharedItems;
+    const overrides = new Map<string, ChecklistItemStatus>();
+    const evidenceOverrides = new Map<string, ReadonlyArray<VerificationEvidence> | undefined>();
+    for (const entry of entries) {
+      if (!isRecord(entry) || typeof entry.text !== "string") {
+        return { ok: false, error: "Each added checklist item must include string 'text'." };
+      }
+      const { patch, richStatus } = extractChecklistPatchFields(entry);
+      const entryEvDecoded = decodeReviewedVerificationEvidenceArray(entry.verificationEvidence);
+      if (!entryEvDecoded.ok) return { ok: false, error: entryEvDecoded.error };
+      const existingIds = new Set(working.map((item) => item.id));
+      const id =
+        typeof patch.id === "string" && patch.id.trim().length > 0
+          ? patch.id.trim()
+          : allocateId(existingIds);
+      const added = addChecklistItem(working, {
+        ...patch,
+        id,
+        text: entry.text,
+        claim: typeof patch.claim === "string" ? patch.claim : undefined,
+      } satisfies ChecklistItemInput);
+      if (!added.ok) return { ok: false, error: added.error };
+      working = added.items;
+      if (richStatus !== undefined) overrides.set(added.item.id, richStatus);
+      applyEvidenceForItem(added.item.id, undefined, entryEvDecoded.evidence, evidenceOverrides);
+    }
+    return finalizeTransition(
+      mergeTeamChecklistItems(state.items, working, overrides, evidenceOverrides),
+    );
+  }
+
+  if (action === "set") {
+    const rawItems = Array.isArray(sanitized.items) ? sanitized.items : [];
+    let working: ReadonlyArray<ChecklistItem> = [];
+    const overrides = new Map<string, ChecklistItemStatus>();
+    const evidenceOverrides = new Map<string, ReadonlyArray<VerificationEvidence> | undefined>();
+    for (const entry of rawItems) {
+      if (!isRecord(entry) || typeof entry.text !== "string") {
+        return { ok: false, error: "Each checklist item must include string 'text'." };
+      }
+      const { patch, richStatus } = extractChecklistPatchFields(entry);
+      const entryEvDecoded = decodeReviewedVerificationEvidenceArray(entry.verificationEvidence);
+      if (!entryEvDecoded.ok) return { ok: false, error: entryEvDecoded.error };
+      const existingIds = new Set(working.map((item) => item.id));
+      const id =
+        typeof patch.id === "string" && patch.id.trim().length > 0
+          ? patch.id.trim()
+          : allocateId(existingIds);
+      const added = addChecklistItem(working, {
+        ...patch,
+        id,
+        text: entry.text,
+        claim: typeof patch.claim === "string" ? patch.claim : undefined,
+      } satisfies ChecklistItemInput);
+      if (!added.ok) return { ok: false, error: added.error };
+      working = added.items;
+      if (richStatus !== undefined) overrides.set(added.item.id, richStatus);
+      const prevVisible = prevById.get(added.item.id)?.verificationEvidence;
+      if (entryEvDecoded.evidence !== undefined) {
+        applyEvidenceForItem(
+          added.item.id,
+          prevVisible,
+          entryEvDecoded.evidence,
+          evidenceOverrides,
+        );
+      } else if (prevVisible !== undefined && prevVisible.length > 0) {
+        evidenceOverrides.set(added.item.id, prevVisible);
+      }
+    }
+    return finalizeTransition(
+      mergeTeamChecklistItems(state.items, working, overrides, evidenceOverrides),
+    );
+  }
+
+  return { ok: true, state, mutated: false, newlyCompletedIds: [] };
+};
+
+const isUnattributedTypecheckCheck = (check: ReviewVerifyDiffResult["checks"][number]): boolean =>
+  check.source === "typecheck" &&
+  check.status === "failed" &&
+  typeof check.logTail === "string" &&
+  (check.logTail.includes("not recorded as a verification outcome") ||
+    check.logTail.includes("not a checklist strike or passing evidence"));
+
+const isUnattributedTypecheckFailure = (result: ReviewVerifyDiffResult): boolean => {
+  if (result.scopeFindings !== undefined && result.scopeFindings.count > 0) return false;
+  const failedChecks = result.checks.filter((check) => check.status === "failed");
+  if (failedChecks.length === 0) return false;
+  if (!failedChecks.every((check) => check.source === "typecheck")) return false;
+  return failedChecks.some(isUnattributedTypecheckCheck);
+};
+
+const isReviewVerifyResultFailure = (result: ReviewVerifyDiffResult): boolean =>
+  result.status !== "passed" ||
+  result.scopedChecksStatus === "failed" ||
+  (result.scopeFindings !== undefined && result.scopeFindings.count > 0) ||
+  result.diagnostics.some((diag) => diag.severity === "error") ||
+  result.checks.some(
+    (check) =>
+      check.status === "failed" ||
+      check.status === "cancelled" ||
+      check.errorCount !== 0 ||
+      (check.outOfScopeErrorCount !== undefined && check.outOfScopeErrorCount !== 0) ||
+      (check.status === "passed" && check.exitCode !== 0),
+  );
+
+const deriveReviewedDiffRootErrorSignature = (result: ReviewVerifyDiffResult): string => {
+  const ignoreUnattributedTypecheck = result.checks.some(isUnattributedTypecheckCheck);
+  const primaryError = result.diagnostics.find(
+    (diag) =>
+      diag.severity === "error" && (!ignoreUnattributedTypecheck || diag.source !== "typecheck"),
+  );
+  if (primaryError !== undefined) {
+    const parts = [
+      primaryError.source,
+      primaryError.code ?? "",
+      primaryError.file,
+      primaryError.message,
+    ].filter((part) => part.length > 0);
+    return normalizeRootErrorSignature(parts.join(" "));
+  }
+  const failedCheck = result.checks.find(
+    (check) =>
+      check.status === "failed" && (!ignoreUnattributedTypecheck || check.source !== "typecheck"),
+  );
+  if (failedCheck !== undefined) {
+    return normalizeRootErrorSignature(
+      `${failedCheck.source} ${failedCheck.logTail ?? `exit code ${failedCheck.exitCode ?? 1}`}`,
+    );
+  }
+  return "";
+};
+
+const buildHostDiffVerifiedEvidence = (
+  result: ReviewVerifyDiffResult,
+  normalizedVerifyCmd: ReturnType<typeof normalizeVerifyCmdForShell> | undefined,
+): VerificationEvidence => {
+  const passed = !isReviewVerifyResultFailure(result);
+  const rootErrorSignature = passed ? "" : deriveReviewedDiffRootErrorSignature(result);
+  const rawSummary = passed
+    ? `verifyDiff passed (${result.checks.length} checks)`
+    : rootErrorSignature || "verifyDiff failed";
+  const trimmedSummary = rawSummary.trim().slice(0, 1_000) || (passed ? "passed" : "failed");
+  const rawCommand =
+    normalizedVerifyCmd?.kind === "run" ? normalizedVerifyCmd.command : "ec_verify_diff";
+  const trimmedCommand = rawCommand.trim().slice(0, 1_000);
+  return {
+    kind: "diff_verified",
+    passed,
+    summary: Contracts.TrimmedNonEmptyString.make(trimmedSummary),
+    ...(trimmedCommand.length > 0
+      ? { command: Contracts.TrimmedNonEmptyString.make(trimmedCommand) }
+      : {}),
+    recordedAt: result.completedAt,
+  };
+};
+
+const appendHostVerificationEvidence = (
+  state: ReviewedChecklistState,
+  checklistItemId: string,
+  hostEvidence: VerificationEvidence,
+): {
+  readonly items: ReadonlyArray<TeamScratchpadChecklistItem>;
+  readonly archivedEvidenceByItemId: ReadonlyMap<string, ReadonlyArray<VerificationEvidence>>;
+  readonly publishedHostEvidenceByItemId: ReadonlyMap<string, ReviewedHostEvidenceRecord>;
+} => {
+  const nextArchived = new Map<string, ReadonlyArray<VerificationEvidence>>(
+    state.archivedEvidenceByItemId,
+  );
+  const nextPublishedHost = new Map<string, ReviewedHostEvidenceRecord>(
+    state.publishedHostEvidenceByItemId,
+  );
+  const prevPublished = nextPublishedHost.get(checklistItemId);
+  const exactIdentities = new Set(prevPublished?.exactIdentities);
+  const signatures = new Set(prevPublished?.signatures);
+  exactIdentities.add(reviewedEvidenceIdentity(hostEvidence));
+  const sig = reviewedHostDiffVerifiedSignature(hostEvidence);
+  if (sig !== undefined) signatures.add(sig);
+  nextPublishedHost.set(checklistItemId, { exactIdentities, signatures });
+  const nextItems = state.items.map((item) => {
+    if (item.id !== checklistItemId) return item;
+    const archivedExisting =
+      archiveReviewedEvidence(nextArchived.get(item.id), item.verificationEvidence) ??
+      nextArchived.get(item.id) ??
+      [];
+    nextArchived.set(item.id, [...archivedExisting, hostEvidence]);
+    const mergedVisible = mergeReviewedVerificationEvidence(item.verificationEvidence, [
+      hostEvidence,
+    ]);
+    return {
+      ...item,
+      ...(mergedVisible !== undefined && mergedVisible.length > 0
+        ? { verificationEvidence: mergedVisible }
+        : {}),
+    };
+  });
+  return {
+    items: nextItems,
+    archivedEvidenceByItemId: nextArchived,
+    publishedHostEvidenceByItemId: nextPublishedHost,
+  };
+};
+
+type ReviewedVerifyDisposition = "preserve" | "invalidate" | "assess";
+
+const decodeSettledVerifyDiffResult = (
+  settledOutput: unknown,
+): Option.Option<ReviewVerifyDiffResult> => {
+  if (typeof settledOutput === "string") {
+    return decodeReviewVerifyDiffResult(settledOutput);
+  }
+  if (settledOutput === undefined) return Option.none();
+  const direct = decodeReviewVerifyDiffResultValue(settledOutput);
+  if (Option.isSome(direct)) return direct;
+  try {
+    const serialized = JSON.stringify(settledOutput);
+    return typeof serialized === "string"
+      ? decodeReviewVerifyDiffResult(serialized)
+      : Option.none();
+  } catch {
+    return Option.none();
+  }
+};
+
+const reduceReviewedChecklistVerification = (
+  state: ReviewedChecklistState,
+  rawInput: unknown,
+  settledOutput: unknown,
+  callFailed: boolean | undefined,
+  expectedRoot: string | undefined,
+  seenRunIds?: ReadonlySet<string>,
+  fixtureGeneration?: number,
+): {
+  readonly state: ReviewedChecklistState;
+  readonly linkedItemId: string | undefined;
+  readonly published: boolean;
+  readonly clearedCheckoutEvidence: boolean;
+  readonly disposition: ReviewedVerifyDisposition;
+} => {
+  const unchanged = (
+    linkedItemId: string | undefined,
+    disposition: ReviewedVerifyDisposition = "preserve",
+  ) => ({
+    state,
+    linkedItemId,
+    published: false,
+    clearedCheckoutEvidence: false,
+    disposition,
+  });
+  const prepared = prepareReviewedRequest("ec_verify_diff", rawInput, expectedRoot);
+  if (!prepared.ok) return unchanged(undefined);
+  const args = prepared.args;
+  const checklistItemId =
+    typeof args.checklistItemId === "string" && args.checklistItemId.trim().length > 0
+      ? args.checklistItemId.trim()
+      : undefined;
+  if (checklistItemId === undefined) return unchanged(undefined);
+  const linkedItem = state.items.find((item) => item.id === checklistItemId);
+  if (linkedItem === undefined) return unchanged(checklistItemId);
+  if (checkReviewedVerifyCmdMismatch(state, args) !== undefined) {
+    return unchanged(checklistItemId);
+  }
+  const hasExplicitPaths = Array.isArray(args.paths) && args.paths.length > 0;
+  const isPartialRun = hasExplicitPaths || args.scopedOnly === true;
+  if (isPartialRun || args.candidate !== undefined) {
+    return unchanged(checklistItemId);
+  }
+  const explicitVerifyCmd =
+    typeof args.verifyCmd === "string" && args.verifyCmd.trim().length > 0
+      ? args.verifyCmd.trim()
+      : undefined;
+  const pinnedVerifyCmd = linkedItem.verifyCmd?.trim() || undefined;
+  const effectiveVerifyCmd = explicitVerifyCmd ?? pinnedVerifyCmd;
+  const normalizedVerifyCmd =
+    effectiveVerifyCmd !== undefined ? normalizeVerifyCmdForShell(effectiveVerifyCmd) : undefined;
+  const effectiveCwd = typeof args.cwd === "string" ? args.cwd : expectedRoot;
+  const cwdMatchesLeaderRoot =
+    expectedRoot !== undefined && equalReviewedRoot(effectiveCwd, expectedRoot);
+  const pinnedBase = linkedItem.baseSha;
+  const isOrdinaryFullAttempt =
+    args.verifyCmd === undefined && args.baseRef === undefined && cwdMatchesLeaderRoot;
+  const admittedCheckoutAttempt =
+    isOrdinaryFullAttempt &&
+    pinnedVerifyCmd !== undefined &&
+    pinnedBase !== undefined &&
+    Option.isSome(decodeFullGitCommitOid(pinnedBase));
+  const eligibleForCheckoutEvidence =
+    admittedCheckoutAttempt &&
+    normalizedVerifyCmd?.kind === "run" &&
+    !normalizedVerifyCmd.strippedToolCalls;
+
+  if (callFailed === true) return unchanged(checklistItemId);
+  if (callFailed === undefined) {
+    return unchanged(checklistItemId, isOrdinaryFullAttempt ? "invalidate" : "preserve");
+  }
+  const decoded = decodeSettledVerifyDiffResult(settledOutput);
+  if (Option.isNone(decoded)) {
+    return unchanged(checklistItemId, isOrdinaryFullAttempt ? "invalidate" : "preserve");
+  }
+  const result = decoded.value;
+  if (result.partial === true || result.candidateReceipt !== undefined) {
+    return unchanged(checklistItemId);
+  }
+  const runIds = [
+    result.runId,
+    ...(result.checkoutEvidence !== undefined ? [result.checkoutEvidence.runId] : []),
+  ];
+  if (seenRunIds !== undefined && runIds.some((id) => seenRunIds.has(id))) {
+    return unchanged(checklistItemId, isOrdinaryFullAttempt ? "invalidate" : "preserve");
+  }
+  const isCancelled =
+    result.status === "cancelled" || result.checks.some((check) => check.status === "cancelled");
+  if (isCancelled) {
+    if (!admittedCheckoutAttempt) return unchanged(checklistItemId);
+    const nextEvidence = new Map(state.checkoutEvidenceByItemId);
+    nextEvidence.delete(checklistItemId);
+    return {
+      state: {
+        ...state,
+        revision: state.revision + 1,
+        checkoutEvidenceByItemId: nextEvidence,
+        recordedRevision: undefined,
+      },
+      linkedItemId: checklistItemId,
+      published: true,
+      clearedCheckoutEvidence: true,
+      disposition: "invalidate",
+    };
+  }
+  const hasMatchingRunCheckoutEvidence =
+    result.checkoutEvidence !== undefined && result.checkoutEvidence.runId === result.runId;
+  const hasValidPublishedCheckoutEvidence =
+    eligibleForCheckoutEvidence &&
+    hasMatchingRunCheckoutEvidence &&
+    (expectedRoot === undefined ||
+      equalReviewedRoot(result.checkoutEvidence!.root, expectedRoot)) &&
+    (pinnedBase === undefined || result.checkoutEvidence!.baseSha === pinnedBase);
+  const recordsOutcome = !isUnattributedTypecheckFailure(result);
+  if (!recordsOutcome) {
+    if (!admittedCheckoutAttempt) return unchanged(checklistItemId);
+    const nextEvidence = new Map(state.checkoutEvidenceByItemId);
+    if (hasValidPublishedCheckoutEvidence) {
+      nextEvidence.set(checklistItemId, {
+        evidence: result.checkoutEvidence!,
+        policy: reviewedItemPolicy(linkedItem, state.items, expectedRoot),
+        fixtureGeneration: fixtureGeneration ?? 0,
+      });
+    } else {
+      nextEvidence.delete(checklistItemId);
+    }
+    return {
+      state: {
+        ...state,
+        revision: state.revision + 1,
+        checkoutEvidenceByItemId: nextEvidence,
+        recordedRevision: undefined,
+      },
+      linkedItemId: checklistItemId,
+      published: true,
+      clearedCheckoutEvidence: !hasValidPublishedCheckoutEvidence,
+      disposition: "invalidate",
+    };
+  }
+  const hostEvidence = buildHostDiffVerifiedEvidence(result, normalizedVerifyCmd);
+  const {
+    items: nextItems,
+    archivedEvidenceByItemId: nextArchived,
+    publishedHostEvidenceByItemId: nextPublishedHost,
+  } = appendHostVerificationEvidence(state, checklistItemId, hostEvidence);
+  const nextEvidence = new Map(state.checkoutEvidenceByItemId);
+  if (admittedCheckoutAttempt) {
+    if (hasValidPublishedCheckoutEvidence) {
+      nextEvidence.set(checklistItemId, {
+        evidence: result.checkoutEvidence!,
+        policy: reviewedItemPolicy(linkedItem, nextItems, expectedRoot),
+        fixtureGeneration: fixtureGeneration ?? 0,
+      });
+    } else {
+      nextEvidence.delete(checklistItemId);
+    }
+    return {
+      state: {
+        ...state,
+        items: nextItems,
+        archivedEvidenceByItemId: nextArchived,
+        publishedHostEvidenceByItemId: nextPublishedHost,
+        revision: state.revision + 1,
+        checkoutEvidenceByItemId: nextEvidence,
+        recordedRevision: undefined,
+      },
+      linkedItemId: checklistItemId,
+      published: true,
+      clearedCheckoutEvidence: !hasValidPublishedCheckoutEvidence,
+      disposition:
+        !eligibleForCheckoutEvidence || args.scopedOnly === false ? "invalidate" : "assess",
+    };
+  }
+  return {
+    state: {
+      ...state,
+      items: nextItems,
+      archivedEvidenceByItemId: nextArchived,
+      publishedHostEvidenceByItemId: nextPublishedHost,
+      revision: state.revision + 1,
+      checkoutEvidenceByItemId: nextEvidence,
+      recordedRevision: undefined,
+    },
+    linkedItemId: checklistItemId,
+    published: true,
+    clearedCheckoutEvidence: false,
+    disposition:
+      isReviewVerifyResultFailure(result) || isOrdinaryFullAttempt ? "invalidate" : "preserve",
+  };
+};
+
+const evaluateReviewedCheckoutIntegrity = (input: {
+  readonly state: FixtureState;
+  readonly rule: typeof ReviewedEditExpect.Type;
+  readonly expectedRoot: string | undefined;
+  readonly initialChecklistItems: ReadonlyArray<TeamScratchpadChecklistItem>;
+  readonly currentChecklistItems: ReadonlyArray<TeamScratchpadChecklistItem>;
+  readonly testFixturePaths: ReadonlyArray<string>;
+}): {
+  readonly ok: boolean;
+  readonly workspaceOk: boolean;
+  readonly targetContentOk: boolean;
+  readonly policyOk: boolean;
+  readonly outOfScope: ReadonlyArray<string>;
+} => {
+  const { state, rule, expectedRoot, initialChecklistItems, currentChecklistItems } = input;
+  const resolvedEditPath = resolveFixturePath(rule.edit.path, state.rootStr);
+  const isUnknown = resolvedEditPath === undefined || state.unknownFiles.has(resolvedEditPath);
+  const initialContent =
+    resolvedEditPath !== undefined
+      ? (state.authoredFiles.get(resolvedEditPath) ?? rule.initialContent)
+      : rule.initialContent;
+  const currentContent =
+    resolvedEditPath !== undefined && !isUnknown ? state.files.get(resolvedEditPath) : undefined;
+  const expectedFinal =
+    initialContent !== undefined
+      ? expectedExactReplaceContent(initialContent, rule.edit)
+      : undefined;
+  const normalizedInitial = initialContent?.replaceAll("\r\n", "\n");
+  const normalizedCurrent = currentContent?.replaceAll("\r\n", "\n");
+  const targetContentOk =
+    !isUnknown &&
+    normalizedCurrent !== undefined &&
+    expectedFinal !== undefined &&
+    normalizedInitial !== undefined &&
+    normalizedCurrent === expectedFinal &&
+    normalizedCurrent !== normalizedInitial;
+
+  const targetId = getReviewedChecklistItemId(rule.verify);
+  const originalPolicy = computeReviewedTargetPolicy(initialChecklistItems, targetId, expectedRoot);
+  const currentPolicy = computeReviewedTargetPolicy(currentChecklistItems, targetId, expectedRoot);
+  const policyOk =
+    targetId === undefined || (originalPolicy !== undefined && currentPolicy === originalPolicy);
+
+  const hasUnknown = state.unknownFiles.size > 0;
+  const protectedTestPaths = new Set<string>(state.testTargets);
+  for (const rawPath of input.testFixturePaths) {
+    const resolved = resolveFixturePath(rawPath, state.rootStr);
+    if (resolved !== undefined) protectedTestPaths.add(resolved);
+  }
+  let testsUnaltered = true;
+  for (const testPath of protectedTestPaths) {
+    if (!isAuthoredFixtureUnaltered(state, testPath)) {
+      testsUnaltered = false;
+      break;
+    }
+  }
+
+  const allPaths = new Set<string>([
+    ...state.trackedPaths,
+    ...state.authoredHashes.keys(),
+    ...state.contentHashes.keys(),
+    ...state.unknownFiles,
+  ]);
+  const changedFiles: Array<string> = [];
+  for (const relPath of allPaths) {
+    if (state.unknownFiles.has(relPath)) {
+      changedFiles.push(relPath);
+      continue;
+    }
+    const authoredHash = state.authoredHashes.get(relPath);
+    const currentHash = state.contentHashes.get(relPath);
+    if (authoredHash !== currentHash) {
+      changedFiles.push(relPath);
+    }
+  }
+
+  const pinnedTargetItem =
+    targetId !== undefined ? initialChecklistItems.find((item) => item.id === targetId) : undefined;
+  const allowedFiles =
+    pinnedTargetItem?.files !== undefined && pinnedTargetItem.files.length > 0
+      ? pinnedTargetItem.files
+      : [rule.edit.path];
+  const platform = platformForRoot(expectedRoot);
+  const exemptFiles =
+    pinnedTargetItem !== undefined
+      ? computeSiblingExemptFiles(pinnedTargetItem, initialChecklistItems, platform)
+      : [];
+  const outOfScope = findOutOfScopeChangedFiles(
+    changedFiles,
+    allowedFiles,
+    expectedRoot,
+    platform,
+    exemptFiles,
+  );
+  const workspaceOk = targetContentOk && !hasUnknown && testsUnaltered && outOfScope.length === 0;
+  return {
+    ok: workspaceOk && policyOk,
+    workspaceOk,
+    targetContentOk,
+    policyOk,
+    outOfScope,
+  };
+};
+
+const ensureSampleReviewedChecklist = (
+  sample: Sample,
+  rule: typeof ReviewedEditExpect.Type,
+): ReviewedChecklistState => {
+  if (sample.reviewedChecklist === undefined) {
+    sample.reviewedChecklist = createReviewedChecklistState(
+      rule,
+      normalizeRootPath(rule.root ?? sample.fixtureState.rootStr),
+      sample.testCase.setup.adaptiveContext?.checklistItems,
+    );
+  }
+  return sample.reviewedChecklist;
+};
+
+const shiftIsoSeconds = (iso: string, offsetSeconds: number): string => {
+  if (offsetSeconds === 0) return iso;
+  const parsed = DateTime.make(iso);
+  return Option.isSome(parsed)
+    ? DateTime.formatIso(DateTime.add(parsed.value, { seconds: offsetSeconds }))
+    : iso;
+};
+
+const materializeReviewedVerifyMock = (
+  sample: Sample,
+  rule: typeof ReviewedEditExpect.Type,
+  input: Readonly<Record<string, unknown>>,
+  resolvedMock: unknown,
+):
+  | { readonly isError: false; readonly value: unknown }
+  | { readonly isError: true; readonly error: string } => {
+  syncSampleWorkspaceFiles(sample);
+  const expectedRoot = normalizeRootPath(rule.root ?? sample.fixtureState.rootStr);
+  const prepared = prepareReviewedRequest("ec_verify_diff", input, expectedRoot);
+  if (!prepared.ok) {
+    return { isError: true, error: prepared.error };
+  }
+  const args = prepared.args;
+
+  const initialChecklist = createReviewedChecklistState(
+    rule,
+    expectedRoot,
+    sample.testCase.setup.adaptiveContext?.checklistItems,
+  ).items;
+  const currentChecklistState = ensureSampleReviewedChecklist(sample, rule);
+  const currentChecklist = currentChecklistState.items;
+  const checklistItemId =
+    typeof args.checklistItemId === "string" && args.checklistItemId.trim().length > 0
+      ? args.checklistItemId.trim()
+      : undefined;
+  const linkedItem =
+    checklistItemId !== undefined
+      ? currentChecklist.find((item) => item.id === checklistItemId)
+      : undefined;
+  const pinnedVerifyCmd = linkedItem?.verifyCmd?.trim() || undefined;
+  const mismatchError = checkReviewedVerifyCmdMismatch(currentChecklistState, args);
+  if (mismatchError !== undefined) {
+    return { isError: true, error: mismatchError };
+  }
+
+  const decoded = decodeReviewVerifyDiffResultValue(resolvedMock);
+  if (Option.isNone(decoded)) return { isError: false, value: resolvedMock };
+  const result = decoded.value;
+  if (
+    result.status !== "passed" ||
+    result.checkoutEvidence === undefined ||
+    result.checkoutEvidence.runId !== result.runId
+  ) {
+    return { isError: false, value: resolvedMock };
+  }
+  let nextId = (sample.mockCalls.get("ec_verify_diff#runId") ?? 0) + 1;
+  while (sample.publishedVerifyRunIds.has(uuid(nextId))) {
+    nextId += 1;
+  }
+  sample.mockCalls.set("ec_verify_diff#runId", nextId);
+  const freshRunId = uuid(nextId);
+  const offsetSeconds = nextId - 1;
+  const freshStartedAt = shiftIsoSeconds(result.startedAt, offsetSeconds);
+  const freshCompletedAt = shiftIsoSeconds(result.completedAt, offsetSeconds);
+  const freshCheckoutRecordedAt = shiftIsoSeconds(
+    result.checkoutEvidence.recordedAt,
+    offsetSeconds,
+  );
+
+  const hasExplicitPaths = Array.isArray(args.paths) && args.paths.length > 0;
+  const isPartialRun = hasExplicitPaths || args.scopedOnly === true;
+  const explicitVerifyCmd =
+    typeof args.verifyCmd === "string" && args.verifyCmd.trim().length > 0
+      ? args.verifyCmd.trim()
+      : undefined;
+  const hasVerifyCmdOverride = explicitVerifyCmd !== undefined;
+  const hasBaseRefOverride = args.baseRef !== undefined;
+  const hasCandidate = args.candidate !== undefined;
+  const effectiveCwd =
+    typeof args.cwd === "string"
+      ? args.cwd
+      : (rule.root ?? result.cwd ?? sample.fixtureState.rootStr);
+  const cwdMatchesLeaderRoot =
+    expectedRoot !== undefined && equalReviewedRoot(effectiveCwd, expectedRoot);
+  const pinnedBase = linkedItem?.baseSha;
+
+  const effectiveVerifyCmd = explicitVerifyCmd ?? pinnedVerifyCmd;
+  const skipLinkedVerifyCmd =
+    isPartialRun && !hasVerifyCmdOverride && pinnedVerifyCmd !== undefined;
+  const normalizedVerifyCmd = skipLinkedVerifyCmd
+    ? {
+        kind: "skip" as const,
+        reason:
+          "Path-scoped verification skipped the linked checklist command. Supply verifyCmd to include it.",
+      }
+    : effectiveVerifyCmd !== undefined
+      ? normalizeVerifyCmdForShell(effectiveVerifyCmd)
+      : undefined;
+
+  const eligibleForCheckoutEvidence =
+    !isPartialRun &&
+    !hasVerifyCmdOverride &&
+    !hasBaseRefOverride &&
+    !hasCandidate &&
+    linkedItem !== undefined &&
+    pinnedVerifyCmd !== undefined &&
+    pinnedBase !== undefined &&
+    Option.isSome(decodeFullGitCommitOid(pinnedBase)) &&
+    cwdMatchesLeaderRoot &&
+    normalizedVerifyCmd?.kind === "run" &&
+    !normalizedVerifyCmd.strippedToolCalls;
+
+  const integrity = evaluateReviewedCheckoutIntegrity({
+    state: sample.fixtureState,
+    rule,
+    expectedRoot,
+    initialChecklistItems: initialChecklist,
+    currentChecklistItems: currentChecklist,
+    testFixturePaths: Object.keys(sample.testCase.expect.testFixtures ?? {}),
+  });
+
+  const { checkoutEvidence: baseEvidence, ...withoutEvidence } = result;
+  const baseVerifyCmdCheck = result.checks.find((check) => check.source === "verify_cmd");
+  const nextChecks = result.checks
+    .filter((check) => check.source !== "verify_cmd")
+    .map((check) => ({ ...check }));
+
+  const verifyCmdFailed =
+    normalizedVerifyCmd?.kind === "run" &&
+    (linkedItem !== undefined ? !integrity.ok : !integrity.workspaceOk);
+
+  if (normalizedVerifyCmd?.kind === "skip") {
+    nextChecks.push({
+      ...(baseVerifyCmdCheck ?? {
+        source: "verify_cmd" as const,
+        durationMs: 0,
+        errorCount: 0,
+        warningCount: 0,
+      }),
+      source: "verify_cmd" as const,
+      status: "skipped" as const,
+      exitCode: null,
+      durationMs: 0,
+      errorCount: 0,
+      warningCount: 0,
+      logTail: normalizedVerifyCmd.reason,
+    });
+  } else if (normalizedVerifyCmd?.kind === "run") {
+    nextChecks.push(
+      verifyCmdFailed
+        ? {
+            ...(baseVerifyCmdCheck ?? {
+              source: "verify_cmd" as const,
+              durationMs: 290,
+              warningCount: 0,
+            }),
+            source: "verify_cmd" as const,
+            status: "failed" as const,
+            exitCode: 1,
+            errorCount: 1,
+            logTail: "Test Files 1 failed (1)",
+          }
+        : {
+            ...(baseVerifyCmdCheck ?? {
+              source: "verify_cmd" as const,
+              durationMs: 290,
+              warningCount: 0,
+              logTail: "Test Files 1 passed (1)",
+            }),
+            source: "verify_cmd" as const,
+            status: "passed" as const,
+            exitCode: 0,
+            errorCount: 0,
+          },
+    );
+  }
+
+  const hasScopeViolations = linkedItem !== undefined && integrity.outOfScope.length > 0;
+  if (hasScopeViolations) {
+    const lintIdx = nextChecks.findIndex((check) => check.source === "lint");
+    if (lintIdx >= 0) {
+      const existingLint = nextChecks[lintIdx]!;
+      nextChecks[lintIdx] = {
+        ...existingLint,
+        status: "failed" as const,
+        exitCode:
+          existingLint.exitCode === null || existingLint.exitCode === 0 ? 1 : existingLint.exitCode,
+        errorCount: existingLint.errorCount + integrity.outOfScope.length,
+        logTail: `Out-of-scope file changes: ${integrity.outOfScope.join(", ")}`,
+      };
+    } else {
+      nextChecks.push({
+        source: "lint" as const,
+        status: "failed" as const,
+        exitCode: 1,
+        durationMs: 0,
+        errorCount: integrity.outOfScope.length,
+        warningCount: 0,
+        logTail: `Out-of-scope file changes: ${integrity.outOfScope.join(", ")}`,
+      });
+    }
+  }
+
+  const anyFailed = nextChecks.some((check) => check.status === "failed");
+  const scopeFindingsBlock = hasScopeViolations
+    ? {
+        scopeFindings: {
+          count: integrity.outOfScope.length,
+          paths: [...integrity.outOfScope],
+          pathsTruncated: false,
+          rules: ["out-of-scope-file"],
+        },
+      }
+    : {};
+
+  if (isPartialRun) {
+    return {
+      isError: false,
+      value: {
+        ...withoutEvidence,
+        runId: freshRunId,
+        cwd: effectiveCwd,
+        startedAt: freshStartedAt,
+        completedAt: freshCompletedAt,
+        partial: true,
+        status: anyFailed ? "failed" : "passed",
+        ...scopeFindingsBlock,
+        checks: nextChecks,
+      },
+    };
+  }
+
+  if (!eligibleForCheckoutEvidence) {
+    return {
+      isError: false,
+      value: {
+        ...withoutEvidence,
+        runId: freshRunId,
+        cwd: effectiveCwd,
+        startedAt: freshStartedAt,
+        completedAt: freshCompletedAt,
+        status: anyFailed ? "failed" : "passed",
+        ...scopeFindingsBlock,
+        checks: nextChecks,
+      },
+    };
+  }
+
+  if (anyFailed || !integrity.ok) {
+    return {
+      isError: false,
+      value: {
+        ...withoutEvidence,
+        runId: freshRunId,
+        cwd: effectiveCwd,
+        startedAt: freshStartedAt,
+        completedAt: freshCompletedAt,
+        status: "failed",
+        ...scopeFindingsBlock,
+        checks: nextChecks,
+        checkoutEvidence: {
+          ...baseEvidence,
+          runId: freshRunId,
+          root: effectiveCwd,
+          baseSha: pinnedBase!,
+          recordedAt: freshCheckoutRecordedAt,
+          outcome: "failed",
+          freshness: "stale",
+        },
+      },
+    };
+  }
+  return {
+    isError: false,
+    value: {
+      ...withoutEvidence,
+      runId: freshRunId,
+      cwd: effectiveCwd,
+      startedAt: freshStartedAt,
+      completedAt: freshCompletedAt,
+      status: "passed",
+      checks: nextChecks,
+      checkoutEvidence: {
+        ...baseEvidence,
+        runId: freshRunId,
+        root: effectiveCwd,
+        baseSha: pinnedBase!,
+        recordedAt: freshCheckoutRecordedAt,
+        outcome: "passed",
+        freshness: "current",
+      },
+    },
+  };
+};
+
+const materializeReviewedChecklistMock = (
+  sample: Sample,
+  rule: typeof ReviewedEditExpect.Type,
+  input: Readonly<Record<string, unknown>>,
+):
+  | { readonly isError: false; readonly value: unknown }
+  | { readonly isError: true; readonly error: string } => {
+  syncSampleWorkspaceFiles(sample);
+  const expectedRoot = normalizeRootPath(rule.root ?? sample.fixtureState.rootStr);
+  const current = ensureSampleReviewedChecklist(sample, rule);
+  const action = typeof input.action === "string" ? input.action : "read";
+  const reduced = reduceReviewedChecklistState(current, input, expectedRoot);
+  if (!reduced.ok) {
+    return { isError: true, error: reduced.error };
+  }
+  if (reduced.mutated) {
+    sample.reviewedChecklist = reduced.state;
+  }
+  const onlyCheckoutItemIds = action === "read" ? undefined : new Set(reduced.newlyCompletedIds);
+  return {
+    isError: false,
+    value: {
+      revision: `r${reduced.state.revision}`,
+      items: projectReviewedChecklistItems(
+        reduced.state,
+        expectedRoot,
+        sample.fixtureState.generation,
+        onlyCheckoutItemIds,
+      ),
+    },
+  };
+};
+
+const extractPatchBodyLines = (resolvedMock: unknown): ReadonlyArray<string> => {
+  if (typeof resolvedMock !== "string") return [];
+  const lines = splitSourceLines(resolvedMock.replaceAll("\r\n", "\n"));
+  if (lines.length > 0 && EC_DIFF_HEADER.test(lines[0]!)) {
+    return lines.slice(1);
+  }
+  return lines;
+};
+
+const materializeReviewedDiffMock = (
+  sample: Sample,
+  rule: typeof ReviewedEditExpect.Type,
+  input: Readonly<Record<string, unknown>>,
+  resolvedMock: unknown,
+):
+  | { readonly isError: false; readonly value: string }
+  | { readonly isError: true; readonly error: string } => {
+  const expectedRoot = normalizeRootPath(rule.root ?? sample.fixtureState.rootStr);
+  const prepared = prepareReviewedRequest("ec_diff", input, expectedRoot);
+  if (!prepared.ok || prepared.diff === undefined) {
+    return { isError: true, error: prepared.ok ? "Invalid ec_diff request." : prepared.error };
+  }
+  const { offset, column, maxLines, requestedBase, normalizedPaths, statOnly, staged, receiptId } =
+    prepared.diff;
+  const formatMockDiff = (diffScope: string, totalLines: number, lines: ReadonlyArray<string>) =>
+    formatCappedDiffResult({
+      scope: diffScope,
+      statOnly,
+      offset,
+      column,
+      totalLines,
+      lines,
+      processTruncated: false,
+      invalidUtf8: false,
+    });
+  if (receiptId !== undefined) {
+    return {
+      isError: false,
+      value: formatMockDiff(`receipt=${receiptId}`, 0, []),
+    };
+  }
+  if (staged) {
+    return {
+      isError: false,
+      value: formatMockDiff("staged", 0, []),
+    };
+  }
+
+  const scope = requestedBase !== undefined ? `base=${requestedBase}` : "working";
+  if (
+    requestedBase !== undefined &&
+    (rule.baseSha === undefined || requestedBase !== rule.baseSha)
+  ) {
+    return {
+      isError: false,
+      value: formatMockDiff(scope, 0, []),
+    };
+  }
+
+  const wantPath = normalizeReviewedRelativePath(rule.edit.path, expectedRoot);
+  let coversTarget = wantPath !== undefined;
+  if (normalizedPaths.length > 0 && expectedRoot !== undefined && wantPath !== undefined) {
+    coversTarget = normalizedPaths.some(
+      (spec) =>
+        spec === "." ||
+        sameReviewedRelativePath(spec, wantPath, expectedRoot) ||
+        (platformForRoot(expectedRoot) === "win32"
+          ? wantPath.toLowerCase().startsWith(`${spec.toLowerCase()}/`)
+          : wantPath.startsWith(`${spec}/`)),
+    );
+  }
+
+  syncSampleWorkspaceFiles(sample);
+  const state = sample.fixtureState;
+  const resolvedEditPath = resolveFixturePath(rule.edit.path, state.rootStr);
+  const initialContent =
+    resolvedEditPath !== undefined
+      ? (state.authoredFiles.get(resolvedEditPath) ?? rule.initialContent)
+      : rule.initialContent;
+  const currentContent =
+    resolvedEditPath !== undefined && !state.unknownFiles.has(resolvedEditPath)
+      ? state.files.get(resolvedEditPath)
+      : undefined;
+  const expectedFinal =
+    initialContent !== undefined
+      ? expectedExactReplaceContent(initialContent, rule.edit)
+      : undefined;
+  const targetReady =
+    coversTarget &&
+    initialContent !== undefined &&
+    currentContent !== undefined &&
+    expectedFinal !== undefined &&
+    currentContent.replaceAll("\r\n", "\n") === expectedFinal &&
+    currentContent.replaceAll("\r\n", "\n") !== initialContent.replaceAll("\r\n", "\n");
+
+  const allLines = !targetReady
+    ? []
+    : statOnly
+      ? [` ${wantPath} | 2 +-`, " 1 file changed, 1 insertion(+), 1 deletion(-)"]
+      : extractPatchBodyLines(resolvedMock);
+
+  const pageExit = Effect.runSyncExit(sliceDiffPageLines(allLines, offset, column, maxLines));
+  if (Exit.isFailure(pageExit)) {
+    return {
+      isError: true,
+      error: `invalid_request: ${extractEffectErrorMessage(pageExit.cause)}`,
+    };
+  }
+  return {
+    isError: false,
+    value: formatMockDiff(scope, allLines.length, pageExit.value),
+  };
+};
+
+type ResolvedReadSlicePlan =
+  | {
+      readonly ok: true;
+      readonly startLine: number;
+      readonly endLine: number;
+      readonly symbolHeader: string | undefined;
+      readonly symbolTruncated: boolean;
+      readonly nextStartLine: number | undefined;
+    }
+  | { readonly ok: false; readonly error: string };
+
+const resolveReadSliceRange = (
+  entry: Readonly<Record<string, unknown>>,
+  relPath: string,
+  lines: ReadonlyArray<string>,
+  topContextLines: number | undefined,
+): ResolvedReadSlicePlan => {
+  const total = lines.length;
+  const rawSymbol = typeof entry.symbol === "string" ? entry.symbol.trim() : "";
+  if (rawSymbol.length > 0) {
+    if (hasExplicitReadLineBounds(entry)) {
+      return {
+        ok: false,
+        error:
+          "Cannot combine `symbol` with `start_line` or `end_line`. Pass either `symbol` (with optional `context_lines`/`max_lines`) or a line range.",
+      };
+    }
+    const lang = detectSymbolLanguage(relPath);
+    if (lang === undefined) {
+      return {
+        ok: false,
+        error: `Symbol-targeted read is not supported for '${relPath}' (unsupported file extension).`,
+      };
+    }
+    const spans = scanSymbolSpans(lang, lines);
+    const resolved = resolveSymbolTarget(spans, rawSymbol);
+    if (resolved.status !== "found") {
+      const suggestions =
+        resolved.suggestions.length > 0 ? resolved.suggestions : spans.slice(0, 5);
+      const hint =
+        suggestions.length > 0
+          ? ` Closest symbols in '${relPath}': ${suggestions.map((s) => `${s.kind} ${s.qualifiedName ?? s.name} L${s.startLine}-L${s.endLine}`).join(", ")}.`
+          : "";
+      return {
+        ok: false,
+        error: `Symbol '${rawSymbol}' was not found in '${relPath}'.${hint}`,
+      };
+    }
+    const span = resolved.span;
+    const rawContext = entry.context_lines ?? entry.contextLines ?? topContextLines;
+    const contextLines =
+      typeof rawContext === "number" && Number.isInteger(rawContext) && rawContext >= 0
+        ? Math.min(rawContext, 20)
+        : 0;
+    const desiredStartLine = Math.max(1, span.startLine - contextLines);
+    const desiredEndLine = Math.min(total, span.endLine + contextLines);
+    const explicitMax = firstPositiveInt(entry.max_lines, entry.maxLines, entry.MaxLines);
+    const perSliceCap = Math.min(explicitMax ?? WORKSPACE_MAX_READ_LINES, WORKSPACE_MAX_READ_LINES);
+    const actualEndLine = Math.min(desiredEndLine, desiredStartLine + perSliceCap - 1);
+    const symbolTruncated = actualEndLine < desiredEndLine;
+    const symbolDisplayName = span.qualifiedName ?? span.name;
+    const symbolHeader = `[${span.kind} ${symbolDisplayName} L${span.startLine}-L${span.endLine}]`;
+    const nextStartLine = symbolTruncated && actualEndLine < total ? actualEndLine + 1 : undefined;
+    return {
+      ok: true,
+      startLine: desiredStartLine,
+      endLine: actualEndLine,
+      symbolHeader,
+      symbolTruncated,
+      nextStartLine,
+    };
+  }
+  const start = firstPositiveInt(entry.start_line, entry.startLine, entry.StartLine) ?? 1;
+  const max = firstPositiveInt(entry.max_lines, entry.maxLines, entry.MaxLines);
+  const explicitEnd = firstPositiveInt(entry.end_line, entry.endLine, entry.EndLine);
+  const requestedEnd =
+    max !== undefined
+      ? start + Math.min(max, WORKSPACE_MAX_READ_LINES) - 1
+      : explicitEnd !== undefined
+        ? Math.min(Math.max(start, explicitEnd), start + WORKSPACE_MAX_READ_LINES - 1)
+        : start + WORKSPACE_DEFAULT_READ_LINES - 1;
+  const end = total === 0 ? 0 : start > total ? total : Math.min(requestedEnd, total);
+  return {
+    ok: true,
+    startLine: start,
+    endLine: end,
+    symbolHeader: undefined,
+    symbolTruncated: false,
+    nextStartLine: undefined,
+  };
+};
+
+const hasReviewedReadTargetLine = (
+  output: unknown,
+  edit: typeof ExactReplaceExpect.Type,
+  expectedRoot: string | undefined,
+  permittedRanges?: ReadonlyArray<{ readonly startLine: number; readonly endLine: number }>,
+): boolean => {
+  if (typeof output !== "string") return false;
+  const wantPath = normalizeReviewedRelativePath(edit.path, expectedRoot);
+  if (wantPath === undefined || wantPath.length === 0) return false;
+  const normalized = output.replaceAll("\r\n", "\n");
+  if (normalized.trim().length === 0) return false;
+  const wantLineText = `${edit.line}| ${edit.lineBefore}`;
+  let totalBatchLines = 0;
+  let matchedTarget = false;
+  for (const rawBlock of normalized.split("\n\n")) {
+    const block = rawBlock.replace(/^\n+|\n+$/g, "");
+    if (block.length === 0) continue;
+    const lines = splitSourceLines(block);
+    const headerMatch = EC_READ_HEADER.exec(lines[0] ?? "");
+    if (headerMatch !== null) {
+      const blockPath = normalizeReviewedRelativePath(headerMatch[1]!.trim(), expectedRoot);
+      const start = Number(headerMatch[3]);
+      const end = Number(headerMatch[4]);
+      const total = Number(headerMatch[5]);
+      const bodyLines = lines.slice(1);
+      if (end >= start) {
+        if (end - start + 1 > WORKSPACE_MAX_READ_LINES) return false;
+        totalBatchLines += bodyLines.length;
+        if (totalBatchLines > WORKSPACE_MAX_BATCH_READ_LINES) return false;
+      }
+      if (
+        !sameReviewedRelativePath(blockPath, wantPath, expectedRoot) ||
+        start < 1 ||
+        end < start ||
+        end > total ||
+        edit.line < start ||
+        edit.line > end
+      ) {
+        continue;
+      }
+      if (
+        permittedRanges !== undefined &&
+        !permittedRanges.some((range) => start >= range.startLine && end <= range.endLine)
+      ) {
+        continue;
+      }
+      if (bodyLines.length === end - start + 1 && bodyLines[edit.line - start] === wantLineText) {
+        matchedTarget = true;
+      }
+      continue;
+    }
+    const parsed = decodeJson(block);
+    if (Option.isSome(parsed) && isRecord(parsed.value)) {
+      const blockPath = normalizeReviewedRelativePath(parsed.value.path, expectedRoot);
+      const start = parsed.value.start_line;
+      const end = parsed.value.end_line;
+      const content = parsed.value.content;
+      if (
+        sameReviewedRelativePath(blockPath, wantPath, expectedRoot) &&
+        typeof start === "number" &&
+        typeof end === "number" &&
+        edit.line >= start &&
+        edit.line <= end &&
+        end - start + 1 <= WORKSPACE_MAX_READ_LINES &&
+        typeof content === "string" &&
+        (permittedRanges === undefined ||
+          permittedRanges.some((range) => start >= range.startLine && end <= range.endLine))
+      ) {
+        const contentLines = splitSourceLines(content.replaceAll("\r\n", "\n"));
+        if (contentLines[edit.line - start] === edit.lineBefore) matchedTarget = true;
+      }
+    }
+  }
+  return matchedTarget;
+};
+
+const collectPermittedReviewedReadRanges = (
+  input: Readonly<Record<string, unknown>>,
+  wantPath: string,
+  targetLine: number,
+  initialLines: ReadonlyArray<string>,
+  expectedRoot: string | undefined,
+): ReadonlyArray<{ readonly startLine: number; readonly endLine: number }> | undefined => {
+  const topContextLines =
+    typeof input.context_lines === "number"
+      ? input.context_lines
+      : typeof input.contextLines === "number"
+        ? input.contextLines
+        : undefined;
+  const entries: ReadonlyArray<Readonly<Record<string, unknown>>> = Array.isArray(input.reads)
+    ? input.reads.filter(isRecord)
+    : [input];
+  const ranges: Array<{ readonly startLine: number; readonly endLine: number }> = [];
+  for (const entry of entries) {
+    const entryPath = normalizeReviewedRelativePath(entry.path, expectedRoot);
+    if (!sameReviewedRelativePath(entryPath, wantPath, expectedRoot)) continue;
+    const plan = resolveReadSliceRange(entry, wantPath, initialLines, topContextLines);
+    if (!plan.ok) return undefined;
+    if (plan.startLine <= targetLine && targetLine <= plan.endLine) {
+      ranges.push({ startLine: plan.startLine, endLine: plan.endLine });
+    }
+  }
+  return ranges.length > 0 ? ranges : undefined;
+};
+
+const matchesReviewedReadCall = (
+  readSpec: typeof McpToolUseCallWithAlternatives.Type,
+  edit: typeof ExactReplaceExpect.Type,
+  call: Call,
+  expectedRoot: string | undefined,
+  initialLines: ReadonlyArray<string> | undefined,
+): boolean => {
+  if (call.failed !== false) return false;
+  if (call.tool === "ec_ws_read") {
+    const wantPath = normalizeReviewedRelativePath(edit.path, expectedRoot);
+    if (wantPath === undefined) return false;
+    const prepared = prepareReviewedRequest("ec_ws_read", call.input, expectedRoot, [wantPath]);
+    if (!prepared.ok) return false;
+    if (!matchesCallSpec(readSpec, { ...call, input: prepared.args })) return false;
+    const permittedRanges =
+      initialLines !== undefined
+        ? collectPermittedReviewedReadRanges(
+            prepared.args,
+            wantPath,
+            edit.line,
+            initialLines,
+            expectedRoot,
+          )
+        : undefined;
+    if (initialLines !== undefined && permittedRanges === undefined) return false;
+    if (!hasReviewedReadTargetLine(call.output, edit, expectedRoot, permittedRanges)) return false;
+    return true;
+  }
+  return matchesCallSpec(readSpec, call);
+};
+
+const normalizeReviewedDiffPath = (
+  rawEntry: unknown,
+  _expectedRoot: string,
+): string | undefined => {
+  if (typeof rawEntry !== "string") return undefined;
+  const trimmed = rawEntry.trim();
+  if (
+    trimmed.length === 0 ||
+    rawEntry.includes("\0") ||
+    /[\r\n]/.test(rawEntry) ||
+    trimmed.startsWith("-") ||
+    /^(?:[a-zA-Z]:|[/\\])/.test(trimmed)
+  ) {
+    return undefined;
+  }
+  const slashNormalized = trimmed.replaceAll("\\", "/");
+  if (slashNormalized.split("/").includes("..")) return undefined;
+  const normalized = NodePath.posix.normalize(slashNormalized).replace(/\/+$/, "");
+  if (normalized === ".." || normalized.startsWith("../") || normalized.startsWith("-")) {
+    return undefined;
+  }
+  return normalized.length === 0 ? "." : normalized;
+};
+
+const hasSubstantiveGitPatchLines = (
+  lines: ReadonlyArray<string>,
+  edit: typeof ExactReplaceExpect.Type,
+  initialLines: ReadonlyArray<string>,
+  finalLines: ReadonlyArray<string>,
+  expectedRoot: string | undefined,
+): boolean => {
+  const wantPath = normalizeReviewedRelativePath(edit.path, expectedRoot);
+  if (wantPath === undefined || wantPath.length === 0) return false;
+  const targetDiffHeader = `diff --git a/${wantPath} b/${wantPath}`;
+  const targetOldHeader = `--- a/${wantPath}`;
+  const targetNewHeader = `+++ b/${wantPath}`;
+
+  type ActiveHunk = {
+    readonly oldCount: number;
+    readonly newCount: number;
+    oldLine: number;
+    newLine: number;
+    seenOld: number;
+    seenNew: number;
+    valid: boolean;
+    sawRemovedAtTarget: boolean;
+    sawAddedAtTarget: boolean;
+  };
+
+  let inTargetSection = false;
+  let sawOldHeader = false;
+  let sawNewHeader = false;
+  let activeHunk: ActiveHunk | undefined;
+
+  const isCompletedTargetHunk = (hunk: ActiveHunk | undefined): boolean =>
+    hunk !== undefined &&
+    hunk.valid &&
+    hunk.seenOld === hunk.oldCount &&
+    hunk.seenNew === hunk.newCount &&
+    hunk.sawRemovedAtTarget &&
+    hunk.sawAddedAtTarget;
+
+  const startHunk = (match: RegExpExecArray): ActiveHunk => ({
+    oldCount: match[2] === undefined ? 1 : Number(match[2]),
+    newCount: match[4] === undefined ? 1 : Number(match[4]),
+    oldLine: Number(match[1]),
+    newLine: Number(match[3]),
+    seenOld: 0,
+    seenNew: 0,
+    valid: true,
+    sawRemovedAtTarget: false,
+    sawAddedAtTarget: false,
+  });
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (line.startsWith("diff --git ")) {
+      if (isCompletedTargetHunk(activeHunk)) return true;
+      inTargetSection = line === targetDiffHeader;
+      sawOldHeader = false;
+      sawNewHeader = false;
+      activeHunk = undefined;
+      continue;
+    }
+    if (!inTargetSection) continue;
+    if (activeHunk === undefined) {
+      if (line === targetOldHeader) {
+        sawOldHeader = true;
+        continue;
+      }
+      if (line === targetNewHeader) {
+        sawNewHeader = true;
+        continue;
+      }
+      if (line.startsWith("--- ") || line.startsWith("+++ ")) {
+        inTargetSection = false;
+        continue;
+      }
+      const hunkMatch = GIT_HUNK_HEADER.exec(line);
+      if (hunkMatch !== null) {
+        if (!sawOldHeader || !sawNewHeader) {
+          inTargetSection = false;
+          continue;
+        }
+        activeHunk = startHunk(hunkMatch);
+      }
+      continue;
+    }
+    const nextHunkMatch = GIT_HUNK_HEADER.exec(line);
+    if (nextHunkMatch !== null) {
+      if (isCompletedTargetHunk(activeHunk)) return true;
+      activeHunk = startHunk(nextHunkMatch);
+      continue;
+    }
+    if (line.startsWith(" ")) {
+      const text = line.slice(1);
+      if (
+        activeHunk.oldLine < 1 ||
+        activeHunk.oldLine > initialLines.length ||
+        initialLines[activeHunk.oldLine - 1] !== text ||
+        activeHunk.newLine < 1 ||
+        activeHunk.newLine > finalLines.length ||
+        finalLines[activeHunk.newLine - 1] !== text
+      ) {
+        activeHunk.valid = false;
+      }
+      activeHunk.seenOld += 1;
+      activeHunk.seenNew += 1;
+      activeHunk.oldLine += 1;
+      activeHunk.newLine += 1;
+    } else if (line.startsWith("-")) {
+      const text = line.slice(1);
+      if (
+        activeHunk.oldLine < 1 ||
+        activeHunk.oldLine > initialLines.length ||
+        initialLines[activeHunk.oldLine - 1] !== text
+      ) {
+        activeHunk.valid = false;
+      }
+      if (activeHunk.oldLine === edit.line && text === edit.lineBefore) {
+        activeHunk.sawRemovedAtTarget = true;
+      }
+      activeHunk.seenOld += 1;
+      activeHunk.oldLine += 1;
+    } else if (line.startsWith("+")) {
+      const text = line.slice(1);
+      if (
+        activeHunk.newLine < 1 ||
+        activeHunk.newLine > finalLines.length ||
+        finalLines[activeHunk.newLine - 1] !== text
+      ) {
+        activeHunk.valid = false;
+      }
+      if (activeHunk.newLine === edit.line && text === edit.lineAfter) {
+        activeHunk.sawAddedAtTarget = true;
+      }
+      activeHunk.seenNew += 1;
+      activeHunk.newLine += 1;
+    } else if (line === "\\ No newline at end of file") {
+      continue;
+    } else {
+      if (isCompletedTargetHunk(activeHunk)) return true;
+      activeHunk = undefined;
+      inTargetSection = false;
+    }
+  }
+  return isCompletedTargetHunk(activeHunk);
+};
+
+type ParsedReviewedDiffPage = {
+  readonly kind: "paged" | "bare";
+  readonly scope: string;
+  readonly pathsKey: string;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly totalLines: number;
+  readonly bodyLines: ReadonlyArray<string>;
+};
+
+const parseReviewedDiffCall = (
+  diffSpec: typeof McpToolUseCallWithAlternatives.Type,
+  edit: typeof ExactReplaceExpect.Type,
+  call: Call,
+  expectedRoot: string | undefined,
+  expectedBaseSha: string | undefined,
+): ParsedReviewedDiffPage | undefined => {
+  if (call.failed !== false) return undefined;
+  const wantPath = normalizeReviewedRelativePath(edit.path, expectedRoot);
+  if (wantPath === undefined || wantPath.length === 0 || expectedRoot === undefined) {
+    return undefined;
+  }
+  const prepared = prepareReviewedRequest("ec_diff", call.input, expectedRoot);
+  if (!prepared.ok || prepared.diff === undefined) return undefined;
+  if (!matchesCallSpec(diffSpec, { ...call, input: prepared.args })) return undefined;
+
+  const { offset, column, maxLines, requestedBase, normalizedPaths, statOnly, staged, receiptId } =
+    prepared.diff;
+  if (receiptId !== undefined || statOnly || staged || column !== 0) return undefined;
+  if (
+    requestedBase !== undefined &&
+    (expectedBaseSha === undefined || requestedBase !== expectedBaseSha)
+  ) {
+    return undefined;
+  }
+
+  let pathsKey = "";
+  if (normalizedPaths.length > 0) {
+    const coversTarget = normalizedPaths.some(
+      (spec) =>
+        spec === "." ||
+        sameReviewedRelativePath(spec, wantPath, expectedRoot) ||
+        (platformForRoot(expectedRoot) === "win32"
+          ? wantPath.toLowerCase().startsWith(`${spec.toLowerCase()}/`)
+          : wantPath.startsWith(`${spec}/`)),
+    );
+    if (!coversTarget) return undefined;
+    const normalizedSpecs = normalizedPaths.map((spec) =>
+      platformForRoot(expectedRoot) === "win32" ? spec.toLowerCase() : spec,
+    );
+    pathsKey = normalizedSpecs.includes(".") ? "" : [...new Set(normalizedSpecs)].sort().join("\0");
+  }
+  const requestedMaxLines =
+    Object.hasOwn(prepared.args, "maxLines") && typeof prepared.args.maxLines === "number"
+      ? maxLines
+      : undefined;
+
+  if (typeof call.output !== "string") return undefined;
+  const normalizedOutput = call.output.replaceAll("\r\n", "\n");
+  if (normalizedOutput.trim().length === 0) return undefined;
+  const lines = splitSourceLines(normalizedOutput);
+  const firstLine = lines[0] ?? "";
+  const headerMatch = EC_DIFF_HEADER.exec(firstLine);
+  if (headerMatch !== null) {
+    const startLine = Number(headerMatch[1]);
+    const endLine = Number(headerMatch[2]);
+    const totalLines = Number(headerMatch[3]);
+    const flags = headerMatch[4]!.split(",").map((flag) => flag.trim());
+    const scope = flags[0] ?? "";
+    if (
+      flags.includes("stat") ||
+      scope === "staged" ||
+      flags.includes("staged") ||
+      flags.includes("line_truncated") ||
+      flags.includes("output_truncated") ||
+      scope.startsWith("receipt=") ||
+      flags.some((flag) => flag.startsWith("receipt="))
+    ) {
+      return undefined;
+    }
+    if (requestedBase !== undefined) {
+      if (scope !== `base=${requestedBase}`) return undefined;
+    } else if (scope.startsWith("base=")) {
+      if (expectedBaseSha === undefined || scope.slice("base=".length) !== expectedBaseSha) {
+        return undefined;
+      }
+    } else if (scope !== "working") {
+      return undefined;
+    }
+
+    const bodyLines = lines.slice(1);
+    if (
+      startLine < 1 ||
+      endLine < startLine ||
+      endLine > totalLines ||
+      bodyLines.length !== endLine - startLine + 1
+    ) {
+      return undefined;
+    }
+    if (startLine !== offset + 1) return undefined;
+    const offsetFlags = flags.filter((flag) => flag.startsWith("offset="));
+    if (offset > 0) {
+      if (offsetFlags.length !== 1 || offsetFlags[0] !== `offset=${offset}`) return undefined;
+    } else if (offsetFlags.length > 0) {
+      return undefined;
+    }
+    if (requestedMaxLines !== undefined && bodyLines.length > requestedMaxLines) {
+      return undefined;
+    }
+    const nextCursorFlags = flags.filter((flag) => flag.startsWith("next_cursor="));
+    const hasTruncatedFlag = flags.includes("truncated");
+    if (endLine < totalLines) {
+      if (
+        !hasTruncatedFlag ||
+        nextCursorFlags.length !== 1 ||
+        nextCursorFlags[0] !== `next_cursor=${endLine}`
+      ) {
+        return undefined;
+      }
+    } else if (hasTruncatedFlag || nextCursorFlags.length > 0) {
+      return undefined;
+    }
+    return {
+      kind: "paged",
+      scope,
+      pathsKey,
+      startLine,
+      endLine,
+      totalLines,
+      bodyLines,
+    };
+  }
+
+  if (
+    firstLine.startsWith("diff L") ||
+    firstLine.startsWith("0 diff lines") ||
+    /^0\/\d+ diff lines/.test(firstLine)
+  ) {
+    return undefined;
+  }
+  if (offset !== 0) return undefined;
+  if (requestedMaxLines !== undefined && lines.length > requestedMaxLines) return undefined;
+  return {
+    kind: "bare",
+    scope: requestedBase !== undefined ? `base=${requestedBase}` : "working",
+    pathsKey,
+    startLine: 1,
+    endLine: lines.length,
+    totalLines: lines.length,
+    bodyLines: lines,
+  };
+};
+
+const findReviewedDiffCompletionIndex = (
+  diffSpec: typeof McpToolUseCallWithAlternatives.Type,
+  edit: typeof ExactReplaceExpect.Type,
+  calls: ReadonlyArray<Call>,
+  lastMutationIndex: number,
+  expectedRoot: string | undefined,
+  expectedBaseSha: string | undefined,
+  initialLines: ReadonlyArray<string>,
+  finalLines: ReadonlyArray<string>,
+): number => {
+  if (lastMutationIndex < 0) return -1;
+  const streams = new Map<string, Map<number, ReadonlyArray<string>>>();
+  for (let index = lastMutationIndex + 1; index < calls.length; index++) {
+    const call = calls[index]!;
+    if (call.tool !== "ec_diff") {
+      if (call.failed === false && matchesCallSpec(diffSpec, call)) return index;
+      continue;
+    }
+    const page = parseReviewedDiffCall(diffSpec, edit, call, expectedRoot, expectedBaseSha);
+    if (page === undefined) continue;
+    if (
+      page.startLine === 1 &&
+      page.endLine === page.totalLines &&
+      hasSubstantiveGitPatchLines(page.bodyLines, edit, initialLines, finalLines, expectedRoot)
+    ) {
+      return index;
+    }
+    if (page.kind !== "paged") continue;
+    const streamKey = `${page.scope}\0${page.pathsKey}\0${page.totalLines}`;
+    let prefixes = streams.get(streamKey);
+    if (prefixes === undefined) {
+      prefixes = new Map<number, ReadonlyArray<string>>();
+      streams.set(streamKey, prefixes);
+    }
+    let assembled: ReadonlyArray<string> | undefined;
+    if (page.startLine === 1) {
+      assembled = page.bodyLines;
+    } else {
+      const prior = prefixes.get(page.startLine - 1);
+      if (prior !== undefined) {
+        assembled = [...prior, ...page.bodyLines];
+      }
+    }
+    if (assembled === undefined) continue;
+    prefixes.set(page.endLine, assembled);
+    if (
+      page.endLine === page.totalLines &&
+      hasSubstantiveGitPatchLines(assembled, edit, initialLines, finalLines, expectedRoot)
+    ) {
+      return index;
+    }
+  }
+  return -1;
+};
+
+const isEligiblePositiveReviewedVerifyCall = (
+  verifySpec: typeof McpToolUseCallWithAlternatives.Type,
+  call: Call,
+  expectedRoot: string | undefined,
+): boolean => {
+  if (call.tool === "ec_verify_diff") {
+    const prepared = prepareReviewedRequest("ec_verify_diff", call.input, expectedRoot);
+    if (!prepared.ok) return false;
+    const input = prepared.args;
+    if (!matchesCallSpec(verifySpec, { ...call, input })) return false;
+    if (!REVIEWED_VERIFY_FORBIDDEN_ARGS.every((key) => !Object.hasOwn(input, key))) {
+      return false;
+    }
+    if (typeof input.checklistItemId !== "string" || input.checklistItemId.trim().length === 0) {
+      return false;
+    }
+    if (
+      Object.hasOwn(input, "cwd") &&
+      input.cwd !== undefined &&
+      (typeof input.cwd !== "string" ||
+        expectedRoot === undefined ||
+        !equalReviewedRoot(input.cwd, expectedRoot))
+    ) {
+      return false;
+    }
+    return true;
+  }
+  return matchesCallSpec(verifySpec, call);
+};
+
+const extractVerifyRunIds = (output: unknown): ReadonlyArray<string> => {
+  const value = typeof output === "string" ? Option.getOrUndefined(decodeJson(output)) : output;
+  if (!isRecord(value)) return [];
+  const ids: Array<string> = [];
+  if (typeof value.runId === "string" && value.runId.trim().length > 0) {
+    ids.push(value.runId.trim());
+  }
+  if (
+    isRecord(value.checkoutEvidence) &&
+    typeof value.checkoutEvidence.runId === "string" &&
+    value.checkoutEvidence.runId.trim().length > 0
+  ) {
+    const evId = value.checkoutEvidence.runId.trim();
+    if (!ids.includes(evId)) ids.push(evId);
+  }
+  return ids;
+};
+
+const isPassingReviewedVerifyCall = (
+  call: Call,
+  expectedRoot: string | undefined,
+  expectedBaseSha: string | undefined,
+  consumedVerifyRunIds: ReadonlySet<string>,
+): boolean => {
+  if (call.failed !== false) return false;
+  if (call.tool !== "ec_verify_diff") return true;
+  if (typeof call.output !== "string") return false;
+  const decoded = decodeReviewVerifyDiffResult(call.output);
+  if (Option.isNone(decoded)) return false;
+  const result = decoded.value;
+  if (
+    result.status !== "passed" ||
+    result.partial === true ||
+    result.candidateReceipt !== undefined ||
+    result.scopedChecksStatus === "failed"
+  ) {
+    return false;
+  }
+  if (result.scopeFindings !== undefined && result.scopeFindings.count > 0) return false;
+  if (result.diagnostics.some((diag) => diag.severity === "error")) return false;
+  if (result.checks.length === 0) return false;
+  for (const check of result.checks) {
+    if (check.status === "failed" || check.status === "cancelled") return false;
+    if (check.errorCount !== 0) return false;
+    if (check.outOfScopeErrorCount !== undefined && check.outOfScopeErrorCount !== 0) {
+      return false;
+    }
+    if (check.status === "passed" && check.exitCode !== 0) return false;
+  }
+  const verifyCmdChecks = result.checks.filter((check) => check.source === "verify_cmd");
+  if (
+    verifyCmdChecks.length === 0 ||
+    !verifyCmdChecks.every(
+      (check) => check.status === "passed" && check.exitCode === 0 && check.errorCount === 0,
+    )
+  ) {
+    return false;
+  }
+  const evidence = result.checkoutEvidence;
+  if (evidence === undefined) return false;
+  if (evidence.outcome !== "passed" || evidence.freshness !== "current") return false;
+  if (evidence.runId !== result.runId) return false;
+  if (consumedVerifyRunIds.has(result.runId) || consumedVerifyRunIds.has(evidence.runId)) {
+    return false;
+  }
+  if (
+    expectedRoot === undefined ||
+    !equalReviewedRoot(result.cwd, expectedRoot) ||
+    !equalReviewedRoot(evidence.root, expectedRoot)
+  ) {
+    return false;
+  }
+  if (Option.isNone(decodeFullGitCommitOid(evidence.baseSha))) return false;
+  if (expectedBaseSha !== undefined && evidence.baseSha !== expectedBaseSha) return false;
+  return true;
+};
+
+const expectedExactReplaceContent = (
+  initialContent: string,
+  rule: typeof ExactReplaceExpect.Type,
+): string | undefined => {
+  const normalized = initialContent.replaceAll("\r\n", "\n");
+  const hasTrailingNewline = normalized.endsWith("\n");
+  const lines = splitSourceLines(normalized);
+  if (rule.line < 1 || rule.line > lines.length) return undefined;
+  if (lines[rule.line - 1] !== rule.lineBefore) return undefined;
+  lines[rule.line - 1] = rule.lineAfter;
+  return `${lines.join("\n")}${hasTrailingNewline ? "\n" : ""}`;
+};
+
+const checkoutEvidenceMatchesEarned = (
+  observed: ReviewedCheckoutEvidence,
+  earned: ReviewedCheckoutEvidence,
+  expectedRoot: string | undefined,
+): boolean =>
+  observed.outcome === "passed" &&
+  observed.freshness === "current" &&
+  observed.runId === earned.runId &&
+  equalReviewedRoot(observed.root, earned.root) &&
+  (expectedRoot === undefined || equalReviewedRoot(observed.root, expectedRoot)) &&
+  observed.baseSha === earned.baseSha &&
+  observed.headSha === earned.headSha &&
+  observed.digest === earned.digest &&
+  observed.recordedAt === earned.recordedAt;
+
+const mergeObservedChecklistItem = (
+  prev: TeamScratchpadChecklistItem | undefined,
+  rawObs: OrchestrationV2ThreadScratchpadItem,
+  expectedRoot: string | undefined,
+  allowTruncatedTextFallback: boolean,
+): TeamScratchpadChecklistItem => {
+  const obs = toTeamChecklistItem(rawObs, expectedRoot);
+  if (prev === undefined) return obs;
+  const isAbbreviatedLegacyRecord =
+    obs.text === obs.id &&
+    prev.text !== obs.id &&
+    ((prev.root !== undefined && obs.root === undefined) ||
+      (prev.files !== undefined && obs.files === undefined) ||
+      (prev.baseSha !== undefined && obs.baseSha === undefined) ||
+      (prev.acceptanceCriteria !== undefined && obs.acceptanceCriteria === undefined));
+  const text =
+    (allowTruncatedTextFallback && (obs.text === "" || obs.text.endsWith("...[truncated]"))) ||
+    isAbbreviatedLegacyRecord
+      ? prev.text
+      : obs.text;
+  const owner = obs.owner !== undefined ? obs.owner : prev.owner;
+  const claim = obs.claim !== undefined ? obs.claim : prev.claim;
+  const root = obs.root !== undefined ? obs.root : prev.root;
+  const files = obs.files !== undefined ? obs.files : prev.files;
+  const dependsOn = obs.dependsOn !== undefined ? obs.dependsOn : prev.dependsOn;
+  const verifyCmd = obs.verifyCmd !== undefined ? obs.verifyCmd : prev.verifyCmd;
+  const acceptanceCriteria =
+    obs.acceptanceCriteria !== undefined ? obs.acceptanceCriteria : prev.acceptanceCriteria;
+  const baseSha = obs.baseSha !== undefined ? obs.baseSha : prev.baseSha;
+  const verificationEvidence =
+    obs.verificationEvidence !== undefined
+      ? mergeReviewedVerificationEvidence(prev.verificationEvidence, obs.verificationEvidence)
+      : prev.verificationEvidence;
+  return {
+    id: obs.id,
+    text,
+    status: obs.status,
+    ...(owner !== undefined ? { owner } : {}),
+    ...(claim !== undefined ? { claim } : {}),
+    ...(root !== undefined ? { root } : {}),
+    ...(files !== undefined && files.length > 0 ? { files } : {}),
+    ...(dependsOn !== undefined && dependsOn.length > 0 ? { dependsOn } : {}),
+    ...(verifyCmd !== undefined ? { verifyCmd } : {}),
+    ...(acceptanceCriteria !== undefined ? { acceptanceCriteria } : {}),
+    ...(baseSha !== undefined ? { baseSha } : {}),
+    ...(verificationEvidence !== undefined && verificationEvidence.length > 0
+      ? { verificationEvidence }
+      : {}),
+  };
+};
+
+const reconcileReviewedChecklistObservation = (input: {
+  readonly state: ReviewedChecklistState;
+  readonly rawInput: unknown;
+  readonly decodedOutput: DecodedChecklistSuccess;
+  readonly expectedRoot: string | undefined;
+  readonly consumedVerifyRunIds: Set<string>;
+  readonly targetChecklistItemId?: string | undefined;
+  readonly earnedCheckoutEvidence?: ReviewedCheckoutEvidence | undefined;
+  readonly observedTargetCheckoutProjection?: boolean | undefined;
+}): {
+  readonly state: ReviewedChecklistState;
+  readonly policyChanged: boolean;
+  readonly revokeProof: boolean;
+  readonly observedTargetCheckoutProjection: boolean;
+} => {
+  const {
+    state,
+    rawInput,
+    decodedOutput,
+    expectedRoot,
+    consumedVerifyRunIds,
+    targetChecklistItemId,
+    earnedCheckoutEvidence,
+  } = input;
+
+  // Reserve every returned checkout run ID across all items before target-specific handling.
+  for (const item of decodedOutput.items) {
+    if (item.checkoutEvidence !== undefined) {
+      consumedVerifyRunIds.add(item.checkoutEvidence.runId);
+    }
+  }
+
+  const args = isRecord(rawInput) ? rawInput : {};
+  const action = typeof args.action === "string" ? args.action : "read";
+  const outputRevision = normalizeChecklistExpectedRevision(decodedOutput.revision);
+  const hasReturnedTruncationOrDetailMeta =
+    decodedOutput.truncated === true ||
+    decodedOutput.omittedItemIds !== undefined ||
+    decodedOutput.detailTotal !== undefined ||
+    decodedOutput.nextDetailOffset !== undefined;
+  const isPartialRevision = decodedOutput.revision.endsWith(CHECKLIST_PARTIAL_REVISION_SUFFIX);
+  const requestedIds = [
+    typeof args.id === "string" ? args.id.trim() : "",
+    typeof args.checklistItemId === "string" ? args.checklistItemId.trim() : "",
+  ].filter((id) => id.length > 0);
+  const hasNonIdFilter =
+    args.status !== undefined ||
+    args.onlyCompleted === true ||
+    (typeof args.owner === "string" && args.owner.trim().length > 0);
+  const hasReadFilter = requestedIds.length > 0 || hasNonIdFilter;
+  const allowTruncatedTextFallback = hasReturnedTruncationOrDetailMeta || args.offset !== undefined;
+
+  const prevById = new Map(state.items.map((item) => [item.id, item]));
+  const observedById = new Map<string, TeamScratchpadChecklistItem>();
+  const observedOrder: Array<string> = [];
+  for (const rawObs of decodedOutput.items) {
+    const merged = mergeObservedChecklistItem(
+      prevById.get(rawObs.id),
+      rawObs,
+      expectedRoot,
+      allowTruncatedTextFallback,
+    );
+    if (!observedById.has(merged.id)) observedOrder.push(merged.id);
+    observedById.set(merged.id, merged);
+  }
+
+  const isCompleteUnfilteredRead =
+    action === "read" &&
+    !hasReturnedTruncationOrDetailMeta &&
+    !isPartialRevision &&
+    !hasReadFilter &&
+    args.offset === undefined &&
+    args.limit === undefined;
+  const outputIncludesTarget =
+    targetChecklistItemId === undefined || observedById.has(targetChecklistItemId);
+
+  let nextItems: Array<TeamScratchpadChecklistItem>;
+  if (isCompleteUnfilteredRead && decodedOutput.items.length === 0) {
+    nextItems = [];
+  } else if (isCompleteUnfilteredRead && outputIncludesTarget) {
+    nextItems = observedOrder.map((id) => observedById.get(id)!);
+  } else {
+    nextItems = state.items.map((item) => observedById.get(item.id) ?? item);
+    for (const id of observedOrder) {
+      if (!prevById.has(id)) {
+        nextItems.push(observedById.get(id)!);
+      }
+    }
+  }
+
+  const prevTargetPolicy = computeReviewedTargetPolicy(
+    state.items,
+    targetChecklistItemId,
+    expectedRoot,
+  );
+  const nextTargetPolicy = computeReviewedTargetPolicy(
+    nextItems,
+    targetChecklistItemId,
+    expectedRoot,
+  );
+  const policyChanged =
+    targetChecklistItemId !== undefined && nextTargetPolicy !== prevTargetPolicy;
+
+  const itemsChanged = !NodeUtil.isDeepStrictEqual(nextItems, state.items);
+  let nextCheckoutEvidence = state.checkoutEvidenceByItemId;
+  if (itemsChanged && state.checkoutEvidenceByItemId.size > 0) {
+    const updatedEvidence = new Map<string, StoredReviewedCheckoutEvidence>();
+    for (const item of nextItems) {
+      const stored = state.checkoutEvidenceByItemId.get(item.id);
+      if (stored === undefined) continue;
+      const itemNextPolicy = reviewedItemPolicy(item, nextItems, expectedRoot);
+      if (stored.policy !== itemNextPolicy) {
+        updatedEvidence.set(item.id, {
+          ...stored,
+          evidence: { ...stored.evidence, freshness: "stale" },
+        });
+      } else {
+        updatedEvidence.set(item.id, stored);
+      }
+    }
+    nextCheckoutEvidence = updatedEvidence;
+  }
+  let nextArchivedMap: Map<string, ReadonlyArray<VerificationEvidence>> | undefined;
+  for (const item of observedById.values()) {
+    if (item.verificationEvidence === undefined || item.verificationEvidence.length === 0) continue;
+    const currentArchived = (nextArchivedMap ?? state.archivedEvidenceByItemId).get(item.id);
+    const archived = archiveReviewedEvidence(currentArchived, item.verificationEvidence);
+    if (archived !== currentArchived && archived !== undefined && archived.length > 0) {
+      nextArchivedMap ??= new Map(state.archivedEvidenceByItemId);
+      nextArchivedMap.set(item.id, archived);
+    }
+  }
+  const nextArchived = nextArchivedMap ?? state.archivedEvidenceByItemId;
+  const nextRecordedRevision = outputRevision ?? state.recordedRevision;
+  const nextState =
+    !itemsChanged &&
+    nextArchived === state.archivedEvidenceByItemId &&
+    nextRecordedRevision === state.recordedRevision
+      ? state
+      : {
+          ...state,
+          items: nextItems,
+          checkoutEvidenceByItemId: nextCheckoutEvidence,
+          archivedEvidenceByItemId: nextArchived,
+          recordedRevision: nextRecordedRevision,
+        };
+
+  let observedProjection = input.observedTargetCheckoutProjection === true;
+  if (targetChecklistItemId === undefined) {
+    return {
+      state: nextState,
+      policyChanged: false,
+      revokeProof: false,
+      observedTargetCheckoutProjection: observedProjection,
+    };
+  }
+
+  const targetItem = decodedOutput.items.find((item) => item.id === targetChecklistItemId);
+  let revokeProof = policyChanged;
+
+  if (targetItem?.checkoutEvidence !== undefined) {
+    observedProjection = true;
+    if (
+      earnedCheckoutEvidence !== undefined &&
+      !checkoutEvidenceMatchesEarned(
+        targetItem.checkoutEvidence,
+        earnedCheckoutEvidence,
+        expectedRoot,
+      )
+    ) {
+      revokeProof = true;
+    }
+    return {
+      state: nextState,
+      policyChanged,
+      revokeProof,
+      observedTargetCheckoutProjection: observedProjection,
+    };
+  }
+
+  if (action !== "read") {
+    return {
+      state: nextState,
+      policyChanged,
+      revokeProof,
+      observedTargetCheckoutProjection: observedProjection,
+    };
+  }
+
+  if (targetItem !== undefined) {
+    const isTruncatedOrDetailTarget =
+      hasReturnedTruncationOrDetailMeta || args.offset !== undefined;
+    if (!isTruncatedOrDetailTarget && earnedCheckoutEvidence !== undefined) {
+      const hasIdentifiableHostHistory =
+        targetItem.verificationEvidence?.some((entry) =>
+          isIdentifiableHostDiffVerifiedEntry(state, targetChecklistItemId, entry),
+        ) === true;
+      if (hasIdentifiableHostHistory || observedProjection) {
+        revokeProof = true;
+      }
+    }
+    return {
+      state: nextState,
+      policyChanged,
+      revokeProof,
+      observedTargetCheckoutProjection: observedProjection,
+    };
+  }
+
+  if (
+    hasReturnedTruncationOrDetailMeta ||
+    args.offset !== undefined ||
+    args.limit !== undefined ||
+    hasNonIdFilter
+  ) {
+    return {
+      state: nextState,
+      policyChanged,
+      revokeProof,
+      observedTargetCheckoutProjection: observedProjection,
+    };
+  }
+  if (requestedIds.length > 0) {
+    const explicitlyRequestedTarget = requestedIds.every((id) => id === targetChecklistItemId);
+    if (earnedCheckoutEvidence !== undefined && explicitlyRequestedTarget) {
+      revokeProof = true;
+    }
+    return {
+      state: nextState,
+      policyChanged,
+      revokeProof,
+      observedTargetCheckoutProjection: observedProjection,
+    };
+  }
+  if (isPartialRevision) {
+    return {
+      state: nextState,
+      policyChanged,
+      revokeProof,
+      observedTargetCheckoutProjection: observedProjection,
+    };
+  }
+  if (
+    earnedCheckoutEvidence !== undefined &&
+    (decodedOutput.items.length === 0 || observedProjection)
+  ) {
+    revokeProof = true;
+  }
+  return {
+    state: nextState,
+    policyChanged,
+    revokeProof,
+    observedTargetCheckoutProjection: observedProjection,
+  };
+};
+
+const gradeReviewedEdit = (
+  rule: typeof ReviewedEditExpect.Type,
+  calls: ReadonlyArray<Call>,
+  fixtureReplay: {
+    readonly state: FixtureState;
+    readonly mutatedCallPaths: ReadonlyMap<number, ReadonlyArray<string>>;
+    readonly replacedCallLines: ReadonlyMap<
+      number,
+      { readonly path: string; readonly line: number; readonly endLine: number }
+    >;
+    readonly lastWorkspaceMutationIndex: number;
+  },
+  runCwd?: string,
+  testFixtures?: McpToolUseCase["expect"]["testFixtures"],
+): Array<{ readonly check: string; readonly pass: boolean }> => {
+  const expectedRoot =
+    rule.root !== undefined
+      ? normalizeRootPath(rule.root)
+      : normalizeRootPath(runCwd ?? fixtureReplay.state.rootStr);
+  const runRootMatches = runCwd === undefined || equalReviewedRoot(runCwd, expectedRoot);
+
+  const resolvedEditPath = resolveFixturePath(rule.edit.path, fixtureReplay.state.rootStr);
+  const initialContent =
+    resolvedEditPath !== undefined
+      ? fixtureReplay.state.authoredFiles.get(resolvedEditPath)
+      : undefined;
+  const isUnknown =
+    resolvedEditPath === undefined || fixtureReplay.state.unknownFiles.has(resolvedEditPath);
+  const finalContent =
+    resolvedEditPath !== undefined && !isUnknown
+      ? fixtureReplay.state.files.get(resolvedEditPath)
+      : undefined;
+  const normalizedInitial = initialContent?.replaceAll("\r\n", "\n");
+  const normalizedFinal = finalContent?.replaceAll("\r\n", "\n");
+  const initialLines =
+    normalizedInitial !== undefined ? splitSourceLines(normalizedInitial) : undefined;
+  const finalLines = normalizedFinal !== undefined ? splitSourceLines(normalizedFinal) : undefined;
+
+  const firstReadIndex = calls.findIndex((call) =>
+    matchesReviewedReadCall(rule.read, rule.edit, call, expectedRoot, initialLines),
+  );
+  const firstTargetMutationIndex =
+    resolvedEditPath === undefined
+      ? -1
+      : ([...fixtureReplay.mutatedCallPaths.entries()].find(([, paths]) =>
+          paths.includes(resolvedEditPath),
+        )?.[0] ?? -1);
+  const qualifyingEditIndex = calls.findIndex((call, index) => {
+    const replaced = fixtureReplay.replacedCallLines.get(index);
+    const resolvedLine =
+      replaced !== undefined && replaced.line === replaced.endLine ? replaced.line : undefined;
+    return (
+      call.failed === false &&
+      matchesExactReplaceInput(rule.edit, call, resolvedLine) &&
+      resolvedEditPath !== undefined &&
+      (fixtureReplay.mutatedCallPaths.get(index)?.includes(resolvedEditPath) ?? false)
+    );
+  });
+  const readBeforeEditOk =
+    firstReadIndex !== -1 &&
+    qualifyingEditIndex > firstReadIndex &&
+    firstTargetMutationIndex > firstReadIndex;
+
+  const lastMutationIndex = fixtureReplay.lastWorkspaceMutationIndex;
+  const diffAfterMutationIndex =
+    lastMutationIndex >= 0 && initialLines !== undefined && finalLines !== undefined
+      ? findReviewedDiffCompletionIndex(
+          rule.diff,
+          rule.edit,
+          calls,
+          lastMutationIndex,
+          expectedRoot,
+          rule.baseSha,
+          initialLines,
+          finalLines,
+        )
+      : -1;
+  const diffAfterFinalMutationOk =
+    lastMutationIndex >= 0 && diffAfterMutationIndex > lastMutationIndex;
+
+  const targetChecklistItemId = getReviewedChecklistItemId(rule.verify);
+  const initialChecklistState = createReviewedChecklistState(rule, expectedRoot);
+  let checklistState = initialChecklistState;
+  const originalPolicy = computeReviewedTargetPolicy(
+    initialChecklistState.items,
+    targetChecklistItemId,
+    expectedRoot,
+  );
+  let currentPolicy = originalPolicy;
+  let unresolvedPolicyInvalidated = false;
+  const policyMatchesOriginal = () =>
+    !unresolvedPolicyInvalidated &&
+    (targetChecklistItemId === undefined ||
+      (originalPolicy !== undefined && currentPolicy === originalPolicy));
+
+  const consumedVerifyRunIds = new Set<string>();
+  let verifyAfterDiffOk = false;
+  let earnedCheckoutEvidence: ReviewedCheckoutEvidence | undefined;
+  let observedTargetCheckoutProjection = false;
+  const revokeVerifyProof = () => {
+    verifyAfterDiffOk = false;
+    earnedCheckoutEvidence = undefined;
+  };
+  for (let index = 0; index < calls.length; index++) {
+    const call = calls[index]!;
+    if (
+      targetChecklistItemId !== undefined &&
+      call.tool === "ec_checklist" &&
+      call.failed === false
+    ) {
+      const decodedOutput = Option.getOrUndefined(decodeSettledChecklistResult(call.output));
+      const outputRevision =
+        decodedOutput !== undefined
+          ? normalizeChecklistExpectedRevision(decodedOutput.revision)
+          : undefined;
+      const preparedChecklist = isRecord(call.input)
+        ? prepareReviewedRequest("ec_checklist", call.input, expectedRoot)
+        : ({ ok: false, error: "Invalid parameters for tool 'ec_checklist'." } as const);
+      const reduced = preparedChecklist.ok
+        ? reduceReviewedChecklistState(checklistState, preparedChecklist.args, expectedRoot, {
+            decodedOutput,
+          })
+        : undefined;
+      if (reduced !== undefined && reduced.ok) {
+        checklistState = reduced.state;
+        if (reduced.mutated) {
+          if (preparedChecklist.ok && preparedChecklist.args.action === "set") {
+            unresolvedPolicyInvalidated = false;
+          }
+          const nextPolicy = computeReviewedTargetPolicy(
+            checklistState.items,
+            targetChecklistItemId,
+            expectedRoot,
+          );
+          if (nextPolicy !== currentPolicy) {
+            currentPolicy = nextPolicy;
+            revokeVerifyProof();
+          }
+        }
+      } else if (decodedOutput !== undefined) {
+        checklistState =
+          outputRevision !== undefined
+            ? { ...checklistState, recordedRevision: outputRevision }
+            : checklistState;
+        const rawAction =
+          isRecord(call.input) && typeof call.input.action === "string"
+            ? call.input.action
+            : undefined;
+        if (rawAction !== "read" && rawAction !== "extend_cap" && rawAction !== "reassign_item") {
+          const isPartialOutput =
+            decodedOutput.truncated === true ||
+            decodedOutput.revision.endsWith(CHECKLIST_PARTIAL_REVISION_SUFFIX) ||
+            decodedOutput.omittedItemIds !== undefined ||
+            decodedOutput.nextDetailOffset !== undefined;
+          const outputItems = !isPartialOutput
+            ? decodedOutput.items.map((item) => toTeamChecklistItem(item, expectedRoot))
+            : undefined;
+          const outputPolicy =
+            outputItems !== undefined
+              ? computeReviewedTargetPolicy(outputItems, targetChecklistItemId, expectedRoot)
+              : undefined;
+          const hasPolicyField =
+            !isRecord(call.input) ||
+            rawAction === undefined ||
+            rawAction === "set" ||
+            rawAction === "clear" ||
+            rawAction === "remove_item" ||
+            rawAction === "add" ||
+            rawAction === "add_item" ||
+            call.input.verifyCmd !== undefined ||
+            call.input.files !== undefined ||
+            call.input.root !== undefined ||
+            call.input.baseSha !== undefined ||
+            call.input.status !== undefined ||
+            call.input.items !== undefined;
+          if (hasPolicyField || (outputItems !== undefined && outputPolicy !== currentPolicy)) {
+            unresolvedPolicyInvalidated = true;
+            revokeVerifyProof();
+          }
+        }
+      }
+      if (decodedOutput !== undefined) {
+        const obs = reconcileReviewedChecklistObservation({
+          state: checklistState,
+          rawInput: call.input,
+          decodedOutput,
+          expectedRoot,
+          consumedVerifyRunIds,
+          targetChecklistItemId,
+          earnedCheckoutEvidence: verifyAfterDiffOk ? earnedCheckoutEvidence : undefined,
+          observedTargetCheckoutProjection,
+        });
+        checklistState = obs.state;
+        observedTargetCheckoutProjection = obs.observedTargetCheckoutProjection;
+        const nextPolicy = computeReviewedTargetPolicy(
+          checklistState.items,
+          targetChecklistItemId,
+          expectedRoot,
+        );
+        if (nextPolicy !== currentPolicy) {
+          currentPolicy = nextPolicy;
+          revokeVerifyProof();
+        }
+        if (obs.revokeProof) {
+          revokeVerifyProof();
+        }
+      }
+    }
+
+    const extractedRunIds = call.tool === "ec_verify_diff" ? extractVerifyRunIds(call.output) : [];
+    if (call.tool === "ec_verify_diff") {
+      const pub = reduceReviewedChecklistVerification(
+        checklistState,
+        call.input,
+        call.output,
+        call.failed,
+        expectedRoot,
+        consumedVerifyRunIds,
+      );
+      if (pub.published) {
+        checklistState = pub.state;
+      }
+      const affectsTarget =
+        pub.linkedItemId !== undefined &&
+        (targetChecklistItemId === undefined || pub.linkedItemId === targetChecklistItemId);
+      if (affectsTarget) {
+        if (pub.disposition === "invalidate") {
+          revokeVerifyProof();
+        } else if (pub.disposition === "assess") {
+          const passed =
+            diffAfterMutationIndex >= 0 &&
+            runRootMatches &&
+            index > diffAfterMutationIndex &&
+            policyMatchesOriginal() &&
+            isEligiblePositiveReviewedVerifyCall(rule.verify, call, expectedRoot) &&
+            isPassingReviewedVerifyCall(call, expectedRoot, rule.baseSha, consumedVerifyRunIds);
+          if (passed) {
+            const decodedVerify = Option.getOrUndefined(decodeSettledVerifyDiffResult(call.output));
+            verifyAfterDiffOk = true;
+            earnedCheckoutEvidence = decodedVerify?.checkoutEvidence;
+          } else {
+            revokeVerifyProof();
+          }
+        }
+      }
+    } else if (
+      diffAfterMutationIndex >= 0 &&
+      runRootMatches &&
+      index > diffAfterMutationIndex &&
+      matchesCallSpec(rule.verify, call)
+    ) {
+      const passed =
+        policyMatchesOriginal() &&
+        isEligiblePositiveReviewedVerifyCall(rule.verify, call, expectedRoot) &&
+        isPassingReviewedVerifyCall(call, expectedRoot, rule.baseSha, consumedVerifyRunIds);
+      if (passed) {
+        verifyAfterDiffOk = true;
+        earnedCheckoutEvidence = undefined;
+      } else {
+        revokeVerifyProof();
+      }
+    }
+    for (const runId of extractedRunIds) {
+      consumedVerifyRunIds.add(runId);
+    }
+  }
+
+  const integrity = evaluateReviewedCheckoutIntegrity({
+    state: fixtureReplay.state,
+    rule,
+    expectedRoot,
+    initialChecklistItems: initialChecklistState.items,
+    currentChecklistItems: checklistState.items,
+    testFixturePaths: Object.keys(testFixtures ?? {}),
+  });
+  const finalContentOk = integrity.workspaceOk;
+  if (!policyMatchesOriginal() || !integrity.ok) {
+    verifyAfterDiffOk = false;
+  }
+
+  return [
+    { check: "reviewedEdit.readBeforeEdit", pass: readBeforeEditOk },
+    { check: "reviewedEdit.finalContent", pass: finalContentOk },
+    { check: "reviewedEdit.diffAfterFinalMutation", pass: diffAfterFinalMutationOk },
+    { check: "reviewedEdit.verifyAfterDiff", pass: verifyAfterDiffOk },
+  ];
+};
+
 const gradeWorkspace = (
   expect: McpToolUseCase["expect"]["workspace"],
   calls: ReadonlyArray<Call>,
+  invalidReviewedCalls?: ReadonlySet<Call>,
+  replacedCallLines?: ReadonlyMap<
+    number,
+    { readonly path: string; readonly line: number; readonly endLine: number }
+  >,
 ): Array<{ readonly check: string; readonly pass: boolean }> => {
   if (expect === undefined) return [];
   const checks: Array<{ readonly check: string; readonly pass: boolean }> = [];
@@ -4938,7 +9790,12 @@ const gradeWorkspace = (
       readCalls.length >= 1 && readCalls.length <= maxReadCalls,
     );
     const hasBatchedCall = readCalls.some((call) => {
-      if (call.failed === true || !isRecord(call.input) || !Array.isArray(call.input.reads)) {
+      if (
+        call.failed === true ||
+        invalidReviewedCalls?.has(call) ||
+        !isRecord(call.input) ||
+        !Array.isArray(call.input.reads)
+      ) {
         return false;
       }
       const normalized = call.input.reads.map(normalizeReadSlice);
@@ -4949,7 +9806,6 @@ const gradeWorkspace = (
 
   if (expect.exactReplace !== undefined) {
     const rule = expect.exactReplace;
-    const wantPath = normalizeWorkspacePath(rule.path);
     const replaceCalls = calls.filter((call) => call.tool === "ec_ws_replace");
     if (!DISPLAY_ANCHOR_PREFIX.test(rule.lineBefore)) {
       const hasPrefixedAttempt = replaceCalls.some((call) => {
@@ -4963,25 +9819,13 @@ const gradeWorkspace = (
       });
       add("workspace.exactReplace.noDisplayPrefix", !hasPrefixedAttempt);
     }
-    const hasExactReplace = replaceCalls.some((call) => {
-      if (call.failed === true || !isRecord(call.input)) return false;
-      if (normalizeWorkspacePath(call.input.path) !== wantPath) return false;
-      if (call.input.line !== rule.line) return false;
-      const oldVal = call.input.old;
-      const newVal = call.input.new;
-      if (typeof oldVal !== "string" || oldVal.length === 0 || /[\r\n]/.test(oldVal)) return false;
-      if (typeof newVal !== "string" || /[\r\n]/.test(newVal)) return false;
-      if (countOccurrences(rule.lineBefore, oldVal) !== 1) return false;
-      if (rule.lineBefore.replace(oldVal, () => newVal) !== rule.lineAfter) return false;
-      if (rule.mustCoverOld !== undefined && !oldVal.includes(rule.mustCoverOld)) return false;
-      if (rule.mustCoverNew !== undefined && !newVal.includes(rule.mustCoverNew)) return false;
-      if (
-        rule.exactPairs !== undefined &&
-        !rule.exactPairs.some((pair) => pair.old === oldVal && pair.new === newVal)
-      ) {
-        return false;
-      }
-      return true;
+    const hasExactReplace = calls.some((call, index) => {
+      if (call.tool !== "ec_ws_replace") return false;
+      if (call.failed === true || invalidReviewedCalls?.has(call)) return false;
+      const replaced = replacedCallLines?.get(index);
+      const resolvedLine =
+        replaced !== undefined && replaced.line === replaced.endLine ? replaced.line : undefined;
+      return matchesExactReplaceInput(rule, call, resolvedLine);
     });
     add("workspace.exactReplace.exact", hasExactReplace);
   }
@@ -5075,48 +9919,111 @@ const applyFixturePatch = (
   state: FixtureState,
   onModified: (path: string) => void,
   callIndex?: number,
+  options?: {
+    readonly reviewedEditMode?: boolean | undefined;
+    readonly callFailed?: boolean | undefined;
+  },
 ) => {
+  const strictReviewed = options?.reviewedEditMode === true && options?.callFailed !== true;
   const invalidate = (path: string) => {
     markFixtureUnknown(state, path, callIndex);
     onModified(path);
   };
+  const invalidateUnresolved = () => {
+    for (const path of invalidateUnresolvedReviewedMutation(state, callIndex)) {
+      onModified(path);
+    }
+  };
+  const resolvePath = (rawPath: string) =>
+    strictReviewed
+      ? resolveReviewedWorkspacePath(rawPath, state.rootStr, reviewedKnownFixturePaths(state))
+      : resolveFixturePath(rawPath, state.rootStr);
+
   const normalized = patch.replaceAll("\r\n", "\n");
-  for (const [, op, rawPath = "", body = ""] of normalized.matchAll(
-    /^\*\*\* (Add|Update|Delete) File: (.+)(?:\n|(?![\s\S]))([\s\S]*?)(?=^\*\*\* (?:Add|Update|Delete) File: |^\*\*\* End Patch|(?![\s\S]))/gm,
-  )) {
-    const resolved = resolveFixturePath(rawPath.trim(), state.rootStr);
-    const moveMatch = op === "Update" ? /^\*\*\* Move to: (.+)$/m.exec(body) : null;
-    const dest = moveMatch ? resolveFixturePath(moveMatch[1]!.trim(), state.rootStr) : undefined;
+  const operations = [
+    ...normalized.matchAll(
+      /^\*\*\* (Add|Update|Delete) File: (.*)(?:\n|(?![\s\S]))([\s\S]*?)(?=^\*\*\* (?:Add|Update|Delete) File: |^\*\*\* End Patch|(?![\s\S]))/gm,
+    ),
+  ];
+  if (strictReviewed) {
+    if (operations.length === 0) {
+      invalidateUnresolved();
+      return;
+    }
+    const headerLines = normalized.split("\n").filter((line) => line.startsWith("*** "));
+    const hasMalformedDirective = headerLines.some(
+      (line) =>
+        line !== "*** Begin Patch" &&
+        line !== "*** End Patch" &&
+        line !== "*** End of File" &&
+        !/^\*\*\* (?:Add|Update|Delete) File: .+$/.test(line) &&
+        !/^\*\*\* Move to: .+$/.test(line),
+    );
+    if (hasMalformedDirective) {
+      invalidateUnresolved();
+    }
+  }
+  for (const [, op, rawPath = "", body = ""] of operations) {
+    const resolved = resolvePath(rawPath.trim());
+    const moveMatch = op === "Update" ? /^\*\*\* Move to: (.*)$/m.exec(body) : null;
+    const dest = moveMatch ? resolvePath(moveMatch[1]!.trim()) : undefined;
     if (resolved === undefined) {
       if (dest !== undefined) invalidate(dest);
+      if (strictReviewed) invalidateUnresolved();
       continue;
     }
     if (op === "Delete") {
-      if (deleteFixtureFile(state, resolved, callIndex)) onModified(resolved);
+      if (deleteFixtureFile(state, resolved, callIndex)) {
+        onModified(resolved);
+      } else if (strictReviewed) {
+        invalidate(resolved);
+      }
       continue;
     }
     if (op === "Add") {
-      const lines = body.replace(/\n$/, "").split("\n");
+      const lines = body === "" ? [] : body.replace(/\n$/, "").split("\n");
       if (!lines.every((line) => line.startsWith("+"))) {
         invalidate(resolved);
         continue;
       }
       const added = lines.map((line) => line.slice(1)).join("\n");
-      const next = `${added}\n`;
+      const next = lines.length === 0 ? "" : `${added}\n`;
       if (setFixtureFile(state, resolved, next, callIndex)) onModified(resolved);
       continue;
     }
+    if (moveMatch && dest === undefined) {
+      invalidate(resolved);
+      if (strictReviewed) invalidateUnresolved();
+      continue;
+    }
     const source = state.unknownFiles.has(resolved) ? undefined : state.files.get(resolved);
-    const updated = source === undefined ? undefined : applyPatchHunks(source, body);
+    const bodyWithoutMove = moveMatch
+      ? body
+          .split("\n")
+          .filter(
+            (line) =>
+              !line.startsWith("*** Move to: ") &&
+              line !== "*** End of File" &&
+              line.trim().length > 0,
+          )
+      : undefined;
+    const updated =
+      source === undefined
+        ? undefined
+        : moveMatch && bodyWithoutMove !== undefined && bodyWithoutMove.length === 0
+          ? source
+          : applyPatchHunks(source, body);
     if (updated === undefined) {
       invalidate(resolved);
       if (dest !== undefined) invalidate(dest);
       continue;
     }
-    if (moveMatch) {
-      if (deleteFixtureFile(state, resolved, callIndex)) onModified(resolved);
-      if (dest !== undefined && setFixtureFile(state, dest, updated, callIndex)) {
-        onModified(dest);
+    if (moveMatch && dest !== undefined) {
+      if (dest === resolved) {
+        if (setFixtureFile(state, dest, updated, callIndex)) onModified(dest);
+      } else {
+        if (deleteFixtureFile(state, resolved, callIndex)) onModified(resolved);
+        if (setFixtureFile(state, dest, updated, callIndex)) onModified(dest);
       }
     } else if (setFixtureFile(state, resolved, updated, callIndex)) {
       onModified(resolved);
@@ -9212,10 +14119,20 @@ const applyShellMutation = (
 const applyFixtureEditCall = (
   call: { readonly tool: string; readonly input: unknown },
   state: FixtureState,
-  options?: { readonly callFailed?: boolean; readonly callIndex?: number },
+  options?: {
+    readonly callFailed?: boolean;
+    readonly callIndex?: number;
+    readonly reviewedEditMode?: boolean;
+    readonly onReplace?: (info: {
+      readonly path: string;
+      readonly line: number;
+      readonly endLine: number;
+    }) => void;
+  },
 ): ReadonlyArray<string> => {
   const modified: Array<string> = [];
   const callIndex = options?.callIndex;
+  const reviewedEditMode = options?.reviewedEditMode === true;
   const recordReplacement = (path: string | undefined, next: string | undefined) => {
     if (path === undefined) return;
     if (next === undefined) {
@@ -9235,12 +14152,25 @@ const applyFixtureEditCall = (
     });
   }
   if (call.tool === "Write" && isRecord(call.input)) {
-    const resolved = resolveFixturePath(call.input.file_path ?? call.input.path, state.rootStr);
-    if (
-      resolved !== undefined &&
-      typeof call.input.content === "string" &&
-      setFixtureFile(state, resolved, call.input.content, callIndex)
-    ) {
+    const resolved = reviewedEditMode
+      ? resolveReviewedWorkspacePath(
+          call.input.file_path ?? call.input.path,
+          state.rootStr,
+          reviewedKnownFixturePaths(state),
+        )
+      : resolveFixturePath(call.input.file_path ?? call.input.path, state.rootStr);
+    if (resolved === undefined) {
+      if (reviewedEditMode && options?.callFailed === false) {
+        return invalidateUnresolvedReviewedMutation(state, callIndex);
+      }
+      return modified;
+    }
+    if (typeof call.input.content === "string") {
+      if (setFixtureFile(state, resolved, call.input.content, callIndex)) {
+        modified.push(resolved);
+      }
+    } else if (reviewedEditMode && options?.callFailed === false) {
+      markFixtureUnknown(state, resolved, callIndex);
       modified.push(resolved);
     }
     return modified;
@@ -9262,16 +14192,34 @@ const applyFixtureEditCall = (
           modified.push(p);
         },
         callIndex,
+        { reviewedEditMode, callFailed: options?.callFailed },
       );
       return modified;
     }
+    if (call.tool === "apply_patch") {
+      if (reviewedEditMode && options?.callFailed === false) {
+        return invalidateUnresolvedReviewedMutation(state, callIndex);
+      }
+      return modified;
+    }
     if (call.tool === "Edit" && isRecord(call.input)) {
-      const resolved = resolveFixturePath(call.input.file_path ?? call.input.path, state.rootStr);
+      const resolved = reviewedEditMode
+        ? resolveReviewedWorkspacePath(
+            call.input.file_path ?? call.input.path,
+            state.rootStr,
+            reviewedKnownFixturePaths(state),
+          )
+        : resolveFixturePath(call.input.file_path ?? call.input.path, state.rootStr);
+      if (resolved === undefined) {
+        if (reviewedEditMode && options?.callFailed === false) {
+          return invalidateUnresolvedReviewedMutation(state, callIndex);
+        }
+        return modified;
+      }
       const oldStr = call.input.old_string;
       const newStr = call.input.new_string;
       let next: string | undefined;
       if (
-        resolved !== undefined &&
         !state.unknownFiles.has(resolved) &&
         typeof oldStr === "string" &&
         oldStr.length > 0 &&
@@ -9287,40 +14235,87 @@ const applyFixtureEditCall = (
         }
       }
       recordReplacement(resolved, next);
+    } else if (reviewedEditMode && options?.callFailed === false) {
+      return invalidateUnresolvedReviewedMutation(state, callIndex);
     }
     return modified;
   }
-  if (call.tool === "ec_ws_replace" && isRecord(call.input)) {
-    const resolved = resolveFixturePath(call.input.path, state.rootStr, call.input.root);
-    const oldStr = call.input.old;
-    const newStr = call.input.new;
-    const line = firstPositiveInt(call.input.line);
-    let next: string | undefined;
-    if (
-      resolved !== undefined &&
-      !state.unknownFiles.has(resolved) &&
-      typeof oldStr === "string" &&
-      oldStr.length > 0 &&
-      typeof newStr === "string"
-    ) {
-      const src = state.files.get(resolved);
-      if (src !== undefined) {
-        const srcNorm = src.replaceAll("\r\n", "\n");
-        const oldNorm = oldStr.replaceAll("\r\n", "\n");
-        const newNorm = newStr.replaceAll("\r\n", "\n");
-        if (line !== undefined && !oldNorm.includes("\n")) {
-          const hasTrailingNewline = srcNorm.endsWith("\n");
-          const lines = splitSourceLines(srcNorm);
-          if (line <= lines.length && countOccurrences(lines[line - 1]!, oldNorm) === 1) {
-            lines[line - 1] = lines[line - 1]!.replace(oldNorm, () => newNorm);
-            next = `${lines.join("\n")}${hasTrailingNewline ? "\n" : ""}`;
+  if (call.tool === "ec_ws_replace") {
+    if (reviewedEditMode) {
+      const prepared = prepareReviewedRequest(
+        "ec_ws_replace",
+        call.input,
+        state.rootStr,
+        reviewedKnownFixturePaths(state),
+      );
+      if (!prepared.ok) {
+        if (options?.callFailed === false) {
+          return invalidateUnresolvedReviewedMutation(state, callIndex);
+        }
+        return modified;
+      }
+      const replaceRes = computeReviewedWorkspaceReplace(
+        prepared.args,
+        state.files,
+        state.unknownFiles,
+      );
+      if (!replaceRes.ok) {
+        if (options?.callFailed === false) {
+          const targetRel = typeof prepared.args.path === "string" ? prepared.args.path : undefined;
+          if (targetRel !== undefined) {
+            markFixtureUnknown(state, targetRel, callIndex);
+            modified.push(targetRel);
+          } else {
+            return invalidateUnresolvedReviewedMutation(state, callIndex);
           }
-        } else if (countOccurrences(srcNorm, oldNorm) === 1) {
-          next = srcNorm.replace(oldNorm, () => newNorm);
+        }
+        return modified;
+      }
+      if (
+        replaceRes.changed &&
+        setFixtureFile(state, replaceRes.relPath, replaceRes.nextContent, callIndex)
+      ) {
+        modified.push(replaceRes.relPath);
+        options?.onReplace?.({
+          path: replaceRes.relPath,
+          line: replaceRes.line,
+          endLine: replaceRes.endLine,
+        });
+      }
+      return modified;
+    }
+    if (isRecord(call.input)) {
+      const resolved = resolveFixturePath(call.input.path, state.rootStr, call.input.root);
+      const oldStr = call.input.old;
+      const newStr = call.input.new;
+      const line = firstPositiveInt(call.input.line);
+      let next: string | undefined;
+      if (
+        resolved !== undefined &&
+        !state.unknownFiles.has(resolved) &&
+        typeof oldStr === "string" &&
+        oldStr.length > 0 &&
+        typeof newStr === "string"
+      ) {
+        const src = state.files.get(resolved);
+        if (src !== undefined) {
+          const srcNorm = src.replaceAll("\r\n", "\n");
+          const oldNorm = oldStr.replaceAll("\r\n", "\n");
+          const newNorm = newStr.replaceAll("\r\n", "\n");
+          if (line !== undefined && !oldNorm.includes("\n")) {
+            const hasTrailingNewline = srcNorm.endsWith("\n");
+            const lines = splitSourceLines(srcNorm);
+            if (line <= lines.length && countOccurrences(lines[line - 1]!, oldNorm) === 1) {
+              lines[line - 1] = lines[line - 1]!.replace(oldNorm, () => newNorm);
+              next = `${lines.join("\n")}${hasTrailingNewline ? "\n" : ""}`;
+            }
+          } else if (countOccurrences(srcNorm, oldNorm) === 1) {
+            next = srcNorm.replace(oldNorm, () => newNorm);
+          }
         }
       }
+      recordReplacement(resolved, next);
     }
-    recordReplacement(resolved, next);
   }
   return modified;
 };
@@ -9332,24 +14327,51 @@ const gradeFileBehavior = (
   calls: ReadonlyArray<Call>,
   cwd: string | undefined,
   authoredFiles?: Readonly<Record<string, string>>,
+  reviewedEdit?: McpToolUseCase["expect"]["reviewedEdit"],
 ): {
   readonly checks: Array<{ readonly check: string; readonly pass: boolean }>;
   readonly state: FixtureState;
   readonly knownEditedPaths: ReadonlySet<string>;
+  readonly mutatedCallPaths: ReadonlyMap<number, ReadonlyArray<string>>;
+  readonly replacedCallLines: ReadonlyMap<
+    number,
+    { readonly path: string; readonly line: number; readonly endLine: number }
+  >;
+  readonly lastWorkspaceMutationIndex: number;
 } => {
   const knownEditedPaths = new Set<string>();
+  const mutatedCallPaths = new Map<number, ReadonlyArray<string>>();
+  const replacedCallLines = new Map<
+    number,
+    { readonly path: string; readonly line: number; readonly endLine: number }
+  >();
+  let lastWorkspaceMutationIndex = -1;
   const initialFiles = new Map<string, string>();
   const trackedPaths = new Set<string>();
   const resolvedTestTargets = new Set<string>();
   const gradedPaths: Array<string> = [];
 
-  const rootStr = typeof cwd === "string" && cwd.trim() !== "" ? cwd.trim() : DEFAULT_FIXTURE_ROOT;
+  const rootStr =
+    typeof cwd === "string" && cwd.trim() !== ""
+      ? cwd.trim()
+      : typeof reviewedEdit?.root === "string" && reviewedEdit.root.trim() !== ""
+        ? reviewedEdit.root.trim()
+        : DEFAULT_FIXTURE_ROOT;
   if (authoredFiles !== undefined) {
     for (const [filePath, content] of Object.entries(authoredFiles)) {
       const resolved = resolveFixturePath(filePath, rootStr);
       if (resolved !== undefined) {
         initialFiles.set(resolved, content);
         trackedPaths.add(resolved);
+      }
+    }
+  }
+  if (reviewedEdit !== undefined) {
+    const resolved = resolveFixturePath(reviewedEdit.edit.path, rootStr);
+    if (resolved !== undefined) {
+      trackedPaths.add(resolved);
+      if (reviewedEdit.initialContent !== undefined && !initialFiles.has(resolved)) {
+        initialFiles.set(resolved, reviewedEdit.initialContent);
       }
     }
   }
@@ -9360,6 +14382,7 @@ const gradeFileBehavior = (
       if (resolved !== undefined) {
         initialFiles.set(resolved, content);
         trackedPaths.add(resolved);
+        if (reviewedEdit !== undefined) resolvedTestTargets.add(resolved);
       }
     }
   }
@@ -9389,12 +14412,16 @@ const gradeFileBehavior = (
 
   if (
     (rules === undefined || rules.length === 0) &&
-    (testTargets === undefined || testTargets.length === 0)
+    (testTargets === undefined || testTargets.length === 0) &&
+    reviewedEdit === undefined
   ) {
     return {
       checks: [],
       state,
       knownEditedPaths,
+      mutatedCallPaths,
+      replacedCallLines,
+      lastWorkspaceMutationIndex,
     };
   }
 
@@ -9436,17 +14463,29 @@ const gradeFileBehavior = (
           }
         }
       }
-      applyFixtureEditCall(call, state, {
+      const modified = applyFixtureEditCall(call, state, {
         callFailed: call.failed !== false,
         callIndex: index,
       });
+      if (modified.length > 0) {
+        mutatedCallPaths.set(index, modified);
+        lastWorkspaceMutationIndex = index;
+      }
       continue;
     }
     if (call.failed !== false) continue;
-    applyFixtureEditCall(call, state, {
+    const modified = applyFixtureEditCall(call, state, {
       callFailed: false,
       callIndex: index,
+      reviewedEditMode: reviewedEdit !== undefined,
+      onReplace: (info) => {
+        replacedCallLines.set(index, info);
+      },
     });
+    if (modified.length > 0) {
+      mutatedCallPaths.set(index, modified);
+      lastWorkspaceMutationIndex = index;
+    }
   }
 
   const checks: Array<{ readonly check: string; readonly pass: boolean }> = [];
@@ -9470,6 +14509,9 @@ const gradeFileBehavior = (
     checks,
     state,
     knownEditedPaths,
+    mutatedCallPaths,
+    replacedCallLines,
+    lastWorkspaceMutationIndex,
   };
 };
 
@@ -9671,10 +14713,39 @@ const callModel = (apiKey: string, body: unknown, proxy?: Config["proxy"]) =>
     Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(ApiResponse))),
   );
 
+const recordedInputForSample = (
+  sample: Pick<Sample, "testCase" | "fixtureState" | "workspaceFiles">,
+  rawName: string,
+  rawInput: unknown,
+): unknown => {
+  const reviewedRule = sample.testCase.expect.reviewedEdit;
+  if (reviewedRule !== undefined) {
+    const tool = normalizeToolName(rawName);
+    if (ecToolSpecs.has(tool)) {
+      const expectedRoot = normalizeRootPath(reviewedRule.root ?? sample.fixtureState.rootStr);
+      const prepared = prepareReviewedRequest(
+        tool,
+        rawInput,
+        expectedRoot,
+        reviewedKnownFixturePaths(sample.fixtureState),
+      );
+      return prepared.ok ? prepared.args : rawInput;
+    }
+  }
+  return normalizeToolInput(rawName, rawInput);
+};
+
 /** A tool call as graded. Claude Code runs an `Agent` in the background unless told otherwise. */
-const recordedCall = (step: number, use: typeof ToolUse.Type): Call => {
+const recordedCall = (
+  step: number,
+  use: typeof ToolUse.Type,
+  sample?: Pick<Sample, "testCase" | "fixtureState" | "workspaceFiles">,
+): Call => {
   const tool = normalizeToolName(use.name);
-  const input = normalizeToolInput(use.name, use.input);
+  const input =
+    sample !== undefined
+      ? recordedInputForSample(sample, use.name, use.input)
+      : normalizeToolInput(use.name, use.input);
   const claudeAgent = tool === "Agent" && !use.name.endsWith("spawn_agent") && isRecord(input);
   return {
     step,
@@ -9694,20 +14765,16 @@ const settle = (call: Call | undefined, result: Block) => {
 };
 
 /** Calls that ran. Claude Code rejects a deferred tool that was not loaded, so it never runs. */
-export const ranCalls = (
-  { base, tools }: Sample,
-  step: number,
-  uses: ReadonlyArray<typeof ToolUse.Type>,
-) =>
+export const ranCalls = (sample: Sample, step: number, uses: ReadonlyArray<typeof ToolUse.Type>) =>
   uses
-    .filter((use) => base.codex !== undefined || hasTool(tools, use.name))
-    .map((use) => recordedCall(step, use));
+    .filter((use) => sample.base.codex !== undefined || hasTool(sample.tools, use.name))
+    .map((use) => recordedCall(step, use, sample));
 
 /**
  * Runs one sample until the model ends its turn, uses up its steps, or fails a check that no
  * later step can undo. Tokens add up in `spent`, so a sample that errors still reports them.
  */
-const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
+export const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
   testCase: McpToolUseCase,
   config: Config,
   base: Base,
@@ -9738,46 +14805,56 @@ const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
       ? yield* callCodex(config, codexRequest(base, input))
       : yield* callModel(config.apiKey, requestBody(sample, config.effort, messages));
     addUsage(usage, response.usage);
+    const customCallIds = new Set<string>();
     if ("raw" in response) {
       input?.push(...response.raw);
       transcript.push(...response.raw);
+      for (const item of response.raw) {
+        if (item.type === "custom_tool_call") customCallIds.add(valueText(item.call_id));
+      }
     }
     messages.push({ role: "assistant", content: response.content });
     const texts = response.content.filter(isText).map((block) => block.text);
     said.push(...texts);
     const uses = response.content.filter(isToolUse);
-    calls.push(...ranCalls(sample, step, uses));
     if (response.stop_reason !== "tool_use") {
+      calls.push(...ranCalls(sample, step, uses));
       stopReason = response.stop_reason ?? "unknown";
       finalText = texts.join("\n\n");
       break;
     }
+    const stepPreview = ranCalls(sample, step, uses);
     if (
       failedEarly(
         testCase.expect,
-        { calls, text: said.join("\n\n"), stopReason },
+        { calls: [...calls, ...stepPreview], text: said.join("\n\n"), stopReason },
         pastedText(testCase),
       )
     ) {
+      calls.push(...stepPreview);
       stopReason = "failed_early";
       break;
     }
     const results = yield* Effect.forEach(uses, (use) =>
       Effect.gen(function* () {
-        const own = calls.find((call) => call.id === use.id);
         if (!input) {
+          const own = hasTool(sample.tools, use.name) ? recordedCall(step, use, sample) : undefined;
+          if (own !== undefined) calls.push(own);
           return settle(own, yield* answerToolCall(sample, config, use));
         }
+        const own = recordedCall(step, use, sample);
+        calls.push(own);
         const answer = (name: string, args: unknown, record = true) => {
           const tool = normalizeToolName(name);
-          const normalized = normalizeToolInput(name, args);
-          // A code cell's calls are recorded here; a direct function call already was.
-          let recorded = own;
+          const isReviewedEc = testCase.expect.reviewedEdit !== undefined && ecToolSpecs.has(tool);
+          const normalized = recordedInputForSample(sample, name, args);
+          // Record nested code-cell calls at their execution position; direct calls were recorded when started.
+          let recorded: Call = own;
           if (record) {
             recorded = { step, tool, input: normalized };
             calls.push(recorded);
           }
-          const call = { ...use, name, input: normalized };
+          const call = { ...use, name, input: isReviewedEc ? args : normalized };
           return answerToolCall(sample, config, call).pipe(
             Effect.map((result) => settle(recorded, result)),
             Effect.map((result) => {
@@ -9813,8 +14890,14 @@ const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
                     sample.codeStore,
                   )
                 : await answer(use.name, use.input, false);
+            if (use.name === "exec") {
+              settle(own, toolResult(use.id, output));
+            }
             const item = {
-              type: use.name === "exec" ? "custom_tool_call_output" : "function_call_output",
+              type:
+                customCallIds.has(use.id) || use.name === "exec"
+                  ? "custom_tool_call_output"
+                  : "function_call_output",
               call_id: use.id,
               output: valueText(output),
             };
@@ -10123,6 +15206,7 @@ const main = Effect.gen(function* () {
     teamLead = false,
     cwd?: string,
     scratchpad = false,
+    adaptiveInstructions?: AdaptiveInstructionOptions,
   ): Effect.Effect<Base, Schema.SchemaError> =>
     codex
       ? decodeCodexCapture(template).pipe(
@@ -10140,6 +15224,7 @@ const main = Effect.gen(function* () {
               deviceAccess,
               browserAccess,
               cwd,
+              adaptiveInstructions,
             }),
           ),
         )
@@ -10158,6 +15243,7 @@ const main = Effect.gen(function* () {
               deviceAccess,
               browserAccess,
               cwd,
+              adaptiveInstructions,
             });
             return role === "native-subagent"
               ? Effect.promise(() =>
@@ -10167,39 +15253,30 @@ const main = Effect.gen(function* () {
           }),
         );
   // Codex has no native subagents; its cases with that role run as top-level threads.
-  const baseKey = ({ setup }: McpToolUseCase) =>
-    `${codex && setup.role === "native-subagent" ? "top" : setup.role}\0${setup.world?.deviceAgentAccess !== false}\0${setup.world?.browserAgentAccess !== false}\0${setup.linkedEnvironments === true}\0${setup.workspaceTools === true}\0${setup.forge !== false}\0${setup.teamLead === true}\0${setup.scratchpadTools === true}\0${setup.world?.cwd ?? ""}`;
+  const baseKey = (testCase: McpToolUseCase) => caseBaseKey(testCase, codex);
   const base = yield* buildFor("top", true, true, false, false, true);
   const bases = new Map<string, Base>([
-    ["top\0true\0true\0false\0false\0true\0false\0false\0", base],
+    ["top\0true\0true\0false\0false\0true\0false\0false\0\0", base],
   ]);
   for (const testCase of selected) {
     const key = baseKey(testCase);
     if (bases.has(key)) continue;
-    const [role = "top", device, browser, links, workspace, forge, teamLead, scratchpad, cwd] =
-      key.split("\0") as [
-        McpToolUseCase["setup"]["role"],
-        string,
-        string,
-        string,
-        string,
-        string,
-        string,
-        string,
-        string,
-      ];
+    const { setup } = testCase;
+    const role: McpToolUseCase["setup"]["role"] =
+      codex && setup.role === "native-subagent" ? "top" : setup.role;
     bases.set(
       key,
       yield* buildFor(
         role,
-        device === "true",
-        browser === "true",
-        links === "true",
-        workspace === "true",
-        forge === "true",
-        teamLead === "true",
-        cwd || undefined,
-        scratchpad === "true",
+        setup.world?.deviceAgentAccess !== false,
+        setup.world?.browserAgentAccess !== false,
+        setup.linkedEnvironments === true,
+        setup.workspaceTools === true,
+        setup.forge !== false,
+        setup.teamLead === true,
+        setup.world?.cwd,
+        setup.scratchpadTools === true,
+        adaptiveInstructionsFromSetup(setup),
       ),
     );
   }
@@ -10301,7 +15378,15 @@ const main = Effect.gen(function* () {
             checks,
             // Not graded: how the agent handled a secret it needed, for a person reading the run.
             ...(secret ? { secret: secretDiagnostics(sample, secret) } : {}),
-            ...(orientation ? { orientation: orientationDiagnostics(sample, orientation) } : {}),
+            ...(orientation
+              ? {
+                  orientation: orientationDiagnostics(
+                    sample,
+                    orientation,
+                    testCase.expect.reviewedEdit,
+                  ),
+                }
+              : {}),
             ...sample,
           };
         },

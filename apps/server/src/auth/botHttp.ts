@@ -21,12 +21,15 @@ import {
   EnvironmentScopeRequiredError,
   isProviderAvailable,
   MessageId,
+  type ModelSelection,
   type Project,
   ProjectId,
   ProviderInstanceId,
+  resolveProjectProviderInstanceEnabled,
   type ServerProvider,
   type ServerProviderUsageLimits,
   type ServerProviderUsageWindow,
+  type ServerSettings,
   ThreadId,
   UsageDay,
   type UsageLimitSourceSnapshot,
@@ -68,7 +71,12 @@ import * as ThreadMessageIntake from "../orchestration-v2/ThreadMessageIntake.ts
 import * as ProjectService from "../project/ProjectService.ts";
 import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import * as UsageService from "../usage/UsageService.ts";
+import { readCustomModelEntries } from "@egresscode/shared/model";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
+import {
+  canAutomaticallySelectProvider,
+  type ProviderBillingMetadataSources,
+} from "@egresscode/shared/usageLimits";
 import { waitForBotThreadReply } from "./botWait.ts";
 import {
   BOT_WAIT_MAX_TIMEOUT_MS,
@@ -288,6 +296,7 @@ const DIRECT_USAGE_PROVIDERS = new Set<string>([
   "codex",
   "grok",
   "cursor",
+  "openai",
   "opencode",
   "antigravity",
   "pi",
@@ -675,6 +684,136 @@ const validateBotCreateText = (payload: BotThreadCreateRequest) => {
   return Effect.succeed(message.trim());
 };
 
+const isBotProviderEnabledForProject = (
+  settings: ServerSettings | null,
+  projectId: ProjectId,
+  instanceId: ProviderInstanceId,
+  snapshot: ServerProvider | undefined,
+): boolean => {
+  if (snapshot !== undefined && (!snapshot.enabled || snapshot.status === "disabled")) {
+    return false;
+  }
+  if (settings === null) {
+    return snapshot !== undefined;
+  }
+  const projectOverrideEnabled =
+    settings.projectSettingsOverrides[projectId]?.providerInstances?.[instanceId]?.enabled;
+  if (projectOverrideEnabled !== undefined) {
+    return projectOverrideEnabled;
+  }
+  if (Object.hasOwn(settings.providerInstances, instanceId)) {
+    return resolveProjectProviderInstanceEnabled(settings, projectId, instanceId);
+  }
+  return snapshot !== undefined
+    ? snapshot.enabled
+    : resolveProjectProviderInstanceEnabled(settings, projectId, instanceId);
+};
+
+const isBotSelectionModelHidden = (
+  settings: ServerSettings | null,
+  selection: ModelSelection,
+): boolean => {
+  if (settings === null) return false;
+  const hiddenModels = settings.providerModelPreferences?.[selection.instanceId]?.hiddenModels;
+  if (!hiddenModels?.includes(selection.model)) return false;
+  const config = settings.providerInstances[selection.instanceId]?.config as
+    | { customModels?: unknown }
+    | undefined;
+  return !readCustomModelEntries(config?.customModels).some(
+    (entry) => entry.slug === selection.model,
+  );
+};
+
+const isBotProviderUsableSnapshot = (provider: ServerProvider): boolean =>
+  provider.enabled &&
+  provider.installed &&
+  isProviderAvailable(provider) &&
+  provider.status !== "disabled" &&
+  provider.status !== "error" &&
+  provider.auth.status !== "unauthenticated";
+
+const resolveBotThreadModelSelection = (input: {
+  readonly resolvedTeamSelection: ModelSelection | undefined;
+  readonly settings: ServerSettings | null;
+  readonly effectiveSettings: ServerSettings | undefined;
+  readonly projectId: ProjectId;
+  readonly providers: ReadonlyArray<ServerProvider>;
+}): ModelSelection | null => {
+  if (input.resolvedTeamSelection !== undefined) {
+    return input.resolvedTeamSelection;
+  }
+  const configuredDefault = input.effectiveSettings?.defaultModelSelection ?? null;
+  if (configuredDefault !== null) {
+    const snapshot = input.providers.find(
+      (provider) => provider.instanceId === configuredDefault.instanceId,
+    );
+    if (
+      !isBotProviderEnabledForProject(
+        input.settings,
+        input.projectId,
+        configuredDefault.instanceId,
+        snapshot,
+      )
+    ) {
+      return null;
+    }
+    if (isBotSelectionModelHidden(input.settings, configuredDefault)) {
+      return null;
+    }
+    if (snapshot !== undefined && !isBotProviderUsableSnapshot(snapshot)) {
+      return null;
+    }
+    if (
+      snapshot === undefined &&
+      input.providers.length > 0 &&
+      !Object.hasOwn(input.settings?.providerInstances ?? {}, configuredDefault.instanceId)
+    ) {
+      return null;
+    }
+    return configuredDefault;
+  }
+
+  const billingSources: ProviderBillingMetadataSources = {
+    providers: input.providers,
+    ...(input.settings !== null ? { settings: input.settings } : {}),
+  };
+  const safeAutomaticProviders = input.providers.filter(
+    (provider) =>
+      canAutomaticallySelectProvider(provider, billingSources) &&
+      isBotProviderEnabledForProject(
+        input.settings,
+        input.projectId,
+        provider.instanceId,
+        provider,
+      ) &&
+      isBotProviderUsableSnapshot(provider),
+  );
+  const orderedSafeProviders = [
+    ...safeAutomaticProviders.filter(
+      (provider) => provider.status === "ready" || provider.auth.status === "authenticated",
+    ),
+    ...safeAutomaticProviders.filter(
+      (provider) => !(provider.status === "ready" || provider.auth.status === "authenticated"),
+    ),
+  ];
+  for (const provider of orderedSafeProviders) {
+    if (provider.models.length === 0) {
+      return { instanceId: provider.instanceId, model: "default" };
+    }
+    const visibleModel = provider.models.find(
+      (entry) =>
+        !isBotSelectionModelHidden(input.settings, {
+          instanceId: provider.instanceId,
+          model: entry.slug,
+        }),
+    );
+    if (visibleModel !== undefined) {
+      return { instanceId: provider.instanceId, model: visibleModel.slug };
+    }
+  }
+  return null;
+};
+
 const createBotThread = Effect.fn("environment.bot.createThread")(function* (args: {
   readonly payload: BotThreadCreateRequest;
 }) {
@@ -739,21 +878,15 @@ const createBotThread = Effect.fn("environment.bot.createThread")(function* (arg
   }
   const resolvedTeam = teamResolution.kind === "ok" ? teamResolution.team : null;
 
-  let modelSelection = effectiveSettings?.defaultModelSelection ?? undefined;
-  if (modelSelection === undefined) {
-    const provider =
-      providers.find((p) => p.status === "ready" || p.auth?.status === "authenticated") ??
-      providers[0];
-    if (provider !== undefined) {
-      const model = provider.models[0]?.slug ?? "default";
-      modelSelection = { instanceId: provider.instanceId, model };
-    }
-  }
-  if (modelSelection === undefined) {
-    modelSelection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
-  }
-  if (resolvedTeam?.orchestratorSelection !== undefined) {
-    modelSelection = resolvedTeam.orchestratorSelection;
+  const modelSelection = resolveBotThreadModelSelection({
+    resolvedTeamSelection: resolvedTeam?.orchestratorSelection,
+    settings,
+    effectiveSettings,
+    projectId: targetProjectId,
+    providers,
+  });
+  if (modelSelection === null) {
+    return yield* failEnvironmentInvalidRequest("invalid_command");
   }
 
   const runtimeMode = effectiveSettings?.defaultRuntimeMode ?? "full-access";

@@ -34,6 +34,14 @@ import type {
   EnvironmentThreadShell,
 } from "@egresscode/client-runtime/state/shell";
 import { draftModelPickMatchesThread } from "@egresscode/shared/model";
+import {
+  canAutomaticallySelectProvider,
+  canCarryProviderSelectionToEnvironment,
+  createExplicitBillingAccountRequiredSelection,
+  isExplicitBillingAccountRequiredInstanceId,
+  type ProviderBillingMetadataSources,
+  type ProviderBillingSourcesLookup,
+} from "@egresscode/shared/usageLimits";
 
 import { writeFileAtomically } from "../lib/atomic-file";
 import { createComposerContextHistory, referencedComposerContext } from "../lib/composerContext";
@@ -533,6 +541,10 @@ const PersistedComposerDraftsSchema = Schema.Struct({
   schemaVersion: Schema.Literal(COMPOSER_DRAFTS_SCHEMA_VERSION),
   drafts: Schema.Record(Schema.String, ComposerDraftSchema),
   stickyModelSelection: Schema.optional(ModelSelectionSchema),
+  stickyModelSelectionEnvironmentId: Schema.optional(EnvironmentIdSchema),
+  stickyModelSelectionsByEnvironment: Schema.optional(
+    Schema.Record(Schema.String, ModelSelectionSchema),
+  ),
   modelOptionMemory: Schema.optional(
     Schema.Record(
       Schema.String,
@@ -578,6 +590,17 @@ export const composerDraftsLoadedAtom = Atom.make(false).pipe(
 export const stickyComposerModelSelectionAtom = Atom.make<ModelSelection | null>(null).pipe(
   Atom.keepAlive,
   Atom.withLabel("mobile:sticky-composer-model-selection"),
+);
+
+export const stickyComposerModelSelectionEnvironmentAtom = Atom.make<EnvironmentId | null>(
+  null,
+).pipe(Atom.keepAlive, Atom.withLabel("mobile:sticky-composer-model-selection-environment"));
+
+export const stickyComposerModelSelectionsByEnvironmentAtom = Atom.make<
+  Readonly<Record<string, ModelSelection>>
+>({}).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("mobile:sticky-composer-model-selections-by-environment"),
 );
 
 export type ModelOptionMemoryState = Readonly<
@@ -755,6 +778,8 @@ export function migrateLegacyNewTaskDraft(
 export function decodePersistedComposerState(value: unknown): {
   readonly drafts: Record<string, ComposerDraft>;
   readonly stickyModelSelection: ModelSelection | null;
+  readonly stickyModelSelectionEnvironmentId: EnvironmentId | null;
+  readonly stickyModelSelectionsByEnvironment: Readonly<Record<string, ModelSelection>>;
   readonly modelOptionMemory: ModelOptionMemoryState;
   readonly cloudDrafts: ComposerCloudDraftState;
 } {
@@ -784,6 +809,8 @@ export function decodePersistedComposerState(value: unknown): {
         .filter(([key]) => !isQueuedEditDraftKey(key)),
     ),
     stickyModelSelection: parsed.stickyModelSelection ?? null,
+    stickyModelSelectionEnvironmentId: parsed.stickyModelSelectionEnvironmentId ?? null,
+    stickyModelSelectionsByEnvironment: parsed.stickyModelSelectionsByEnvironment ?? {},
     modelOptionMemory: parsed.modelOptionMemory ?? {},
     cloudDrafts: {
       accountId: parsed.cloudAccountId ?? null,
@@ -821,6 +848,8 @@ async function loadPersistedComposerState(): Promise<
       return {
         drafts: {},
         stickyModelSelection: null,
+        stickyModelSelectionEnvironmentId: null,
+        stickyModelSelectionsByEnvironment: {},
         modelOptionMemory: {},
         cloudDrafts: { accountId: null, signedOut: {} },
       };
@@ -851,10 +880,16 @@ async function writePersistedComposerState(
     const nonEmptyDrafts = Object.fromEntries(
       Object.entries(drafts).filter(([, draft]) => !isEmptyDraft(draft)),
     );
+    const stickyEnvironmentId = appAtomRegistry.get(stickyComposerModelSelectionEnvironmentAtom);
+    const stickyByEnvironment = appAtomRegistry.get(stickyComposerModelSelectionsByEnvironmentAtom);
     const document = {
       schemaVersion: COMPOSER_DRAFTS_SCHEMA_VERSION,
       drafts: nonEmptyDrafts,
       ...(stickyModelSelection ? { stickyModelSelection } : {}),
+      ...(stickyEnvironmentId ? { stickyModelSelectionEnvironmentId: stickyEnvironmentId } : {}),
+      ...(Object.keys(stickyByEnvironment).length > 0
+        ? { stickyModelSelectionsByEnvironment: stickyByEnvironment }
+        : {}),
       ...(Object.keys(appAtomRegistry.get(modelOptionMemoryAtom)).length > 0
         ? { modelOptionMemory: appAtomRegistry.get(modelOptionMemoryAtom) }
         : {}),
@@ -1137,6 +1172,22 @@ export function ensureComposerDraftsLoaded(): void {
       appAtomRegistry.get(stickyComposerModelSelectionAtom) === null
     ) {
       appAtomRegistry.set(stickyComposerModelSelectionAtom, persisted.stickyModelSelection);
+      if (
+        persisted.stickyModelSelectionEnvironmentId !== null &&
+        appAtomRegistry.get(stickyComposerModelSelectionEnvironmentAtom) === null
+      ) {
+        appAtomRegistry.set(
+          stickyComposerModelSelectionEnvironmentAtom,
+          persisted.stickyModelSelectionEnvironmentId,
+        );
+      }
+    }
+    if (Object.keys(persisted.stickyModelSelectionsByEnvironment).length > 0) {
+      const current = appAtomRegistry.get(stickyComposerModelSelectionsByEnvironmentAtom);
+      appAtomRegistry.set(stickyComposerModelSelectionsByEnvironmentAtom, {
+        ...persisted.stickyModelSelectionsByEnvironment,
+        ...current,
+      });
     }
     if (Object.keys(persisted.modelOptionMemory).length > 0) {
       const current = appAtomRegistry.get(modelOptionMemoryAtom);
@@ -1381,9 +1432,64 @@ function updateComposerDrafts(
   schedulePersistComposerState();
 }
 
-export function setStickyComposerModelSelection(modelSelection: ModelSelection): void {
+export function setStickyComposerModelSelection(
+  modelSelection: ModelSelection,
+  environmentId?: EnvironmentId | null,
+): void {
+  if (isExplicitBillingAccountRequiredInstanceId(modelSelection.instanceId)) {
+    return;
+  }
+  const resolvedEnvironmentId = environmentId ?? null;
   appAtomRegistry.set(stickyComposerModelSelectionAtom, modelSelection);
+  appAtomRegistry.set(stickyComposerModelSelectionEnvironmentAtom, resolvedEnvironmentId);
+  if (resolvedEnvironmentId !== null) {
+    appAtomRegistry.set(stickyComposerModelSelectionsByEnvironmentAtom, {
+      ...appAtomRegistry.get(stickyComposerModelSelectionsByEnvironmentAtom),
+      [resolvedEnvironmentId]: modelSelection,
+    });
+  }
   schedulePersistComposerState();
+}
+
+export function resolveStickyComposerModelSelection(input: {
+  readonly environmentId?: EnvironmentId | null;
+  readonly selection: ModelSelection | null;
+  readonly selectionEnvironmentId: EnvironmentId | null;
+  readonly selectionsByEnvironment?: Readonly<Record<string, ModelSelection>>;
+  readonly billingSourcesForEnvironment?: ProviderBillingSourcesLookup;
+  readonly billingSources?: ProviderBillingMetadataSources;
+  readonly sourceBillingSources?: ProviderBillingMetadataSources;
+}): ModelSelection | null {
+  const {
+    environmentId,
+    selection,
+    selectionEnvironmentId,
+    selectionsByEnvironment,
+    billingSourcesForEnvironment,
+    billingSources,
+    sourceBillingSources,
+  } = input;
+  if (environmentId == null) {
+    return null;
+  }
+  const envSelection = selectionsByEnvironment?.[environmentId];
+  if (
+    envSelection !== undefined &&
+    !isExplicitBillingAccountRequiredInstanceId(envSelection.instanceId)
+  ) {
+    return envSelection;
+  }
+  if (selection === null) return null;
+  return canCarryProviderSelectionToEnvironment({
+    selection,
+    sourceEnvironmentId: selectionEnvironmentId,
+    destinationEnvironmentId: environmentId,
+    billingSourcesForEnvironment,
+    sourceBillingSources,
+    destinationBillingSources: billingSources,
+  })
+    ? selection
+    : null;
 }
 
 export function setComposerDraftText(draftKey: string, value: string): void {
@@ -2044,7 +2150,10 @@ export function createNewTaskDraft(project: {
 export function retargetNewTaskDraft(
   draftKey: string,
   project: { readonly environmentId: EnvironmentId; readonly projectId: ProjectId },
-  options?: { readonly keepPullRequestWorkspace?: boolean },
+  options?: {
+    readonly keepPullRequestWorkspace?: boolean;
+    readonly billingSourcesForEnvironment?: ProviderBillingSourcesLookup;
+  },
 ): void {
   updateComposerDrafts((current) => {
     const existing = current[draftKey];
@@ -2056,7 +2165,7 @@ export function retargetNewTaskDraft(
     ) {
       return current;
     }
-    const { workspaceSelection, ...retained } = normalizeDraft(existing);
+    const { workspaceSelection, modelSelection, ...retained } = normalizeDraft(existing);
     // The PR checkout is recreated on the target machine, so only the old local path is dropped.
     const keptWorkspaceSelection =
       options?.keepPullRequestWorkspace && workspaceSelection?.pullRequestReference !== undefined
@@ -2069,10 +2178,36 @@ export function retargetNewTaskDraft(
         ? stripAttachmentUploadReference(attachment)
         : attachment,
     );
+    let nextModelSelection: ModelSelection | undefined = modelSelection;
+    if (
+      modelSelection !== undefined &&
+      stamp !== undefined &&
+      stamp.environmentId !== project.environmentId &&
+      !canCarryProviderSelectionToEnvironment({
+        selection: modelSelection,
+        sourceEnvironmentId: stamp.environmentId,
+        destinationEnvironmentId: project.environmentId,
+        billingSourcesForEnvironment: options?.billingSourcesForEnvironment,
+      })
+    ) {
+      const sourceSources =
+        options?.billingSourcesForEnvironment?.(stamp.environmentId) ?? undefined;
+      const destinationSources =
+        options?.billingSourcesForEnvironment?.(project.environmentId) ?? undefined;
+      const billedOnSource = !canAutomaticallySelectProvider(modelSelection, sourceSources);
+      const billedOnDestination =
+        destinationSources !== undefined &&
+        !canAutomaticallySelectProvider(modelSelection, destinationSources);
+      nextModelSelection =
+        billedOnSource || billedOnDestination
+          ? createExplicitBillingAccountRequiredSelection(modelSelection.model)
+          : undefined;
+    }
     return {
       ...current,
       [draftKey]: {
         ...retained,
+        ...(nextModelSelection !== undefined ? { modelSelection: nextModelSelection } : {}),
         ...(keptWorkspaceSelection ? { workspaceSelection: keptWorkspaceSelection } : {}),
         attachments,
         project: {
@@ -2139,6 +2274,18 @@ export async function clearComposerDraftsEnvironment(environmentId: EnvironmentI
     persistTimer = null;
   }
   appAtomRegistry.set(composerDraftsAtom, next);
+  const currentStickyByEnvironment = appAtomRegistry.get(
+    stickyComposerModelSelectionsByEnvironmentAtom,
+  );
+  if (Object.hasOwn(currentStickyByEnvironment, environmentId)) {
+    const nextStickyByEnvironment = { ...currentStickyByEnvironment };
+    delete nextStickyByEnvironment[environmentId];
+    appAtomRegistry.set(stickyComposerModelSelectionsByEnvironmentAtom, nextStickyByEnvironment);
+  }
+  if (appAtomRegistry.get(stickyComposerModelSelectionEnvironmentAtom) === environmentId) {
+    appAtomRegistry.set(stickyComposerModelSelectionAtom, null);
+    appAtomRegistry.set(stickyComposerModelSelectionEnvironmentAtom, null);
+  }
   await persistenceQueue.run(() =>
     writePersistedComposerState(next, appAtomRegistry.get(stickyComposerModelSelectionAtom)),
   );
@@ -2242,11 +2389,26 @@ export function useComposerDraft(draftKey: string | null): ComposerDraft {
   return draft;
 }
 
-export function useStickyComposerModelSelection(): ModelSelection | null {
+export function useStickyComposerModelSelection(
+  environmentId?: EnvironmentId | null,
+  billingSourcesOrLookup?: ProviderBillingSourcesLookup | ProviderBillingMetadataSources,
+): ModelSelection | null {
   const selection = useAtomValue(stickyComposerModelSelectionAtom);
+  const selectionEnvironmentId = useAtomValue(stickyComposerModelSelectionEnvironmentAtom);
+  const selectionsByEnvironment = useAtomValue(stickyComposerModelSelectionsByEnvironmentAtom);
   // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- starts loading persisted composer drafts from native storage on first use
   useEffect(() => {
     ensureComposerDraftsLoaded();
   }, []);
-  return selection;
+  return resolveStickyComposerModelSelection({
+    ...(environmentId !== undefined ? { environmentId } : {}),
+    selection,
+    selectionEnvironmentId,
+    selectionsByEnvironment,
+    ...(typeof billingSourcesOrLookup === "function"
+      ? { billingSourcesForEnvironment: billingSourcesOrLookup }
+      : billingSourcesOrLookup !== undefined
+        ? { billingSources: billingSourcesOrLookup }
+        : {}),
+  });
 }

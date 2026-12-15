@@ -50,6 +50,7 @@ import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
 it.effect.each([
   "disabled-codex",
   "disabled-default",
+  "remapped-codex-openai",
   "launch-failure",
   "project-failure",
   "project-refused",
@@ -59,6 +60,7 @@ it.effect.each([
     const instanceId = ProviderInstanceId.make(
       scenario === "disabled-default" ? "custom" : "codex",
     );
+    let launchCalls = 0;
     const events: ServerLifecycleStreamEvent[] = [];
     const recovery = {
       terminalizedRuns: 0,
@@ -135,8 +137,10 @@ it.effect.each([
             scenario === "disabled-default" ? { instanceId, model: "custom-model" } : null,
           providerInstances: {
             [instanceId]: {
-              driver: ProviderDriverKind.make("codex"),
-              enabled: false,
+              driver: ProviderDriverKind.make(
+                scenario === "remapped-codex-openai" ? "openai" : "codex",
+              ),
+              enabled: scenario === "remapped-codex-openai",
               config: {},
             },
           },
@@ -185,6 +189,7 @@ it.effect.each([
       }),
       Layer.mock(ThreadLaunch.ThreadLaunchService)({
         launch: (input) => {
+          launchCalls += 1;
           assert.equal(input.modelSelection.instanceId, instanceId);
           return scenario === "launch-failure"
             ? Effect.fail(
@@ -235,6 +240,9 @@ it.effect.each([
             scenario === "project-refused" ? undefined : projectId,
           );
           assert.isUndefined(welcome.payload.bootstrapThreadId);
+          if (scenario === "remapped-codex-openai") {
+            assert.equal(launchCalls, 0);
+          }
         }
       }
     }).pipe(

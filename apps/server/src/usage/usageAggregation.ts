@@ -168,9 +168,16 @@ export function mergeUsageCopies(held: UsageRecord, copy: UsageRecord): UsageRec
     held.cacheCreation1hTokens ?? 0,
     copy.cacheCreation1hTokens ?? 0,
   );
+  const estimatedCategoryCostUsd = copy.estimatedCategoryCostUsd ?? held.estimatedCategoryCostUsd;
+  const estimatedCacheSavingsUsd =
+    held.estimatedCacheSavingsUsd === undefined || copy.estimatedCacheSavingsUsd === undefined
+      ? (held.estimatedCacheSavingsUsd ?? copy.estimatedCacheSavingsUsd)
+      : Math.max(held.estimatedCacheSavingsUsd, copy.estimatedCacheSavingsUsd);
   return {
     ...held,
     ...(cacheCreation1hTokens > 0 ? { cacheCreation1hTokens } : {}),
+    ...(estimatedCategoryCostUsd !== undefined ? { estimatedCategoryCostUsd } : {}),
+    ...(estimatedCacheSavingsUsd !== undefined ? { estimatedCacheSavingsUsd } : {}),
     totals: {
       uncachedInputTokens: Math.max(a.uncachedInputTokens, b.uncachedInputTokens),
       cachedInputTokens: Math.max(a.cachedInputTokens, b.cachedInputTokens),

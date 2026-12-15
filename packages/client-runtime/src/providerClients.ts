@@ -13,6 +13,7 @@ import { fxClient } from "@egresscode/provider-fx/client";
 import { grokClient } from "@egresscode/provider-grok/client";
 import { kiroClient } from "@egresscode/provider-kiro/client";
 import { museClient } from "@egresscode/provider-muse/client";
+import { openaiClient } from "@egresscode/provider-openai/client";
 import { openCodeClient } from "@egresscode/provider-opencode/client";
 import { piClient } from "@egresscode/provider-pi/client";
 
@@ -45,6 +46,7 @@ export const providerClients = makeProviderClientRegistry([
   cursorClient,
   grokClient,
   fxClient,
+  openaiClient,
   openCodeClient,
   {
     driverKind: ProviderDriverKind.make("antigravity"),

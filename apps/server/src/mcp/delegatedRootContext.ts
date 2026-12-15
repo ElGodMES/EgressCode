@@ -1892,9 +1892,8 @@ function buildSkillsSection(
   task: string,
   maxBytes: number,
 ): string | null {
-  if (skills.length === 0) return null;
-
   const header = "### Skills (.agents/skills)";
+  if (skills.length === 0 || maxBytes <= utf8ByteLength(header)) return null;
   const taskStems = extractTaskWordStems(task);
   const ranked = skills
     .map((skill) => ({
@@ -2311,18 +2310,30 @@ function renderPreinjectedContext(
     model,
     domain,
     delegatedRole: roleHint,
+    solo,
+    maxBytes,
   }: DelegatedRootContextLoadInput,
 ): PreinjectedRootContextSelection {
   const openTag = `<preinjected_workspace_context root="${escapeXmlAttribute(root)}">\n`;
   const closeTag = "\n</preinjected_workspace_context>";
   const wrapperBytes = utf8ByteLength(openTag) + utf8ByteLength(closeTag);
-  const innerBudget = DELEGATED_ROOT_CONTEXT_MAX_BYTES - wrapperBytes;
-  if (innerBudget <= 0) return emptyRootContext;
+  const effectiveMaxBytes =
+    maxBytes === undefined
+      ? DELEGATED_ROOT_CONTEXT_MAX_BYTES
+      : Math.min(DELEGATED_ROOT_CONTEXT_MAX_BYTES, Math.max(0, Math.floor(maxBytes)));
+  const innerBudget = effectiveMaxBytes - wrapperBytes;
+  if (
+    innerBudget <= 0 ||
+    (effectiveMaxBytes < DELEGATED_ROOT_CONTEXT_MAX_BYTES &&
+      innerBudget <= utf8ByteLength(DELEGATED_ROOT_TRUNCATION_MARKER))
+  ) {
+    return emptyRootContext;
+  }
 
   const taskSignals = extractTextSignals(task);
   const normalizedRoot = normalizeCandidatePath(root);
   const normalizedFallbackRoot =
-    fallbackRoot !== undefined && fallbackRoot.trim().length > 0
+    solo !== true && fallbackRoot !== undefined && fallbackRoot.trim().length > 0
       ? normalizeCandidatePath(fallbackRoot.trim())
       : null;
   const taskPaths = new Set(taskSignals.filenames);
@@ -2336,27 +2347,61 @@ function renderPreinjectedContext(
       taskPaths.add(path);
     }
   }
-  const inferredRole = normalizeDelegatedRole(delegatedRoleFromPrompt(task));
-  const normalizedRole = normalizeDelegatedRole(role);
+  const inferredRole =
+    solo === true ? undefined : normalizeDelegatedRole(delegatedRoleFromPrompt(task));
+  const normalizedRole = solo === true ? undefined : normalizeDelegatedRole(role);
   const effectiveRole = isLessonRole(normalizedRole)
     ? normalizedRole
     : isLessonRole(inferredRole)
       ? inferredRole
       : undefined;
-  const skillsSection = buildSkillsSection(snapshot.skills, task, SKILLS_SECTION_MAX_BYTES);
+
+  let skillsMaxBytes = SKILLS_SECTION_MAX_BYTES;
+  let lessonsMaxBytes = DELEGATED_ROOT_LESSONS_MAX_BYTES;
+  if (effectiveMaxBytes < DELEGATED_ROOT_CONTEXT_MAX_BYTES) {
+    const hasAgents = snapshot.agents !== null && snapshot.agents.text.trim().length > 0;
+    const minAgentsReserve = utf8ByteLength(DELEGATED_ROOT_TRUNCATION_MARKER) + 32;
+    const agentsReserve = hasAgents
+      ? Math.min(utf8ByteLength(snapshot.agents!.text) + 16, Math.floor(innerBudget * 0.5))
+      : 0;
+    const tailBudget = Math.max(
+      0,
+      innerBudget - (agentsReserve >= minAgentsReserve ? agentsReserve + 2 : 0),
+    );
+    if (snapshot.skills.length > 0 && snapshot.lessons.length > 0) {
+      skillsMaxBytes = Math.min(SKILLS_SECTION_MAX_BYTES, Math.floor(tailBudget * 0.45));
+      lessonsMaxBytes = Math.min(DELEGATED_ROOT_LESSONS_MAX_BYTES, tailBudget);
+    } else {
+      skillsMaxBytes = Math.min(SKILLS_SECTION_MAX_BYTES, tailBudget);
+      lessonsMaxBytes = Math.min(DELEGATED_ROOT_LESSONS_MAX_BYTES, tailBudget);
+    }
+  }
+  const skillsSection = buildSkillsSection(snapshot.skills, task, skillsMaxBytes);
+  if (effectiveMaxBytes < DELEGATED_ROOT_CONTEXT_MAX_BYTES && skillsSection !== null) {
+    lessonsMaxBytes = Math.min(
+      lessonsMaxBytes,
+      Math.max(0, lessonsMaxBytes - utf8ByteLength(skillsSection) - 2),
+    );
+  }
   const lessons = selectSimMemoryContextWithSpans({
     lessons: snapshot.lessons,
     taskSignals,
     taskPaths,
     role: effectiveRole,
-    maxBytes: DELEGATED_ROOT_LESSONS_MAX_BYTES,
+    maxBytes: lessonsMaxBytes,
     model,
     domain:
-      domain ?? inferSimMemoryDomain({ role: roleHint ?? role ?? inferredRole, task, taskPaths }),
+      domain ??
+      inferSimMemoryDomain({
+        role: solo === true ? undefined : (roleHint ?? role ?? inferredRole),
+        task,
+        taskPaths,
+      }),
   });
-  const toolMapSection = role === "orchestrator" ? ORCHESTRATOR_TOOL_MAP_SECTION : null;
+  const toolMapSection =
+    solo !== true && role === "orchestrator" ? ORCHESTRATOR_TOOL_MAP_SECTION : null;
   const toolSignaturesSection =
-    role === "orchestrator" ? buildOrchestratorToolSignaturesSection() : null;
+    solo !== true && role === "orchestrator" ? buildOrchestratorToolSignaturesSection() : null;
 
   const tailSections = [skillsSection, lessons.text, toolMapSection, toolSignaturesSection].filter(
     (section): section is string => section !== null && section.length > 0,
@@ -2448,6 +2493,8 @@ interface DelegatedRootContextLoadInput {
   readonly projectId?: ProjectId | undefined;
   readonly model?: string | undefined;
   readonly domain?: SimMemoryDomain | undefined;
+  readonly solo?: boolean | undefined;
+  readonly maxBytes?: number | undefined;
 }
 
 export interface DelegatedRootContextLoader {
@@ -2736,7 +2783,7 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
       ? emptyRootContext
       : yield* loader.loadWithSelection({ ...input, root: input.root });
   const workspaceContext = selection.text;
-  if (input.teamScope === undefined) return selection;
+  if (input.teamScope === undefined || input.solo === true) return selection;
 
   const teamScope = input.teamScope;
   const finalizeResult = Effect.fn("DelegatedRootContext.finalizePreinjectedSelection")(function* (
@@ -3140,7 +3187,7 @@ export function createDelegatedRootContextLoader(options?: {
     const path = yield* Path.Path;
     const root = input.root;
     if (!root.length) return emptyRootContext;
-    const fallback = input.fallbackRoot;
+    const fallback = input.solo === true ? undefined : input.fallbackRoot;
     return yield* Effect.gen(function* () {
       const primary = yield* loadSnapshot(root);
       const fallbackSnapshot =
@@ -3152,7 +3199,9 @@ export function createDelegatedRootContextLoader(options?: {
       const binding = input.lessonRootBinding;
       const authorizedProjectId =
         binding === undefined
-          ? input.projectId
+          ? input.solo === true
+            ? undefined
+            : input.projectId
           : exactLessonRootPath(binding.root, path.sep) === exactLessonRootPath(root, path.sep)
             ? binding.projectId
             : undefined;

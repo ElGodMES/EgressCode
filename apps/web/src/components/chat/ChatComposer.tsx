@@ -58,7 +58,10 @@ import { serializeComposerFileLink } from "@egresscode/shared/composerTrigger";
 import { type FolderDropTarget, folderDropTarget, resolveDroppedFolderPath } from "./folderDrop";
 import { splitTransferredFiles } from "./workspaceFileDrop";
 import { createModelSelection, normalizeModelSlug } from "@egresscode/shared/model";
-import { USAGE_LIMITS_COMMAND } from "@egresscode/shared/usageLimits";
+import {
+  isExplicitBillingAccountRequiredInstanceId,
+  USAGE_LIMITS_COMMAND,
+} from "@egresscode/shared/usageLimits";
 import {
   memo,
   use,
@@ -87,7 +90,12 @@ import {
   replaceTextRange,
 } from "../../composer-logic";
 import { DEFAULT_COMPOSER_PLACEHOLDER } from "../../composerPlaceholder";
-import { deriveComposerSendState, getAntigravitySendBlockReason } from "../ChatView.logic";
+import {
+  deriveComposerExplicitChoiceState,
+  deriveComposerSendState,
+  getAntigravitySendBlockReason,
+  getExplicitBillingModelBlockReason,
+} from "../ChatView.logic";
 import { threadHasStarted } from "../../lib/chatThreadActions";
 import {
   dataTransferHasComposerMention,
@@ -142,7 +150,7 @@ import {
   SEND_TO_TEAM_PLACEHOLDER,
 } from "./sendToTeamComposer.i18n";
 import { resolveAgentTeamAssignments } from "@egresscode/shared/agentTeamSend";
-import { useMessages } from "gt-react";
+import { msg, useMessages } from "gt-react";
 import { ComposerStashBadge } from "./ComposerStashBadge";
 import { ComposerStashMenu } from "./ComposerStashMenu";
 import { useComposerTriggerState } from "./useComposerTriggerState";
@@ -280,7 +288,6 @@ import { assistantCitationLabel } from "@egresscode/shared/assistantCitations";
 import { assistantCitationNavigation } from "../../lib/assistantCitationNavigation";
 import { Button } from "../ui/button";
 import { useManagedPolicy } from "../../state/managedPolicy";
-import { hasProviderSetup } from "./ProviderStatusBanner";
 import { type AppModelOption, getAppModelOptionsForInstance } from "../../modelSelection";
 import type {
   AgentRole,
@@ -921,6 +928,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const {
     providerInstanceEntries,
     selectedProviderEntry,
+    requestedInstanceId,
+    requestedModel,
     lockedContinuationGroupKey,
     unavailableProviderInstanceId,
     selectedInstanceId,
@@ -985,16 +994,29 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const dispatchProviderEntry = selectedTeamLead
     ? providerInstanceEntries.find((entry) => entry.instanceId === selectedTeamLead.instanceId)
     : selectedProviderEntry;
-  const noProviderAvailable =
-    dispatchProviderEntry === undefined && multipleModelSelections === null;
-  const providerCatalogPending = noProviderAvailable && !providerCatalogKnown;
-  const showProviderUnavailable = noProviderAvailable && !providerCatalogPending;
-  const providerSetupInstanceId = noProviderAvailable
-    ? (unavailableProviderInstanceId ??
-      (lockedProvider === null
-        ? providerInstanceEntries.find((entry) => hasProviderSetup(entry.snapshot))?.instanceId
-        : undefined))
-    : undefined;
+  const composerMessages = useMessages();
+  const {
+    noProviderAvailable,
+    providerCatalogPending,
+    needsExplicitAccountChoice,
+    showProviderUnavailable,
+    providerSetupInstanceId,
+    explicitBillingBlockReason,
+  } = deriveComposerExplicitChoiceState({
+    lockedProvider,
+    providerCatalogKnown,
+    multipleModelSelections,
+    selectedTeamLead,
+    dispatchProviderEntry,
+    providerInstanceEntries,
+    unavailableProviderInstanceId: unavailableProviderInstanceId ?? undefined,
+    selectedInstanceId,
+    selectedModel,
+    settings,
+    projectId: activeProjectId,
+    resolve: composerMessages,
+  });
+  const chooseAccountAndModelLabel = composerMessages(msg("Choose an account and model"));
   // Called before the derivation below: a hook between it and its uses stops React Compiler
   // from caching the mode options, and the footer then re-renders on every keystroke.
   const managedPolicy = useManagedPolicy(environmentId);
@@ -1015,18 +1037,57 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       ? undefined
       : clampManagedRuntimeMode(managedPolicy, compatibleRuntimeMode, compatibleRuntimeModes);
 
-  const providerSendBlockReason = getAntigravitySendBlockReason(
-    dispatchProviderEntry?.snapshot,
-    selectedTeamLead?.model ?? selectedModel,
-  );
+  const effectiveSingleInstanceId = selectedTeamLead?.instanceId ?? selectedInstanceId;
+  const effectiveSingleModel = selectedTeamLead?.model ?? selectedModel;
+  const providerSendBlockReason = needsExplicitAccountChoice
+    ? chooseAccountAndModelLabel
+    : (explicitBillingBlockReason ??
+      getAntigravitySendBlockReason(
+        dispatchProviderEntry?.snapshot,
+        effectiveSingleModel,
+        composerMessages,
+        {
+          instanceId: effectiveSingleInstanceId,
+          settings,
+          projectId: activeProjectId,
+        },
+      ));
+  const multiModelSendBlockReason =
+    multipleModelSelections === null
+      ? null
+      : multipleModelSelections.length === 0
+        ? composerMessages(msg("Select at least one model."))
+        : (multipleModelSelections
+            .map(
+              (selection) =>
+                getExplicitBillingModelBlockReason({
+                  instanceId: selection.instanceId,
+                  model: selection.model,
+                  entries: providerInstanceEntries,
+                  settings,
+                  projectId: activeProjectId,
+                  resolve: composerMessages,
+                }) ??
+                getAntigravitySendBlockReason(
+                  providerInstanceEntries.find((entry) => entry.instanceId === selection.instanceId)
+                    ?.snapshot,
+                  selection.model,
+                  composerMessages,
+                  {
+                    instanceId: selection.instanceId,
+                    settings,
+                    projectId: activeProjectId,
+                  },
+                ),
+            )
+            .find((reason) => reason !== null) ?? null);
   const sendDisabledReason =
     externalSendDisabledReason ??
-    (multipleModelSelections?.length === 0 ? "Select at least one model." : null) ??
     (activePendingProgress
       ? attachmentBlockReason
       : (attachmentBlockReason ??
         runtimeModeCeilingDenial ??
-        (multipleModelSelections === null ? providerSendBlockReason : null)));
+        (multipleModelSelections !== null ? multiModelSendBlockReason : providerSendBlockReason)));
   const isSendDisabled = sendDisabledReason !== null;
   const selectedProviderStatus = selectedProviderEntry?.snapshot ?? null;
   const selectedProviderSkills = selectedProviderStatus
@@ -1039,7 +1100,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     useProviderWorkspaceSnapshotRefresh({
       environmentId,
       gitCwd,
-      instanceId: selectedProviderEntry?.instanceId,
+      instanceId:
+        selectedProviderEntry !== undefined &&
+        !isExplicitBillingAccountRequiredInstanceId(selectedProviderEntry.instanceId)
+          ? selectedProviderEntry.instanceId
+          : undefined,
     });
 
   const selectedPromptEffort = composerProviderState.promptEffort;
@@ -2575,7 +2640,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const isExistingTeamThread =
     teamSelectionsForThread !== null ||
     (routeKind === "server" && isAgentTeamThread(threadMessages));
-  const composerMessages = useMessages();
   const setSendToTeam = useStableCallback((next: boolean) =>
     selectTeam(next ? (selectedSlot ?? defaultTeamSlot) : null),
   );
@@ -2703,6 +2767,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       restingHiddenBlockCount={restingHiddenBlockCount}
       iconOnlyBlockCount={iconOnlyBlockCount}
       showProviderUnavailable={showProviderUnavailable}
+      needsExplicitAccountChoice={needsExplicitAccountChoice}
+      explicitChoiceLabel={chooseAccountAndModelLabel}
+      explicitChoiceTooltip={explicitBillingBlockReason ?? chooseAccountAndModelLabel}
+      presentationInstanceId={requestedInstanceId ?? selectedInstanceId}
+      presentationModel={requestedModel ?? selectedModelForPickerWithCustomFallback}
       providerSetupInstanceId={providerSetupInstanceId}
       onOpenProviderSetup={onOpenProviderSetup}
       providerCatalogPending={providerCatalogPending}
@@ -3338,7 +3407,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       },
       openModelPicker: openModelPickerStable,
       stepReasoningEffort: (direction) => {
-        if (noProviderAvailable || pendingUserInputs.length > 0 || isEditingQueuedMessage) {
+        if (
+          noProviderAvailable ||
+          needsExplicitAccountChoice ||
+          pendingUserInputs.length > 0 ||
+          isEditingQueuedMessage
+        ) {
           return;
         }
         const change = getComposerReasoningStep({
@@ -3500,8 +3574,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               })
             : null,
         providerAvailable:
-          multipleModelSelections !== null ||
-          (!noProviderAvailable && providerSendBlockReason === null),
+          multipleModelSelections !== null
+            ? multiModelSendBlockReason === null
+            : !noProviderAvailable && providerSendBlockReason === null,
         selectedProvider,
         selectedModel,
         selectedProviderModels,

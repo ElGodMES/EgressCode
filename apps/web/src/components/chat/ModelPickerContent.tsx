@@ -10,7 +10,7 @@ import {
 import { resolveSelectableModel } from "@egresscode/shared/model";
 import { useAtomValue } from "@effect/atom-react";
 import { formatProviderUpdateRequiredNotice } from "@egresscode/client-runtime/providerUpdateRequiredModels";
-import { T } from "gt-react";
+import { T, msg, useMessages } from "gt-react";
 import { useNavigate } from "@tanstack/react-router";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
 import {
@@ -65,9 +65,11 @@ import type { ModelPickerTeamSendHeader } from "./ProviderModelPicker";
 import {
   isProviderInstancePickerReady,
   isProviderInstancePickerVisible,
+  NO_PROVIDER_MODEL_SELECTION,
   shouldShowInstanceBadge,
   type ProviderInstanceEntry,
 } from "../../providerInstances";
+import { isExplicitBillingAccountRequiredInstanceId } from "@egresscode/shared/usageLimits";
 import { providerModelKey, sortProviderModelItems } from "../../modelOrdering";
 import { hasRuntimeModelCatalog } from "../../providerModels";
 
@@ -130,6 +132,9 @@ function shouldOfferModelPickerSetup(
   entry: ProviderInstanceEntry,
   options: ReadonlyArray<ModelEsque>,
 ): boolean {
+  if (isExplicitBillingAccountRequiredInstanceId(entry.instanceId)) {
+    return false;
+  }
   return (
     entry.enabled &&
     entry.status !== "disabled" &&
@@ -383,6 +388,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   useLayoutEffect(() => registerModelPickerContent(), []);
   const highlightedModelKeyRef = useRef<string | null>(null);
   const { favorites } = useEnvironmentModelPreferences(props.environmentId);
+  const messages = useMessages();
   const activeEntry = props.instanceEntries.find(
     (entry) => entry.instanceId === props.activeInstanceId,
   );
@@ -426,12 +432,35 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
       activeEntry,
       modelOptionsByInstance.get(props.activeInstanceId) ?? [],
     );
+  const activeInstanceHasUsableTab =
+    activeEntry !== undefined &&
+    !isExplicitBillingAccountRequiredInstanceId(activeEntry.instanceId) &&
+    isProviderInstancePickerVisible(activeEntry) &&
+    (isProviderInstancePickerReady(activeEntry) ||
+      activeInstanceHasSelectableUnavailableModel ||
+      activeInstanceNeedsSetup);
   const [selectedInstanceId, setSelectedInstanceId] = useState<ProviderInstanceId | "favorites">(
     () => {
+      const firstUsableEntry = instanceEntries.find(
+        (entry) =>
+          !isExplicitBillingAccountRequiredInstanceId(entry.instanceId) &&
+          isProviderInstancePickerVisible(entry) &&
+          (props.lockedProvider === null ||
+            (entry.driverKind === props.lockedProvider &&
+              (!props.lockedContinuationGroupKey ||
+                entry.continuationGroupKey === props.lockedContinuationGroupKey))) &&
+          (isProviderInstancePickerReady(entry) ||
+            (onOpenProviderSetup !== undefined &&
+              shouldOfferModelPickerSetup(
+                entry,
+                modelOptionsByInstance.get(entry.instanceId) ?? [],
+              ))),
+      );
       if (
-        props.lockedProvider !== null ||
-        activeInstanceHasSelectableUnavailableModel ||
-        activeInstanceNeedsSetup
+        (props.lockedProvider !== null ||
+          activeInstanceHasSelectableUnavailableModel ||
+          activeInstanceNeedsSetup) &&
+        activeInstanceHasUsableTab
       ) {
         return props.activeInstanceId;
       }
@@ -439,9 +468,16 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
         const entry = instanceEntries.find((entry) => entry.instanceId === favorite.provider);
         return (
           entry !== undefined &&
+          !isExplicitBillingAccountRequiredInstanceId(entry.instanceId) &&
+          (props.lockedProvider === null ||
+            (entry.driverKind === props.lockedProvider &&
+              (!props.lockedContinuationGroupKey ||
+                entry.continuationGroupKey === props.lockedContinuationGroupKey))) &&
           (modelOptionsByInstance.get(favorite.provider) ?? []).some(
             (option) =>
               option.slug === favorite.model &&
+              !option.isUnavailable &&
+              (getModelDisabledReason?.(favorite.provider, option.slug) ?? null) === null &&
               shouldIncludeModelPickerOption({
                 entry,
                 option,
@@ -451,13 +487,20 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
           )
         );
       });
-      return hasPickableFavorite ? "favorites" : props.activeInstanceId;
+      if (hasPickableFavorite) return "favorites";
+      if (activeInstanceHasUsableTab) return props.activeInstanceId;
+      return firstUsableEntry?.instanceId ?? props.activeInstanceId;
     },
   );
+  const hasSelectedEntry =
+    selectedInstanceId !== "favorites" &&
+    selectedInstanceId !== NO_PROVIDER_MODEL_SELECTION.instanceId &&
+    !isExplicitBillingAccountRequiredInstanceId(selectedInstanceId) &&
+    instanceEntries.some((entry) => entry.instanceId === selectedInstanceId);
   const { scanning: workspaceModelsScanning } = useProviderWorkspaceSnapshotRefresh({
     environmentId: props.environmentId,
     gitCwd: props.workspaceCwd ?? null,
-    instanceId: selectedInstanceId === "favorites" ? undefined : selectedInstanceId,
+    instanceId: hasSelectedEntry ? selectedInstanceId : undefined,
   });
   const favoritesSet = new Set(favorites.map((fav) => providerModelKey(fav.provider, fav.model)));
   const [expandedLegacyInstances, setExpandedLegacyInstances] = useState(
@@ -505,6 +548,12 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     instanceId: ProviderInstanceId,
     additive = false,
   ): string | null => {
+    if (
+      isExplicitBillingAccountRequiredInstanceId(instanceId) ||
+      instanceId === NO_PROVIDER_MODEL_SELECTION.instanceId
+    ) {
+      return null;
+    }
     if (getModelDisabledReason?.(instanceId, modelSlug)) {
       return null;
     }
@@ -1047,6 +1096,54 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
               onMouseDown={(e) => e.stopPropagation()}
               onTouchStart={(e) => e.stopPropagation()}
             />
+
+            {(() => {
+              if (props.selectedModels !== undefined) return null;
+              const isPlaceholder = isExplicitBillingAccountRequiredInstanceId(
+                props.activeInstanceId,
+              );
+              const isNoProvider =
+                props.activeInstanceId === NO_PROVIDER_MODEL_SELECTION.instanceId;
+              const activeDisabledReason =
+                !isPlaceholder && !isNoProvider && activeModelSlug
+                  ? (getModelDisabledReason?.(props.activeInstanceId, activeModelSlug) ?? null)
+                  : null;
+              if (
+                !isPlaceholder &&
+                !isNoProvider &&
+                activeInstanceHasUsableTab &&
+                !activeDisabledReason
+              ) {
+                return null;
+              }
+              const requestedModelDisplay =
+                props.model &&
+                props.model !== "select-model" &&
+                props.model !== ANTIGRAVITY_DEFAULT_MODEL
+                  ? props.model
+                  : null;
+              const providerDisplay = isPlaceholder
+                ? "OpenAI"
+                : isNoProvider
+                  ? null
+                  : (activeEntry?.displayName ?? props.activeInstanceId);
+              const unavailableSummary =
+                providerDisplay && requestedModelDisplay
+                  ? `${providerDisplay} · ${requestedModelDisplay}`
+                  : (providerDisplay ?? requestedModelDisplay);
+              return (
+                <div
+                  data-model-picker-unresolved-choice="true"
+                  className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground"
+                >
+                  <span className="min-w-0 truncate">
+                    {unavailableSummary
+                      ? `${unavailableSummary} (${messages(msg("Unavailable"))})`
+                      : messages(msg("Choose an account and model"))}
+                  </span>
+                </div>
+              );
+            })()}
 
             {props.teamSendHeader && !(onToggleModel && props.onSetSelectedModels) ? (
               <div className="flex h-7 shrink-0 items-center justify-between border-b border-border/60 px-2">

@@ -6,6 +6,7 @@ import {
   shouldDockDraftHeroForSubmission,
   buildExpiredTerminalContextToastCopy,
   deriveComposerSendState,
+  getExplicitBillingModelBlockReason,
   boundAttachmentIds,
   formatOutgoingPrompt,
   optimisticMessageAttachments,
@@ -15,7 +16,11 @@ import {
   withMessageContext,
   makeThreadErrorSetter,
 } from "../ChatView.logic";
-import { isUsageLimitsCommand } from "@egresscode/shared/usageLimits";
+import {
+  isExplicitBillingAccountRequiredInstanceId,
+  isUsageLimitsCommand,
+  requiresExplicitBillingSelection,
+} from "@egresscode/shared/usageLimits";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import {
   AuthOrchestrationOperateScope,
@@ -158,7 +163,7 @@ import type {
 } from "@egresscode/client-runtime/state/shell";
 import type { Dispatch } from "react";
 import type { ComposerThreadTarget } from "../../composerDraftStore";
-import type { ProviderInstanceEntry } from "../../providerInstances";
+import { providerInstanceEntriesFor, type ProviderInstanceEntry } from "../../providerInstances";
 import type { SessionPhase } from "../../types";
 import type { DraftSessionState } from "../../composerDraftStore";
 import type { ComposerHandleRef } from "../../composerHandleContext";
@@ -839,6 +844,7 @@ export function useComposerSend(input: ComposerSendInput) {
       }),
       roles: teamThread?.agentRoles ?? agentRoles,
       providerInstanceEntries,
+      providerInstances: effectiveServerSettings?.providerInstances,
       composerSelection: sendCtx.selectedModelSelection,
     });
     const blockReason = adaptiveSendPlan.teamBlockReason;
@@ -904,6 +910,48 @@ export function useComposerSend(input: ComposerSendInput) {
       selectedModelSelection: ctxSelectedModelSelection,
     } = sendCtx;
     const selectedModelSelectionForSend = agentTeamPlan?.selection ?? ctxSelectedModelSelection;
+    const validateSendSelectionTargets = (
+      entries: ReadonlyArray<ProviderInstanceEntry>,
+      liveSettings: typeof effectiveServerSettings,
+      projectId: typeof activeProject extends infer P
+        ? P extends { readonly id: infer Id }
+          ? Id | null
+          : null
+        : null,
+    ): string | null => {
+      if (multipleModelSelections !== null) {
+        for (const selection of multipleModelSelections) {
+          const reason = getExplicitBillingModelBlockReason({
+            instanceId: selection.instanceId,
+            model: selection.model,
+            entries,
+            settings: liveSettings,
+            projectId,
+          });
+          if (reason !== null) return reason;
+        }
+        return null;
+      }
+      return getExplicitBillingModelBlockReason({
+        instanceId: selectedModelSelectionForSend.instanceId,
+        model: selectedModelSelectionForSend.model,
+        entries,
+        settings: liveSettings,
+        projectId,
+      });
+    };
+    if (approvalFeedbackTarget === undefined && !queuedRunEdit.isEditing) {
+      const initialBillingBlockReason = validateSendSelectionTargets(
+        providerInstanceEntries,
+        effectiveServerSettings,
+        activeProject?.id ?? null,
+      );
+      if (initialBillingBlockReason !== null) {
+        setThreadError(activeThread.id, initialBillingBlockReason);
+        notifyDirectAnnotationAttached();
+        return;
+      }
+    }
     const { images: composerImages, previewAnnotations: composerPreviewAnnotations } =
       mergeDirectPreviewAnnotation({
         images: sendContextImages,
@@ -1413,6 +1461,55 @@ export function useComposerSend(input: ComposerSendInput) {
         return;
       }
     }
+    const readLiveBillingContext = () => {
+      const liveServerConfig =
+        appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId) ?? null;
+      const liveProviders =
+        appAtomRegistry
+          .get(environmentPresentations.providersByEnvironmentAtom)
+          .get(environmentId) ?? liveServerConfig?.providers;
+      const liveSettings = liveServerConfig?.settings ?? effectiveServerSettings;
+      const liveEntries =
+        liveProviders !== undefined && liveSettings !== undefined
+          ? providerInstanceEntriesFor(liveProviders, liveSettings, activeProject.id)
+          : providerInstanceEntries;
+      return { liveEntries, liveSettings };
+    };
+    const { liveEntries, liveSettings } = readLiveBillingContext();
+    const postPreparationBillingBlockReason = validateSendSelectionTargets(
+      liveEntries,
+      liveSettings,
+      activeProject.id,
+    );
+    const liveBillingSources = {
+      providers: liveEntries,
+      ...(liveSettings !== undefined ? { settings: liveSettings } : {}),
+    };
+    const requiresExplicitModelForSend =
+      multipleModelSelections === null &&
+      (isExplicitBillingAccountRequiredInstanceId(selectedModelSelectionForSend.instanceId) ||
+        requiresExplicitBillingSelection(selectedModelSelectionForSend, liveBillingSources));
+    const resolvedSoloSendModel =
+      agentTeamPlan?.selection.model ??
+      (requiresExplicitModelForSend
+        ? selectedModelSelectionForSend.model.trim()
+        : ctxSelectedModel || activeProjectDefaultModelSelection?.model || DEFAULT_MODEL);
+    if (
+      postPreparationBillingBlockReason !== null ||
+      (multipleModelSelections === null &&
+        (isExplicitBillingAccountRequiredInstanceId(selectedModelSelectionForSend.instanceId) ||
+          (requiresExplicitModelForSend && resolvedSoloSendModel.length === 0)))
+    ) {
+      sendInFlightRef.current = false;
+      setDockedDraftHeroThreadKey((currentThreadKey) =>
+        currentThreadKey === activeThreadKey ? null : currentThreadKey,
+      );
+      setThreadError(
+        threadIdForSend,
+        postPreparationBillingBlockReason ?? m(msg("Choose an account and model")),
+      );
+      return;
+    }
     if (
       agentTeamPlan &&
       routeTeamSendOverride.teamSlot === undefined &&
@@ -1525,8 +1622,7 @@ export function useComposerSend(input: ComposerSendInput) {
     });
     const threadCreateModelSelection = createModelSelection(
       selectedModelSelectionForSend.instanceId,
-      agentTeamPlan?.selection.model ??
-        (ctxSelectedModel || activeProjectDefaultModelSelection?.model || DEFAULT_MODEL),
+      resolvedSoloSendModel,
       selectedModelSelectionForSend.options,
     );
 

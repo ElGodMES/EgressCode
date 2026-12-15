@@ -44,12 +44,34 @@ export const ServerProviderResetCredits = Schema.Struct({
 });
 export type ServerProviderResetCredits = typeof ServerProviderResetCredits.Type;
 
+/** Sanitized local spend and concurrency snapshot for native pay-per-use API providers. */
+export const ServerProviderLocalBudgetSnapshot = Schema.Struct({
+  scope: Schema.Literal("application"),
+  periodStartAt: IsoDateTime,
+  periodEndAt: IsoDateTime,
+  anchorDay: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 31 })),
+  monthlySpendLimitMicroUsd: NonNegativeInt,
+  settledSpendMicroUsd: NonNegativeInt,
+  activeReservedMicroUsd: NonNegativeInt,
+  unresolvedHoldMicroUsd: NonNegativeInt,
+  totalCommittedMicroUsd: NonNegativeInt,
+  remainingMicroUsd: NonNegativeInt,
+  activeConcurrentRequests: NonNegativeInt,
+  maxConcurrentRequests: NonNegativeInt,
+  maxOutputTokens: NonNegativeInt,
+  unresolvedRequestCount: NonNegativeInt,
+  blockedByZeroCap: Schema.Boolean,
+  isLocalEstimateOnly: Schema.Literal(true),
+});
+export type ServerProviderLocalBudgetSnapshot = typeof ServerProviderLocalBudgetSnapshot.Type;
+
 /** Clear bars for unavailable accounts; retain last good bars after a failed probe. */
 export const ServerProviderUsageLimits = Schema.Struct({
   checkedAt: IsoDateTime,
   windows: ForwardCompatibleArray(ServerProviderUsageWindow),
   /** A $0 monthly spend cap has no percentage, so it cannot be a window. */
   zeroSpendCap: Schema.optional(Schema.Boolean),
+  localBudget: Schema.optional(ServerProviderLocalBudgetSnapshot),
   credentialFingerprint: Schema.optional(TrimmedNonEmptyString),
   resetCredits: Schema.optional(ServerProviderResetCredits),
   externalUsage: Schema.optional(

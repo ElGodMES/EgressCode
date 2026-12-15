@@ -22,12 +22,14 @@ import {
   EnvironmentId,
   MessageId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2ShellSnapshot,
   type ModelSelection,
 } from "@egresscode/contracts";
+import { EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID } from "@egresscode/shared/usageLimits";
 import { onTestFinished, vi } from "vite-plus/test";
 
 import { buildIncomingShareDraft } from "../features/sharing/incoming-share-model";
@@ -217,8 +219,11 @@ import {
   rememberComposerDraftSelection,
   setComposerDraftAttachmentUpload,
   waitForComposerDraftsLoaded,
+  resolveStickyComposerModelSelection,
   setStickyComposerModelSelection,
   stickyComposerModelSelectionAtom,
+  stickyComposerModelSelectionEnvironmentAtom,
+  stickyComposerModelSelectionsByEnvironmentAtom,
   undoComposerDraftMergeState,
   updateComposerDraftSettings,
 } from "./use-composer-drafts";
@@ -243,6 +248,8 @@ afterEach(() => {
   appAtomRegistry.set(composerDraftsAtom, {});
   appAtomRegistry.set(composerCloudDraftsAtom, { accountId: null, signedOut: {} });
   appAtomRegistry.set(stickyComposerModelSelectionAtom, null);
+  appAtomRegistry.set(stickyComposerModelSelectionEnvironmentAtom, null);
+  appAtomRegistry.set(stickyComposerModelSelectionsByEnvironmentAtom, {});
   appAtomRegistry.set(modelOptionMemoryAtom, {});
   appAtomRegistry.set(threadOutboxManager.queuedMessagesByThreadKeyAtom, {});
   composerAttachmentCleanupMocks.remove.mockClear();
@@ -2818,5 +2825,126 @@ describe("mobile composer drafts", () => {
       },
     });
     expect(composerAttachmentCleanupMocks.remove).not.toHaveBeenCalled();
+  });
+
+  it("scopes mobile sticky native OpenAI selections to their origin environment and fails closed without environment identity or verified billing metadata", () => {
+    const envA = EnvironmentId.make("env-a");
+    const envB = EnvironmentId.make("env-b");
+    const workId = ProviderInstanceId.make("work");
+    const codexId = ProviderInstanceId.make("codex");
+    const openAiSelection = { instanceId: workId, model: "gpt-6-luna" };
+    const codexSelection = { instanceId: codexId, model: "gpt-5.4" };
+    const codexSources = {
+      providers: [{ instanceId: codexId, driver: ProviderDriverKind.make("codex") }],
+    };
+    const remappedCodexToOpenAi = {
+      providers: [{ instanceId: codexId, driver: ProviderDriverKind.make("openai") }],
+    };
+
+    // Writing a draft model selection must NOT create a hidden hint for subsequent sticky writes without environmentId.
+    const draftKey = createNewTaskDraft({
+      environmentId: envA,
+      projectId: ProjectId.make("p-hint"),
+    });
+    updateComposerDraftSettings(draftKey, { modelSelection: openAiSelection });
+    setStickyComposerModelSelection(openAiSelection);
+    expect(appAtomRegistry.get(stickyComposerModelSelectionEnvironmentAtom)).toBeNull();
+    expect(
+      resolveStickyComposerModelSelection({
+        environmentId: envA,
+        selection: appAtomRegistry.get(stickyComposerModelSelectionAtom),
+        selectionEnvironmentId: appAtomRegistry.get(stickyComposerModelSelectionEnvironmentAtom),
+        selectionsByEnvironment: {},
+      }),
+    ).toBeNull();
+
+    setStickyComposerModelSelection(openAiSelection, envA);
+    const selection = appAtomRegistry.get(stickyComposerModelSelectionAtom);
+    const selectionEnvironmentId = appAtomRegistry.get(stickyComposerModelSelectionEnvironmentAtom);
+    const selectionsByEnvironment = appAtomRegistry.get(
+      stickyComposerModelSelectionsByEnvironmentAtom,
+    );
+
+    // Same environment gets the explicit sticky pick.
+    expect(
+      resolveStickyComposerModelSelection({
+        environmentId: envA,
+        selection,
+        selectionEnvironmentId,
+        selectionsByEnvironment,
+      }),
+    ).toEqual(openAiSelection);
+
+    // Another environment with identical instanceId/model must NOT inherit env-a's sticky OpenAI pick.
+    expect(
+      resolveStickyComposerModelSelection({
+        environmentId: envB,
+        selection,
+        selectionEnvironmentId,
+        selectionsByEnvironment,
+      }),
+    ).toBeNull();
+
+    // Callers omitting environmentId fail closed.
+    expect(
+      resolveStickyComposerModelSelection({
+        selection,
+        selectionEnvironmentId,
+        selectionsByEnvironment,
+      }),
+    ).toBeNull();
+
+    // Missing metadata fails closed for cross-environment built-in IDs too.
+    expect(
+      resolveStickyComposerModelSelection({
+        environmentId: envB,
+        selection: codexSelection,
+        selectionEnvironmentId: envA,
+        selectionsByEnvironment: {},
+      }),
+    ).toBeNull();
+
+    // Remapped codex -> openai on destination fails closed.
+    expect(
+      resolveStickyComposerModelSelection({
+        environmentId: envB,
+        selection: codexSelection,
+        selectionEnvironmentId: envA,
+        selectionsByEnvironment: {},
+        billingSourcesForEnvironment: (id) => (id === envA ? codexSources : remappedCodexToOpenAi),
+      }),
+    ).toBeNull();
+
+    // Verified non-OpenAI sticky selections remain available across environments.
+    expect(
+      resolveStickyComposerModelSelection({
+        environmentId: envB,
+        selection: codexSelection,
+        selectionEnvironmentId: envA,
+        selectionsByEnvironment: {},
+        billingSourcesForEnvironment: () => codexSources,
+      }),
+    ).toEqual(codexSelection);
+
+    // Retargeting a draft across servers scrubs remapped/billed selections while keeping typed text.
+    const moveKey = createNewTaskDraft({
+      environmentId: envA,
+      projectId: ProjectId.make("p-move"),
+    });
+    setComposerDraftText(moveKey, "Keep mobile prompt");
+    updateComposerDraftSettings(moveKey, { modelSelection: codexSelection });
+    retargetNewTaskDraft(
+      moveKey,
+      { environmentId: envB, projectId: ProjectId.make("p-move") },
+      {
+        billingSourcesForEnvironment: (id) => (id === envA ? codexSources : remappedCodexToOpenAi),
+      },
+    );
+    const retargeted = getComposerDraftSnapshot(moveKey);
+    expect(retargeted.text).toBe("Keep mobile prompt");
+    expect(retargeted.modelSelection).toEqual({
+      instanceId: EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID,
+      model: "gpt-5.4",
+    });
   });
 });

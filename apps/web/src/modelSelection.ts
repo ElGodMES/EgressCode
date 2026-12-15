@@ -19,6 +19,11 @@ import {
 import { getComposerProviderState } from "./components/chat/composerProviderState";
 import { type ClientSettings, UnifiedSettings } from "@egresscode/contracts/settings";
 import { resolveModelPreferences } from "@egresscode/shared/serverSettings";
+import {
+  canAutomaticallySelectProvider,
+  canAutomaticallySubstituteProvider,
+  isExplicitBillingProviderDriver,
+} from "@egresscode/shared/usageLimits";
 import * as Arr from "effect/Array";
 import * as Equal from "effect/Equal";
 import * as Result from "effect/Result";
@@ -85,10 +90,25 @@ function appendUnavailableDynamicModelSelection(
   const slug = normalizeCustomModelSlug(selectedModel);
   if (!slug) return options;
   if (isRuntimeModelDefaultAlias(provider, slug)) return options;
+  if (options.some((option) => option.slug === slug)) return options;
+
+  if (isExplicitBillingProviderDriver(provider)) {
+    const rawMatch = rawModels.find(
+      (candidate) => candidate.slug === slug || candidate.aliases?.includes(slug),
+    );
+    return [
+      ...options,
+      {
+        slug,
+        name: rawMatch?.name ?? slug,
+        isCustom: rawMatch?.isCustom ?? false,
+        isUnavailable: true,
+      },
+    ];
+  }
 
   if (resolveSelectableModel(provider, slug, rawModels) !== null) return options;
   if (hiddenModels.includes(slug)) return options;
-  if (options.some((option) => option.slug === slug)) return options;
 
   return [...options, { slug, name: slug, isCustom: false, isUnavailable: true }];
 }
@@ -272,14 +292,19 @@ export function resolveAppModelSelectionForInstance(
     (candidate) => candidate.instanceId === instanceId,
   );
   if (!entry) return null;
+  const explicitBilling = isExplicitBillingProviderDriver(entry.driverKind);
+  const preserveUnavailable = resolutionOptions?.preserveUnavailableSelection || explicitBilling;
   const options = getAppModelOptionsForInstance(
     settings,
     entry,
-    resolutionOptions?.preserveUnavailableSelection ? selectedModel : null,
+    preserveUnavailable ? selectedModel : null,
   );
   const resolvedSelection = resolveSelectableModel(entry.driverKind, selectedModel, options);
   if (resolvedSelection) {
     return resolvedSelection;
+  }
+  if (explicitBilling) {
+    return normalizeCustomModelSlug(selectedModel);
   }
   if (resolutionOptions?.preserveUnavailableSelection && hasRuntimeModelCatalog(entry.driverKind)) {
     const unavailableSelection = normalizeCustomModelSlug(selectedModel);
@@ -325,7 +350,7 @@ export function defaultModelSelectionsAreMixed(
     const selection =
       stored === null
         ? resolveProjectDefaultProviderModelSelection(providers, settings, projectId)
-        : resolveDefaultProviderModelSelection(providers, stored);
+        : resolveDefaultProviderModelSelection(providers, stored, { settings });
     return {
       stored,
       effective: selection
@@ -408,6 +433,8 @@ export function resolveAppModelSelectionState(
   settings: UnifiedSettings,
   providers: ReadonlyArray<ServerProvider>,
 ): ModelSelection {
+  const billingSources = { providers, settings };
+  const isExplicitSelection = settings.textGenerationModelSelection !== null;
   const selection = settings.textGenerationModelSelection ?? {
     instanceId: DEFAULT_TEXT_GENERATION_INSTANCE_ID,
     model: DEFAULT_TEXT_GENERATION_MODEL,
@@ -417,10 +444,22 @@ export function resolveAppModelSelectionState(
   );
   const entries = deriveProviderInstanceEntries(supportedProviders);
   const selectedEntry = entries.find(
-    (entry) => entry.instanceId === selection.instanceId && entry.enabled && entry.isAvailable,
+    (entry) =>
+      entry.instanceId === selection.instanceId &&
+      entry.enabled &&
+      entry.isAvailable &&
+      (isExplicitSelection || canAutomaticallySelectProvider(entry, billingSources)),
   );
   const entry =
-    selectedEntry ?? entries.find((candidate) => candidate.enabled && candidate.isAvailable);
+    selectedEntry ??
+    (canAutomaticallySelectProvider(selection, billingSources)
+      ? entries.find(
+          (candidate) =>
+            candidate.enabled &&
+            candidate.isAvailable &&
+            canAutomaticallySubstituteProvider(selection, candidate, billingSources),
+        )
+      : undefined);
   if (entry) {
     const selectedModel = selectedEntry ? selection.model : null;
     // Use the cheap generation default; the catalog default is the expensive chat flagship.

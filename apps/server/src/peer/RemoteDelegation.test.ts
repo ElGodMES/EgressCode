@@ -4,6 +4,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   CommandId,
+  DEFAULT_AGENT_ROLES,
   EventId,
   MessageId,
   type ModelSelection,
@@ -262,8 +263,12 @@ const boxProjects: ReadonlyArray<Project> = [
   },
 ];
 
-const serveBox = (thread: BoxThread, beforeProjectCheck = Effect.void) => {
-  return servePeer(box, boxToolkitLayer(thread, beforeProjectCheck));
+const serveBox = (
+  thread: BoxThread,
+  beforeProjectCheck = Effect.void,
+  providers: ReadonlyArray<ServerProvider> = [boxClaude],
+) => {
+  return servePeer(box, boxToolkitLayer(thread, beforeProjectCheck, providers));
 };
 
 const boxRunId = RunId.make("run:box");
@@ -271,7 +276,11 @@ const boxLaterRunId = RunId.make("run:box-later");
 const boxQueuedRunId = RunId.make("run:box-queued");
 const continuationOf = (runId: RunId) => RunId.make(`${runId}:restarted`);
 
-const boxToolkitLayer = (thread: BoxThread, beforeProjectCheck: Effect.Effect<void>) => {
+const boxToolkitLayer = (
+  thread: BoxThread,
+  beforeProjectCheck: Effect.Effect<void>,
+  providers: ReadonlyArray<ServerProvider> = [boxClaude],
+) => {
   const runId = boxRunId;
   const interrupts = new Set<string>();
   const shellOf = (threadId: ThreadId) =>
@@ -691,12 +700,12 @@ const boxToolkitLayer = (thread: BoxThread, beforeProjectCheck: Effect.Effect<vo
     ),
     Layer.provide(
       Layer.mock(ProviderRegistry.ProviderRegistry)({
-        getProviders: Effect.succeed([boxClaude]),
+        getProviders: Effect.succeed(providers),
       }),
     ),
     Layer.provide(
       Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
-        list: () => Effect.succeed([boxClaude.instanceId]),
+        list: () => Effect.succeed(providers.map((provider) => provider.instanceId)),
       }),
     ),
     Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
@@ -933,9 +942,11 @@ const parentScope: McpInvocationContext.McpInvocationScope = {
 const seedParent = (
   laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>,
   parentModelSelection: ModelSelection = modelSelection,
+  options?: { readonly omitProviderThread?: boolean },
 ) =>
   Effect.gen(function* () {
     const now = yield* DateTime.now;
+    const parentInstanceId = parentModelSelection.instanceId;
     const providerThreadId = ProviderThreadId.make("provider-thread:laptop-parent");
     yield* laptopEnv.orchestrator.dispatch({
       type: "thread.create",
@@ -954,31 +965,39 @@ const seedParent = (
     yield* laptopEnv.sink.write({
       commandId: CommandId.make("command:seed:laptop-parent"),
       events: [
-        {
-          id: EventId.make("event:seed-provider-thread:laptop-parent"),
-          type: "provider-thread.updated",
-          threadId: parentThreadId,
-          driver,
-          providerInstanceId: instanceId,
-          occurredAt: now,
-          payload: {
-            id: providerThreadId,
-            driver,
-            providerInstanceId: instanceId,
-            providerSessionId: null,
-            appThreadId: parentThreadId,
-            ownerNodeId: parentRootNode,
-            nativeThreadRef: { driver, nativeId: "native:laptop-parent", strength: "strong" },
-            nativeConversationHeadRef: null,
-            status: "active",
-            firstRunOrdinal: 1,
-            lastRunOrdinal: 1,
-            handoffIds: [],
-            forkedFrom: null,
-            createdAt: now,
-            updatedAt: now,
-          },
-        },
+        ...(options?.omitProviderThread
+          ? []
+          : [
+              {
+                id: EventId.make("event:seed-provider-thread:laptop-parent"),
+                type: "provider-thread.updated" as const,
+                threadId: parentThreadId,
+                driver,
+                providerInstanceId: parentInstanceId,
+                occurredAt: now,
+                payload: {
+                  id: providerThreadId,
+                  driver,
+                  providerInstanceId: parentInstanceId,
+                  providerSessionId: null,
+                  appThreadId: parentThreadId,
+                  ownerNodeId: parentRootNode,
+                  nativeThreadRef: {
+                    driver,
+                    nativeId: "native:laptop-parent",
+                    strength: "strong" as const,
+                  },
+                  nativeConversationHeadRef: null,
+                  status: "active" as const,
+                  firstRunOrdinal: 1,
+                  lastRunOrdinal: 1,
+                  handoffIds: [],
+                  forkedFrom: null,
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+            ]),
         {
           id: EventId.make("event:seed-node:laptop-parent"),
           type: "node.updated",
@@ -986,7 +1005,7 @@ const seedParent = (
           runId: parentRunId,
           nodeId: parentRootNode,
           driver,
-          providerInstanceId: instanceId,
+          providerInstanceId: parentInstanceId,
           occurredAt: now,
           payload: {
             id: parentRootNode,
@@ -1012,13 +1031,13 @@ const seedParent = (
           threadId: parentThreadId,
           runId: parentRunId,
           nodeId: parentRootNode,
-          providerInstanceId: instanceId,
+          providerInstanceId: parentInstanceId,
           occurredAt: now,
           payload: {
             id: parentRunId,
             threadId: parentThreadId,
             ordinal: 1,
-            providerInstanceId: instanceId,
+            providerInstanceId: parentInstanceId,
             modelSelection: parentModelSelection,
             providerThreadId,
             userMessageId: MessageId.make("message:seed-user:laptop-parent"),
@@ -2157,9 +2176,13 @@ it.effect.each([
           const body = new TextDecoder().decode(init.body);
           if (body.startsWith("{")) {
             const rpc = JSON.parse(body);
-            if (rpc.method === "tools/call") {
-              calls.push(rpc.params.name);
-              if (rpc.params.name === "ec_thread_launch" && calls.length === 1) {
+            const name = rpc.params?.name;
+            if (
+              rpc.method === "tools/call" &&
+              (name === "ec_thread_launch" || name === "ec_thread_launch_lookup")
+            ) {
+              calls.push(name);
+              if (name === "ec_thread_launch" && calls.length === 1) {
                 switch (failure) {
                   case "HTTP failure":
                     return new Response(null, { status: 503 });
@@ -2317,9 +2340,15 @@ it.effect.each([
           const body = new TextDecoder().decode(init.body);
           if (!body.startsWith("{")) return nativeFetch(input, init);
           const rpc = JSON.parse(body);
-          if (rpc.method !== "tools/call") return nativeFetch(input, init);
-          calls.push(rpc.params.name);
-          if (rpc.params.name === "ec_thread_launch") {
+          const name = rpc.params?.name;
+          if (
+            rpc.method !== "tools/call" ||
+            (name !== "ec_thread_launch" && name !== "ec_thread_launch_lookup")
+          ) {
+            return nativeFetch(input, init);
+          }
+          calls.push(name);
+          if (name === "ec_thread_launch") {
             const session = new Headers(init.headers).get("mcp-session-id");
             if (calls.length === 1) {
               earlier.resolve({ id: rpc.id, session });
@@ -2597,6 +2626,44 @@ it.effect.each([
         expect(rpc.method).toBe("tools/call");
         const name = rpc.params.name;
         if (name === "ec_thread_read") return new Response(null, { status: 503 });
+        if (name === "orchestrator_capabilities") {
+          const capabilities = {
+            parentThreadId: null,
+            inheritedProviderInstanceId: null,
+            inheritedModel: null,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            providers: [
+              {
+                providerInstanceId: instanceId,
+                driverKind: driver,
+                displayName: null,
+                canRunChildTask: true,
+                canRunCrossProviderChildTask: true,
+                constraints: [],
+                models: [{ id: modelSelection.model }],
+              },
+            ],
+            features: {
+              appOwnedSubagents: true,
+              asyncPolling: true,
+              cancellation: true,
+              batchThreadCreation: true,
+              threadManagement: true,
+              incrementalThreadRead: true,
+              scheduledTasks: true,
+              maxBatchThreads: 8,
+            },
+          };
+          return Response.json({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              content: [{ type: "text", text: JSON.stringify(capabilities) }],
+              structuredContent: capabilities,
+            },
+          });
+        }
         expect(["ec_thread_launch", "ec_thread_launch_lookup"]).toContain(name);
         calls.push(name);
         const launch = name === "ec_thread_launch";
@@ -3049,7 +3116,28 @@ it.effect.each([
         result: expected,
       });
       const status = yield* a.call("task_status", { taskId: delegated.taskId });
-      expect(status.structuredContent).toMatchObject({ status: "completed", summary: expected });
+      if (Buffer.byteLength(expected, "utf8") <= 640) {
+        expect(status.structuredContent).toMatchObject({ status: "completed", summary: expected });
+      } else {
+        const compactSummary = (status.structuredContent as { summary: string | null }).summary;
+        expect(status.structuredContent).toMatchObject({ status: "completed" });
+        expect(compactSummary).toContain(
+          "[Excerpt. For more, call task_status with includeFullTranscript: true.]",
+        );
+        expect(compactSummary).toContain(expected.slice(0, 24));
+        expect(compactSummary?.endsWith(expected.slice(-18))).toBe(true);
+        const fullStatus = yield* a.call("task_status", {
+          taskId: delegated.taskId,
+          includeFullTranscript: true,
+        });
+        expect(fullStatus.structuredContent).toMatchObject({ status: "completed" });
+        const fullSummary = (fullStatus.structuredContent as { summary: string | null }).summary;
+        if (scenario === "escaped plan") {
+          expect(fullSummary).toContain("ec_thread_read");
+        } else {
+          expect(fullSummary).toBe(expected);
+        }
+      }
     }),
   ).pipe(
     Effect.provide(NodeHttpServer.layerTest),
@@ -3591,7 +3679,7 @@ it.effect.each([null, "Working before the provider failed."])(
         expect(status.structuredContent).toMatchObject({
           status: "failed",
           summary: error,
-          latestTerminalSummary: error,
+          latestTerminalSummary: null,
         });
         const offered = yield* SubscriptionRef.changes(offers).pipe(
           Stream.filter((seen) => seen.some((offer) => offer.threadId === parentThreadId)),
@@ -4800,32 +4888,37 @@ it.effect("forwards remote tier and default role tokenBudget to RemoteDelegation
         {
           role: "implementation",
           tier: "routine",
-          expectedBudget: { soft: 200_000, hard: 400_000 },
+          expectedBudget: { soft: 25_600, hard: 32_000 },
         },
         {
           role: "implementation",
           tier: "complex",
-          expectedBudget: { soft: 360_000, hard: 720_000 },
+          expectedBudget: { soft: 25_600, hard: 32_000 },
         },
         {
           role: "review",
           tier: "routine",
-          expectedBudget: { soft: 128_000, hard: 256_000 },
+          expectedBudget: { soft: 25_600, hard: 32_000 },
         },
         {
           role: "review",
           tier: "complex",
-          expectedBudget: { soft: 240_000, hard: 480_000 },
+          expectedBudget: { soft: 25_600, hard: 32_000 },
         },
         {
           role: "planner",
           tier: "routine",
-          expectedBudget: { soft: 256_000, hard: 512_000 },
+          expectedBudget: { soft: 28_000, hard: 35_000 },
+        },
+        {
+          role: "planner",
+          tier: "complex",
+          expectedBudget: { soft: 28_000, hard: 35_000 },
         },
         {
           role: "general",
           tier: "routine",
-          expectedBudget: undefined,
+          expectedBudget: { soft: 25_600, hard: 32_000 },
         },
       ] as const;
 
@@ -4924,6 +5017,304 @@ it.effect(
         for (const [index, entry] of prioCalls.entries()) {
           expect(seenPrio[index]?.tokenBudget).toEqual(entry.expectedBudget);
         }
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "enforces explicit OpenAI account selection on remote delegation, blocks ambiguous/inherited/disabled native targets with zero launches, and preserves explicit accounts and replay",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const openAiDriver = ProviderDriverKind.make("openai");
+        const boxOpenAiA: ServerProvider = {
+          ...boxClaude,
+          instanceId: ProviderInstanceId.make("openai-box-a"),
+          driver: openAiDriver,
+          models: [
+            { slug: "gpt-6.2-sol", name: "GPT-6.2 Sol", isCustom: false, capabilities: null },
+          ],
+        };
+        const boxOpenAiB: ServerProvider = {
+          ...boxClaude,
+          instanceId: ProviderInstanceId.make("openai-box-b"),
+          driver: openAiDriver,
+          models: [
+            { slug: "gpt-6.2-mini", name: "GPT-6.2 Mini", isCustom: false, capabilities: null },
+          ],
+        };
+        const boxOpenAiDisabled: ServerProvider = {
+          ...boxOpenAiA,
+          instanceId: ProviderInstanceId.make("openai-box-disabled"),
+          enabled: false,
+          status: "disabled",
+        };
+        // Destination maps the parent's inherited "codex" ID to billed OpenAI.
+        const boxInheritedMappedToOpenAi: ServerProvider = {
+          ...boxOpenAiA,
+          instanceId,
+          driver: openAiDriver,
+          models: [{ slug: "gpt-5.4", name: "GPT-5.4", isCustom: false, capabilities: null }],
+        };
+
+        const thread = yield* makeBoxThread;
+        const launchCount = yield* Ref.make(0);
+        yield* Ref.set(
+          thread.afterLaunch,
+          Ref.update(launchCount, (count) => count + 1),
+        );
+        const peer = yield* serveBox(thread, Effect.void, [
+          boxClaude,
+          boxOpenAiA,
+          boxOpenAiB,
+          boxOpenAiDisabled,
+          boxInheritedMappedToOpenAi,
+        ]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const { calls, fetch } = captureLaunchCalls(yield* FetchHttpClient.Fetch);
+        const a = yield* makeLaptop(database, offers).pipe(
+          Effect.provideService(FetchHttpClient.Fetch, fetch),
+        );
+        yield* a.settings.updateSettings({
+          agentRoles: DEFAULT_AGENT_ROLES.map((role) =>
+            role.id === "coder"
+              ? {
+                  ...role,
+                  fallbackModelSelection: {
+                    instanceId: boxOpenAiB.instanceId,
+                    model: "gpt-6.2-mini",
+                  },
+                }
+              : role,
+          ),
+          agentRoleAssignments: {
+            coder: { instanceId: boxOpenAiA.instanceId, model: "gpt-6.2-sol" },
+          },
+          providerInstances: {
+            [boxOpenAiA.instanceId]: { driver: openAiDriver, enabled: true, config: {} },
+            [boxOpenAiB.instanceId]: { driver: openAiDriver, enabled: true, config: {} },
+          },
+        });
+        yield* linkTo(a.links, peer, "full-access");
+        yield* seedParent(a);
+
+        // 1) Driver-only OpenAI target is rejected with zero launches.
+        const driverOnly = yield* a.call("delegate_task", {
+          task: "Ambiguous remote OpenAI driver-only request.",
+          target: {
+            environmentId: box.environmentId,
+            projectId: boxProject,
+            driverKind: "openai",
+            model: "gpt-6.2-sol",
+          },
+          clientRequestId: "remote-openai-driver-only",
+        });
+        expect(driverOnly.isError).toBe(true);
+        expect(JSON.stringify(driverOnly.content)).toContain("invalid_request");
+
+        // 2) No-driver inherited ID that resolves to OpenAI on destination is rejected with zero launches.
+        const inheritedOpenAi = yield* a.call("delegate_task", {
+          task: "Inherited ID mapped to OpenAI on destination.",
+          target: {
+            environmentId: box.environmentId,
+            projectId: boxProject,
+          },
+          clientRequestId: "remote-openai-inherited",
+        });
+        expect(inheritedOpenAi.isError).toBe(true);
+        expect(JSON.stringify(inheritedOpenAi.content)).toContain("invalid_request");
+
+        // 3) Disabled explicit named OpenAI target fails before launch with zero launches.
+        const disabledExplicit = yield* a.call("delegate_task", {
+          task: "Disabled named OpenAI target.",
+          target: {
+            environmentId: box.environmentId,
+            projectId: boxProject,
+            providerInstanceId: boxOpenAiDisabled.instanceId,
+            model: "gpt-6.2-sol",
+          },
+          clientRequestId: "remote-openai-disabled",
+        });
+        expect(disabledExplicit.isError).toBe(true);
+        expect(JSON.stringify(disabledExplicit.content)).toContain("provider_unavailable");
+
+        // 4) Driver-only role fallback across distinct OpenAI accounts (A -> B) is rejected with zero launches.
+        const crossAccountFallback = yield* a.call("delegate_task", {
+          role: "implementation",
+          task: "Driver-only cross-account fallback.",
+          target: {
+            environmentId: box.environmentId,
+            projectId: boxProject,
+            driverKind: "openai",
+            model: "gpt-6.2-mini",
+          },
+          clientRequestId: "remote-openai-cross-account-fallback",
+        });
+        expect(crossAccountFallback.isError).toBe(true);
+        expect(JSON.stringify(crossAccountFallback.content)).toContain("invalid_request");
+
+        // 4b) Built-in "codex" aliased to OpenAI rejects mismatched driverKind and cross-billing model inheritance.
+        const aliasedDriverMismatch = yield* a.call("delegate_task", {
+          task: "Built-in codex aliased to OpenAI with stale driverKind codex.",
+          target: {
+            environmentId: box.environmentId,
+            projectId: boxProject,
+            providerInstanceId: instanceId,
+            driverKind: "codex",
+            model: "gpt-5.4",
+          },
+          clientRequestId: "remote-openai-alias-driver-mismatch",
+        });
+        expect(aliasedDriverMismatch.isError).toBe(true);
+        expect(JSON.stringify(aliasedDriverMismatch.content)).toContain("invalid_request");
+
+        const aliasedNoModel = yield* a.call("delegate_task", {
+          task: "Built-in codex aliased to OpenAI without explicit model.",
+          target: {
+            environmentId: box.environmentId,
+            projectId: boxProject,
+            providerInstanceId: instanceId,
+          },
+          clientRequestId: "remote-openai-alias-no-model",
+        });
+        expect(aliasedNoModel.isError).toBe(true);
+        expect(JSON.stringify(aliasedNoModel.content)).toContain("target_required");
+
+        // Zero child launches across all refusals.
+        expect(calls).toEqual([]);
+        expect(yield* Ref.get(launchCount)).toBe(0);
+
+        // 5) Explicit matching named OpenAI target succeeds and replay does not double-launch.
+        const explicitRequest = {
+          role: "implementation" as const,
+          task: "Explicit named OpenAI target.",
+          target: {
+            environmentId: box.environmentId,
+            projectId: boxProject,
+            providerInstanceId: boxOpenAiB.instanceId,
+            model: "gpt-6.2-mini",
+          },
+          clientRequestId: "remote-openai-explicit-b",
+        };
+        const explicitLaunch = yield* a.call("delegate_task", explicitRequest);
+        expect(explicitLaunch.isError, JSON.stringify(explicitLaunch.content)).toBe(false);
+        expect(yield* Ref.get(launchCount)).toBe(1);
+        expect((yield* Ref.get(thread.launchedWith))?.modelSelection).toEqual({
+          instanceId: boxOpenAiB.instanceId,
+          model: "gpt-6.2-mini",
+        });
+        const replayed = yield* a.call("delegate_task", explicitRequest);
+        expect(replayed.isError, JSON.stringify(replayed.content)).toBe(false);
+        expect(replayed.structuredContent).toEqual(explicitLaunch.structuredContent);
+        expect(yield* Ref.get(launchCount)).toBe(1);
+
+        // 6) Non-OpenAI driver-only routing (claudeAgent) continues to work unchanged.
+        const nonOpenAi = yield* a.call("delegate_task", {
+          task: "Non-OpenAI driver-only check.",
+          target: {
+            environmentId: box.environmentId,
+            projectId: boxProject,
+            driverKind: "claudeAgent",
+            model: "claude-sonnet-4-6",
+          },
+          clientRequestId: "remote-non-openai-claude",
+        });
+        expect(nonOpenAi.isError, JSON.stringify(nonOpenAi.content)).toBe(false);
+        expect(yield* Ref.get(launchCount)).toBe(2);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "enforces local inherited OpenAI metadata when providerThreads is absent and checks remote built-in ID aliases to OpenAI",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const openAiDriver = ProviderDriverKind.make("openai");
+        const localOnlyOpenAiId = ProviderInstanceId.make("openai-local-only");
+        // Destination aliases built-in "codex" to a disabled native OpenAI instance and omits openai-local-only.
+        const boxCodexDisabledOpenAi: ServerProvider = {
+          ...boxClaude,
+          instanceId,
+          driver: openAiDriver,
+          enabled: false,
+          status: "disabled",
+          models: [{ slug: "gpt-5.4", name: "GPT-5.4", isCustom: false, capabilities: null }],
+        };
+        const thread = yield* makeBoxThread;
+        const launchCount = yield* Ref.make(0);
+        yield* Ref.set(
+          thread.afterLaunch,
+          Ref.update(launchCount, (count) => count + 1),
+        );
+        const peer = yield* serveBox(thread, Effect.void, [boxClaude, boxCodexDisabledOpenAi]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const { calls, fetch } = captureLaunchCalls(yield* FetchHttpClient.Fetch);
+        const a = yield* makeLaptop(database, offers).pipe(
+          Effect.provideService(FetchHttpClient.Fetch, fetch),
+        );
+        yield* a.settings.updateSettings({
+          providerInstances: {
+            [localOnlyOpenAiId]: { driver: openAiDriver, enabled: true, config: {} },
+          },
+        });
+        yield* linkTo(a.links, peer, "full-access");
+        // Parent uses openai-local-only with no providerThreads row (missing inherited driver metadata).
+        yield* seedParent(
+          a,
+          { instanceId: localOnlyOpenAiId, model: "gpt-6.2-sol" },
+          { omitProviderThread: true },
+        );
+        const localOpenAiScope: McpInvocationContext.McpInvocationScope = {
+          ...parentScope,
+          thread: {
+            ...parentScope.thread!,
+            providerInstanceId: localOnlyOpenAiId,
+          },
+        };
+
+        // 1) Missing providerThreads metadata must still detect local OpenAI from ServerSettings and refuse implicit inheritance.
+        const missingMetaInherited = yield* a.call(
+          "delegate_task",
+          {
+            task: "Implicit inheritance from local-only OpenAI parent.",
+            target: {
+              environmentId: box.environmentId,
+              projectId: boxProject,
+            },
+            clientRequestId: "remote-openai-missing-inherited-meta",
+          },
+          localOpenAiScope,
+        );
+        expect(missingMetaInherited.isError).toBe(true);
+        expect(JSON.stringify(missingMetaInherited.content)).toContain("invalid_request");
+
+        // 2) Built-in ID "codex" aliased to disabled OpenAI on destination must not bypass capability check even with explicit model.
+        const disabledAlias = yield* a.call(
+          "delegate_task",
+          {
+            task: "Built-in codex aliased to disabled OpenAI.",
+            target: {
+              environmentId: box.environmentId,
+              projectId: boxProject,
+              providerInstanceId: instanceId,
+              model: "gpt-5.4",
+            },
+            clientRequestId: "remote-openai-builtin-alias-disabled",
+          },
+          localOpenAiScope,
+        );
+        expect(disabledAlias.isError).toBe(true);
+        expect(JSON.stringify(disabledAlias.content)).toContain("provider_unavailable");
+
+        expect(calls).toEqual([]);
+        expect(yield* Ref.get(launchCount)).toBe(0);
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

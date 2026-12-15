@@ -2,6 +2,7 @@ import { assert, it, vi } from "@effect/vitest";
 import {
   MessageId,
   NodeId,
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
@@ -22,6 +23,7 @@ import * as EffectWorker from "./EffectWorker.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
+import * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -1683,3 +1685,693 @@ it.effect("leaves delegated tasks to their own child threads after process loss"
     assert.deepEqual(noted, [`subagent ${nativeSubagentId}`]);
   }).pipe(Effect.provide(layer));
 });
+
+it.effect(
+  "rewinds a running run whose only providerTurn is marked unsent while preserving accepted runs",
+  () => {
+    const threadId = ThreadId.make("thread_recovery_unsent_oc2");
+    const ocDriver = ProviderDriverKind.make("opencode");
+    const ocInstanceId = ProviderInstanceId.make("opencode");
+    const providerThreadId = ProviderThreadId.make("provider-thread:recovery-unsent");
+    const acceptedRunId = RunId.make("run:recovery-accepted");
+    const unsentRunId = RunId.make("run:recovery-unsent");
+    const unsentAttemptId = RunAttemptId.make("attempt:recovery-unsent");
+    const unsentMessageId = MessageId.make("msg:recovery-unsent");
+    const unsentTurn = ProviderAdapter.markPromptUnsent({
+      id: ProviderTurnId.make("turn:recovery-unsent"),
+      providerThreadId,
+      nodeId: NodeId.make("node:recovery-unsent"),
+      runAttemptId: unsentAttemptId,
+      nativeTurnRef: {
+        driver: ocDriver,
+        nativeId: `msg_ec_turn_ses_rec:${unsentAttemptId}`,
+        strength: "weak" as const,
+      },
+      ordinal: 2,
+      status: "failed" as const,
+    });
+    let committedInput: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | null =
+      null;
+    const now = DateTime.makeUnsafe("2026-04-01T12:00:00.000Z");
+    const projection = {
+      thread: { id: threadId, providerInstanceId: ocInstanceId },
+      runtimeRequests: [],
+      providerSessions: [],
+      providerThreads: [
+        {
+          id: providerThreadId,
+          driver: ocDriver,
+          providerInstanceId: ocInstanceId,
+          ownerNodeId: null,
+          status: "idle",
+          pendingBackgroundTasks: [],
+        },
+      ],
+      providerTurns: [unsentTurn],
+      runs: [
+        {
+          id: acceptedRunId,
+          ordinal: 1,
+          status: "completed",
+          providerThreadId,
+          providerInstanceId: ocInstanceId,
+        },
+        {
+          id: unsentRunId,
+          ordinal: 2,
+          status: "running",
+          startedAt: now,
+          activeAttemptId: unsentAttemptId,
+          userMessageId: unsentMessageId,
+          rootNodeId: NodeId.make("node:recovery-unsent"),
+          providerThreadId,
+          providerInstanceId: ocInstanceId,
+        },
+      ],
+      attempts: [],
+      nodes: [
+        {
+          id: NodeId.make("node:recovery-unsent"),
+          runId: unsentRunId,
+          status: "running",
+          kind: "root_turn",
+        },
+      ],
+      subagents: [],
+      messages: [],
+      turnItems: [],
+    } as unknown as OrchestrationV2ThreadProjection;
+    const layer = ProviderRuntimeRecovery.layer.pipe(
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getRecoveryThreadIds: () => Effect.succeed([threadId]),
+            getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+            getThreadRecords: () =>
+              Effect.succeed({ providerTurns: [unsentTurn], turnItems: [] } as never),
+            getMessagesById: () =>
+              Effect.succeed(
+                new Map([
+                  [
+                    unsentMessageId,
+                    {
+                      id: unsentMessageId,
+                      threadId,
+                      runId: unsentRunId,
+                      nodeId: NodeId.make("node:recovery-unsent"),
+                      role: "user",
+                      text: "Retry me after restart",
+                      attachments: [],
+                      streaming: false,
+                      createdBy: "user",
+                      creationSource: "web",
+                      createdAt: now,
+                      updatedAt: now,
+                    },
+                  ],
+                ]) as never,
+              ),
+          }),
+          Layer.mock(EventSink.EventSinkV2)({
+            commitCommand: (input) => {
+              committedInput = input;
+              return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
+            },
+          }),
+          IdAllocator.layer,
+          Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
+            runRecoveryOnce: Effect.succeed(false),
+          }),
+          Layer.mock(EffectOutbox.EffectOutboxV2)({
+            listByCommandId: () => Effect.succeed([]),
+            reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
+          }),
+        ),
+      ),
+    );
+
+    return Effect.gen(function* () {
+      yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
+      const events = committedInput?.events ?? [];
+      const requeuedRun = events.find(
+        (event) => event.type === "run.updated" && event.payload.id === unsentRunId,
+      );
+      assert.isDefined(requeuedRun);
+      if (requeuedRun?.type === "run.updated") {
+        assert.equal(requeuedRun.payload.status, "queued");
+      }
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect.each([
+  ["ordinary_refused", true, false, "user", "Retry replacement B", "interrupted"],
+  ["explicit_stop", true, true, "user", "Retry replacement B", "cancelled"],
+  ["missing_unsent_marker", false, false, "user", "Retry replacement B", "cancelled"],
+  ["maintenance_command", true, false, "user", "/compact", "cancelled"],
+  ["agent_notification", true, false, "agent", "System notice", "cancelled"],
+] as const)(
+  "mixed steering recovery after crash before turn.terminal classifies %s as %s",
+  ([label, markUnsent, hasStopRequest, createdBy, replacementText, expectedStatus]) => {
+    const now = DateTime.makeUnsafe("2026-04-01T12:00:00.000Z");
+    const threadId = ThreadId.make(`thread:mixed-steer-rec:${label}`);
+    const runId = RunId.make(`run:mixed-steer-rec:${label}`);
+    const providerThreadId = ProviderThreadId.make(`pt:mixed-steer-rec:${label}`);
+    const ocInstanceId = ProviderInstanceId.make("opencode");
+    const attempt1Id = RunAttemptId.make(`attempt1:mixed-steer-rec:${label}`);
+    const attempt2Id = RunAttemptId.make(`attempt2:mixed-steer-rec:${label}`);
+    const root1Id = NodeId.make(`node1:mixed-steer-rec:${label}`);
+    const root2Id = NodeId.make(`node2:mixed-steer-rec:${label}`);
+    const msg2Id = MessageId.make(`msg2:mixed-steer-rec:${label}`);
+
+    const acceptedTurn1 = {
+      id: ProviderTurnId.make(`pturn1:${label}`),
+      providerThreadId,
+      nodeId: root1Id,
+      runAttemptId: attempt1Id,
+      nativeTurnRef: {
+        driver: ProviderDriverKind.make("opencode"),
+        nativeId: `native-turn1:${label}`,
+        strength: "strong" as const,
+      },
+      ordinal: 1,
+      status: "interrupted" as const,
+      startedAt: now,
+      completedAt: now,
+    };
+    const rawTurn2 = {
+      id: ProviderTurnId.make(`pturn2:${label}`),
+      providerThreadId,
+      nodeId: root2Id,
+      runAttemptId: attempt2Id,
+      nativeTurnRef: {
+        driver: ProviderDriverKind.make("opencode"),
+        nativeId: `msg_ec_turn_${label}:${attempt2Id}`,
+        strength: "weak" as const,
+      },
+      ordinal: 2,
+      status: "failed" as const,
+      startedAt: now,
+      completedAt: now,
+    };
+    const turn2 = markUnsent ? ProviderAdapter.markPromptUnsent(rawTurn2) : rawTurn2;
+
+    let committedInput: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | null =
+      null;
+    const projection = {
+      thread: {
+        id: threadId,
+        projectId: ProjectId.make("project:mixed-steer-rec"),
+        lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+        forkedFrom: null,
+      },
+      runtimeRequests: [],
+      providerSessions: [],
+      providerThreads: [],
+      providerTurns: [],
+      runs: [
+        {
+          id: runId,
+          ordinal: 1,
+          status: "running",
+          startedAt: now,
+          activeAttemptId: attempt2Id,
+          userMessageId: msg2Id,
+          rootNodeId: root2Id,
+          providerThreadId,
+          providerInstanceId: ocInstanceId,
+        },
+      ],
+      attempts: [
+        {
+          id: attempt1Id,
+          runId,
+          attemptOrdinal: 1,
+          rootNodeId: root1Id,
+          reason: "initial",
+          status: "interrupted",
+        },
+        {
+          id: attempt2Id,
+          runId,
+          attemptOrdinal: 2,
+          rootNodeId: root2Id,
+          reason: "steering_restart",
+          status: "running",
+        },
+      ],
+      nodes: [
+        { id: root1Id, runId, status: "interrupted", kind: "root_turn" },
+        { id: root2Id, runId, status: "running", kind: "root_turn" },
+      ],
+      subagents: [],
+      messages: [],
+      turnItems: [],
+    } as unknown as OrchestrationV2ThreadProjection;
+
+    const layer = ProviderRuntimeRecovery.layer.pipe(
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getRecoveryThreadIds: () => Effect.succeed([threadId]),
+            getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+            getThreadRecords: (_tid, fields, filter) => {
+              const fieldNames: ReadonlyArray<string> = fields;
+              return Effect.succeed({
+                providerTurns: fieldNames.includes("providerTurns") ? [acceptedTurn1, turn2] : [],
+                turnItems:
+                  fieldNames.includes("turnItems") &&
+                  hasStopRequest &&
+                  filter?.turnItemTypes?.includes("run_interrupt_request")
+                    ? [{ id: "stop-item", runId, type: "run_interrupt_request" }]
+                    : [],
+                subagents: [],
+              } as never);
+            },
+            getMessagesById: () =>
+              Effect.succeed(
+                new Map([
+                  [
+                    msg2Id,
+                    {
+                      id: msg2Id,
+                      threadId,
+                      runId,
+                      nodeId: root2Id,
+                      role: "user",
+                      text: replacementText,
+                      attachments: [],
+                      streaming: false,
+                      createdBy,
+                      creationSource: "web",
+                      createdAt: now,
+                      updatedAt: now,
+                    },
+                  ],
+                ]) as never,
+              ),
+          }),
+          Layer.mock(EventSink.EventSinkV2)({
+            commitCommand: (input) => {
+              committedInput = input;
+              return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
+            },
+          }),
+          IdAllocator.layer,
+          Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
+            runRecoveryOnce: Effect.succeed(false),
+          }),
+          Layer.mock(EffectOutbox.EffectOutboxV2)({
+            listByCommandId: () => Effect.succeed([]),
+            reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
+          }),
+        ),
+      ),
+    );
+
+    return Effect.gen(function* () {
+      yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
+      const events = committedInput?.events ?? [];
+      const runEv = events.find((e) => e.type === "run.updated" && e.payload.id === runId);
+      assert.isDefined(runEv);
+      if (runEv?.type === "run.updated") {
+        assert.equal(runEv.payload.status, expectedStatus);
+        assert.equal(runEv.payload.startedAt, now);
+      }
+      const attemptEv = events.find(
+        (e) => e.type === "run-attempt.updated" && e.payload.id === attempt2Id,
+      );
+      assert.isDefined(attemptEv);
+      if (attemptEv?.type === "run-attempt.updated") {
+        assert.equal(attemptEv.payload.status, expectedStatus);
+      }
+      const nodeEv = events.find((e) => e.type === "node.updated" && e.payload.id === root2Id);
+      assert.isDefined(nodeEv);
+      if (nodeEv?.type === "node.updated") {
+        assert.equal(nodeEv.payload.status, expectedStatus);
+      }
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect.each([
+  [
+    "pending_untouched_ordinary",
+    "starting",
+    "pending",
+    null,
+    null,
+    "pending",
+    null,
+    null,
+    false,
+    false,
+    false,
+    "user",
+    "Retry pending replacement B",
+    "interrupted",
+  ],
+  [
+    "pending_untouched_explicit_stop",
+    "starting",
+    "pending",
+    null,
+    null,
+    "pending",
+    null,
+    null,
+    false,
+    false,
+    true,
+    "user",
+    "Retry pending replacement B",
+    "cancelled",
+  ],
+  [
+    "pending_untouched_maintenance_command",
+    "starting",
+    "pending",
+    null,
+    null,
+    "pending",
+    null,
+    null,
+    false,
+    false,
+    false,
+    "user",
+    "/compact",
+    "cancelled",
+  ],
+  [
+    "pending_untouched_agent_notification",
+    "starting",
+    "pending",
+    null,
+    null,
+    "pending",
+    null,
+    null,
+    false,
+    false,
+    false,
+    "agent",
+    "System notice",
+    "cancelled",
+  ],
+  [
+    "running_attempt_without_turn",
+    "running",
+    "running",
+    "started",
+    null,
+    "running",
+    "started",
+    null,
+    false,
+    false,
+    false,
+    "user",
+    "Uncertain start B",
+    "cancelled",
+  ],
+  [
+    "pending_with_unmarked_historical_turn",
+    "starting",
+    "pending",
+    null,
+    null,
+    "pending",
+    null,
+    null,
+    true,
+    false,
+    false,
+    "user",
+    "Ambiguous turn B",
+    "cancelled",
+  ],
+  [
+    "pending_with_root_mismatch",
+    "starting",
+    "pending",
+    null,
+    null,
+    "pending",
+    null,
+    null,
+    false,
+    true,
+    false,
+    "user",
+    "Mismatched root B",
+    "cancelled",
+  ],
+] as const)(
+  "untouched pending steering_restart recovery classifies %s as %s",
+  ([
+    label,
+    runStatus,
+    attemptStatus,
+    attemptStartedFlag,
+    attemptTurnId,
+    rootStatus,
+    rootStartedFlag,
+    rootTurnId,
+    hasUnmarkedTurn2,
+    mismatchRoot,
+    hasStopRequest,
+    createdBy,
+    replacementText,
+    expectedStatus,
+  ]) => {
+    const now = DateTime.makeUnsafe("2026-04-01T12:00:00.000Z");
+    const threadId = ThreadId.make(`thread:pending-steer-rec:${label}`);
+    const runId = RunId.make(`run:pending-steer-rec:${label}`);
+    const providerThreadId = ProviderThreadId.make(`pt:pending-steer-rec:${label}`);
+    const ocInstanceId = ProviderInstanceId.make("opencode");
+    const attempt1Id = RunAttemptId.make(`attempt1:pending-steer-rec:${label}`);
+    const attempt2Id = RunAttemptId.make(`attempt2:pending-steer-rec:${label}`);
+    const root1Id = NodeId.make(`node1:pending-steer-rec:${label}`);
+    const root2Id = NodeId.make(`node2:pending-steer-rec:${label}`);
+    const mismatchRootId = NodeId.make(`node-other:pending-steer-rec:${label}`);
+    const msg2Id = MessageId.make(`msg2:pending-steer-rec:${label}`);
+
+    const acceptedTurn1 = {
+      id: ProviderTurnId.make(`pturn1:pending:${label}`),
+      providerThreadId,
+      nodeId: root1Id,
+      runAttemptId: attempt1Id,
+      nativeTurnRef: {
+        driver: ProviderDriverKind.make("opencode"),
+        nativeId: `native-turn1:pending:${label}`,
+        strength: "strong" as const,
+      },
+      ordinal: 1,
+      status: "running" as const,
+      startedAt: now,
+      completedAt: null,
+    };
+    const unmarkedTurn2 = {
+      id: ProviderTurnId.make(`pturn2:pending:${label}`),
+      providerThreadId,
+      nodeId: root2Id,
+      runAttemptId: attempt2Id,
+      nativeTurnRef: {
+        driver: ProviderDriverKind.make("opencode"),
+        nativeId: `msg_ec_turn_pending_${label}:${attempt2Id}`,
+        strength: "weak" as const,
+      },
+      ordinal: 2,
+      status: "failed" as const,
+      startedAt: now,
+      completedAt: now,
+    };
+
+    let committedInput: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | null =
+      null;
+    const shutdownEffects: Array<unknown> = [];
+    const projection = {
+      thread: {
+        id: threadId,
+        projectId: ProjectId.make("project:pending-steer-rec"),
+        lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+        forkedFrom: null,
+        archivedAt: null,
+        deletedAt: null,
+        settledOverride: null,
+        snoozedUntil: null,
+      },
+      runtimeRequests: [],
+      providerSessions: [],
+      providerThreads: [],
+      providerTurns: [acceptedTurn1],
+      runs: [
+        {
+          id: runId,
+          ordinal: 1,
+          status: runStatus,
+          startedAt: now,
+          completedAt: null,
+          activeAttemptId: attempt2Id,
+          userMessageId: msg2Id,
+          rootNodeId: root2Id,
+          providerThreadId,
+          providerInstanceId: ocInstanceId,
+        },
+      ],
+      attempts: [
+        {
+          id: attempt1Id,
+          runId,
+          attemptOrdinal: 1,
+          rootNodeId: root1Id,
+          reason: "initial",
+          status: "superseded",
+          startedAt: now,
+          completedAt: now,
+          providerTurnId: acceptedTurn1.id,
+        },
+        {
+          id: attempt2Id,
+          runId,
+          attemptOrdinal: 2,
+          rootNodeId: mismatchRoot ? mismatchRootId : root2Id,
+          reason: "steering_restart",
+          status: attemptStatus,
+          startedAt: attemptStartedFlag === null ? null : now,
+          completedAt: null,
+          providerTurnId: attemptTurnId,
+        },
+      ],
+      nodes: [
+        {
+          id: root1Id,
+          runId,
+          status: "interrupted",
+          kind: "root_turn",
+          startedAt: now,
+          providerTurnId: acceptedTurn1.id,
+        },
+        {
+          id: root2Id,
+          runId,
+          status: rootStatus,
+          kind: "root_turn",
+          startedAt: rootStartedFlag === null ? null : now,
+          providerTurnId: rootTurnId,
+        },
+      ],
+      subagents: [],
+      messages: [],
+      turnItems: [],
+    } as unknown as OrchestrationV2ThreadProjection;
+
+    const layer = ProviderRuntimeRecovery.layer.pipe(
+      Layer.provide(
+        ServerSettings.layerTest({
+          continueThreadsAfterServerUpdate: true,
+        }),
+      ),
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getRecoveryThreadIds: () => Effect.succeed([threadId]),
+            getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+            getThreadRecords: (_tid, fields, filter) => {
+              const fieldNames: ReadonlyArray<string> = fields;
+              return Effect.succeed({
+                providerTurns: fieldNames.includes("providerTurns")
+                  ? hasUnmarkedTurn2
+                    ? [acceptedTurn1, unmarkedTurn2]
+                    : [acceptedTurn1]
+                  : [],
+                turnItems:
+                  fieldNames.includes("turnItems") &&
+                  hasStopRequest &&
+                  filter?.turnItemTypes?.includes("run_interrupt_request")
+                    ? [{ id: "stop-item", runId, nodeId: root2Id, type: "run_interrupt_request" }]
+                    : [],
+                subagents: [],
+              } as never);
+            },
+            getMessagesById: () =>
+              Effect.succeed(
+                new Map([
+                  [
+                    msg2Id,
+                    {
+                      id: msg2Id,
+                      threadId,
+                      runId,
+                      nodeId: root2Id,
+                      role: "user",
+                      text: replacementText,
+                      attachments: [],
+                      streaming: false,
+                      createdBy,
+                      creationSource: "web",
+                      createdAt: now,
+                      updatedAt: now,
+                    },
+                  ],
+                ]) as never,
+              ),
+          }),
+          Layer.mock(EventSink.EventSinkV2)({
+            commitCommand: (input) => {
+              committedInput = input;
+              return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
+            },
+            writeWithEffects: (input) => {
+              shutdownEffects.push(...input.effects);
+              return Effect.succeed(undefined as never);
+            },
+          }),
+          IdAllocator.layer,
+          Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
+            runRecoveryOnce: Effect.succeed(false),
+          }),
+          Layer.mock(EffectOutbox.EffectOutboxV2)({
+            listByCommandId: () => Effect.succeed([]),
+            reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
+          }),
+        ),
+      ),
+    );
+
+    return Effect.gen(function* () {
+      const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+      if (label === "pending_untouched_ordinary") {
+        yield* recovery.prepareForShutdown;
+        assert.deepEqual(shutdownEffects, []);
+      }
+      yield* recovery.reconcile("startup");
+      const events = committedInput?.events ?? [];
+      const runEv = events.find((e) => e.type === "run.updated" && e.payload.id === runId);
+      assert.isDefined(runEv);
+      if (runEv?.type === "run.updated") {
+        assert.equal(runEv.payload.status, expectedStatus);
+        assert.equal(runEv.payload.startedAt, now);
+      }
+      const attempt1Ev = events.find(
+        (e) => e.type === "run-attempt.updated" && e.payload.id === attempt1Id,
+      );
+      assert.isUndefined(attempt1Ev);
+      const attempt2Ev = events.find(
+        (e) => e.type === "run-attempt.updated" && e.payload.id === attempt2Id,
+      );
+      assert.isDefined(attempt2Ev);
+      if (attempt2Ev?.type === "run-attempt.updated") {
+        assert.equal(attempt2Ev.payload.status, expectedStatus);
+      }
+      const nodeEv = events.find((e) => e.type === "node.updated" && e.payload.id === root2Id);
+      assert.isDefined(nodeEv);
+      if (nodeEv?.type === "node.updated") {
+        assert.equal(nodeEv.payload.status, expectedStatus);
+      }
+    }).pipe(Effect.provide(layer));
+  },
+);

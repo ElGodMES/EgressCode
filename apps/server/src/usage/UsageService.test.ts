@@ -45,6 +45,12 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as CodexUsageHistory from "./CodexUsageHistory.ts";
 import * as DevinOrchestrationUsage from "./DevinOrchestrationUsage.ts";
+import * as OpenAIAccounting from "./OpenAIAccounting.ts";
+import {
+  getOpenAIModelProfile,
+  normalizeOpenAIUsageTokens,
+  OpenAIAccounting as OpenAIAccountingTag,
+} from "@egresscode/provider-openai/server";
 import * as CursorAccountReader from "@egresscode/provider-cursor/server/CursorAccountReader";
 import * as CursorUsageAccounts from "@egresscode/provider-cursor/server/CursorUsageAccounts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -204,6 +210,7 @@ const layerService = (input: {
     Layer.provideMerge(ProviderHostLive.layer),
     Layer.provideMerge(CodexUsageHistory.layer.pipe(Layer.provideMerge(Sqlite.layerMemory))),
     Layer.provideMerge(DevinOrchestrationUsage.layer.pipe(Layer.provideMerge(Sqlite.layerMemory))),
+    Layer.provideMerge(OpenAIAccounting.layer.pipe(Layer.provideMerge(Sqlite.layerMemory))),
     Layer.provideMerge(Layer.mock(BackgroundPolicy.BackgroundPolicy)({})),
     Layer.provideMerge(
       Layer.mock(ServerSecretStore.ServerSecretStore)({
@@ -5231,6 +5238,107 @@ describe("UsageService", () => {
               home,
               settings,
               ratesDocument: COPY_RATES,
+            }),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
+    "scans settled native OpenAI accounting rows once as modelPriced with exact local category costs",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-08-01T12:00:00.000Z"));
+        const { home, settings } = yield* setup;
+        yield* Effect.gen(function* () {
+          const accounting = yield* OpenAIAccountingTag;
+          const astraProfile = getOpenAIModelProfile("gpt-6.3-astra")!;
+
+          // Settled row: exact Astra reference vector (129,600 micro-USD = $0.1296).
+          const settledRes = yield* accounting.reserve({
+            requestId: "openai:usage-test-thread:att-1:step:0",
+            instanceId: ProviderInstanceId.make("openai"),
+            modelId: astraProfile.id,
+            countedInputTokens: 12_000,
+            requestedMaxOutputTokens: 250,
+            worstCaseCacheWriteTtl: "12h",
+            attribution: {
+              ecProjectId: "proj-usage",
+              threadId: "usage-test-thread",
+              agentId: "agent-1",
+            },
+          });
+          yield* accounting.settle(settledRes.requestId, {
+            kind: "settled",
+            responseId: "resp_usage_scan_1",
+            usage: normalizeOpenAIUsageTokens({
+              inputTokens: 12_000,
+              cachedInputTokens: 4_000,
+              cacheWriteTokens: 7_000,
+              cacheWrite30mTokens: 3_000,
+              cacheWrite12hTokens: 4_000,
+              outputTokens: 250,
+              reasoningTokens: 180,
+            })!,
+            settledAtMs: Date.parse("2026-08-01T12:00:05.000Z"),
+          });
+
+          // Unresolved hold must NOT appear in settled usage scan.
+          const heldRes = yield* accounting.reserve({
+            requestId: "openai:usage-test-thread:att-1:step:1",
+            instanceId: ProviderInstanceId.make("openai"),
+            modelId: astraProfile.id,
+            countedInputTokens: 1_000,
+            requestedMaxOutputTokens: 100,
+            worstCaseCacheWriteTtl: "30m",
+          });
+          yield* accounting.settle(heldRes.requestId, {
+            kind: "unresolved_hold",
+            reason: "missing_usage",
+          });
+
+          const service = yield* UsageService.make;
+          const summary = yield* service.readSummary(WINDOW);
+
+          const openAiBuckets = summary.buckets.filter((bucket) => bucket.provider === "openai");
+          assert.strictEqual(openAiBuckets.length, 1);
+          const bucket = openAiBuckets[0]!;
+          assert.strictEqual(bucket.model, "gpt-6.3-astra");
+          assert.strictEqual(bucket.costSource, "modelPriced");
+          assert.strictEqual(bucket.records, 1);
+          assert.strictEqual(bucket.unpricedRecords, 0);
+          assert.strictEqual(bucket.sessions, 1);
+          assert.deepStrictEqual(bucket.totals, {
+            uncachedInputTokens: 1_000,
+            cachedInputTokens: 4_000,
+            cacheCreationTokens: 7_000,
+            outputTokens: 250,
+            reasoningTokens: 180,
+          });
+          assert.closeTo(bucket.costUsd, 0.1296, 1e-6);
+          assert.deepStrictEqual(bucket.categoryCostUsd, {
+            input: 0.008,
+            cacheRead: 0.0016,
+            cacheWrite: 0.11,
+            output: 0.01,
+          });
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerService({
+              prefix: "usage-service-openai-accounting",
+              home,
+              settings: {
+                ...settings,
+                openaiApiBudget: {
+                  monthlySpendLimitMicroUsd: 5_000_000,
+                  billingPeriodAnchorDay: 1,
+                  maxConcurrentRequests: 2,
+                  maxOutputTokens: 1_024,
+                },
+              },
+              // Empty LiteLLM table proves OpenAI local estimates price cleanly without remote rates.
+              ratesDocument: {},
             }),
           ),
         );

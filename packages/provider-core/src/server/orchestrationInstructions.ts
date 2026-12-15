@@ -45,27 +45,15 @@ const workspaceExplorationBullet = (resolvedTeamLead: boolean, delegatedRole?: s
     : `- Workspace exploration: route read-only codebase surveys to a leaf Inspector via \`delegate_task\` with \`role:"inspector"\` (one active per thread; \`mode:"wait"\` when you need the brief). Workers and the orchestrator may delegate; the Inspector child is read-only and cannot delegate further. For a quick slice yourself, use \`ec_ws_map\`/\`ec_ws_search\`/\`ec_ws_symbols\`/\`ec_ws_read\`/\`ec_ws_recent\`. Do not pull whole files into context, open an LSP, or write through those tools. One \`ec_ws_map\` discovers \`roots\`; pass \`root\` for another folder; \`ec_lesson_read\` once per root; call \`ec_build_hint\` with the files the build reads or writes, and wait only when a hint reports a live thread on one of them.`;
 };
 
-/** Delegated roles whose trimmed MCP surface drops top-level-only tools. */
-const EC_CODE_ACP_SUBAGENT_ROLES: ReadonlySet<string> = new Set([
-  "inspector",
-  "planner",
-  "coder",
-  "implementation",
-  "reviewer",
-  "review",
-  "architect",
-  "design",
-  "designer",
-  "research",
-  "researcher",
-  "implementer",
-  "debugger",
-  "security-reviewer",
-  "test",
-  "test-engineer",
-  "performance-specialist",
-  "integration-specialist",
-]);
+function normalizeDelegatedChildRole(delegatedRole: string | undefined): string | undefined {
+  const normalized = delegatedRole?.trim().toLowerCase();
+  return normalized !== undefined && normalized.length > 0 ? normalized : undefined;
+}
+
+function isDelegatedChildRole(delegatedRole: string | undefined): boolean {
+  const normalized = normalizeDelegatedChildRole(delegatedRole);
+  return normalized !== undefined && normalized !== "orchestrator";
+}
 
 const INDEPENDENT_REVIEWER_ROLES: ReadonlySet<string> = new Set([
   "reviewer",
@@ -210,6 +198,56 @@ const delegatedSections = (
   return [lines.join("\n"), ...(reviewer || observer || planner ? [] : [visualsSection(true)])];
 };
 
+const SOLO_DIRECT_PLAN_SENTENCE = "Keep simple questions direct and keep Plan mode read-only.";
+
+const soloWorkflowBullets = (options: {
+  readonly mode: "native" | "augmented" | "hybrid";
+  readonly checklist: boolean;
+  readonly scratchpad: boolean;
+  readonly review: boolean;
+}): ReadonlyArray<string> => {
+  const native = options.mode === "native";
+  const readBullet = native
+    ? "- Reuse preloaded context, use bounded `ec_ws_search`/`ec_ws_read`, call `ec_build_hint` before builds, and `ec_lesson_*` for SIM memory."
+    : `- Reuse preloaded workspace and thread context, keep reads bounded with \`ec_ws_map\`, \`ec_ws_search\`, \`ec_ws_symbols\`, \`ec_ws_read\`, and \`ec_ws_recent\`, and call \`ec_build_hint\` before builds. ${options.mode === "hybrid" ? "Stay single-agent until escalated without spawning subagents or child agents." : "Do not spawn subagents or child agents."}`;
+  const trackingBullets = native
+    ? options.checklist || options.scratchpad
+      ? [
+          `- For substantial work, track state with ${[
+            ...(options.checklist ? ["`ec_checklist` (one `in_progress` at a time)"] : []),
+            ...(options.scratchpad ? ['`ec_scratchpad` (`action:"append"`)'] : []),
+          ].join(" and ")}.`,
+        ]
+      : []
+    : [
+        ...(options.scratchpad ? [scratchpadBullet(options.checklist)] : []),
+        ...(options.checklist
+          ? [
+              "- For substantial authorized work, plan ordered milestones in `ec_checklist` (one `in_progress` at a time, with files, full `baseSha`, acceptance criteria, and `verifyCmd`), implement changes directly, and complete items only after current verification evidence is recorded.",
+            ]
+          : [
+              "- For substantial authorized work, implement changes directly in ordered steps without delegating.",
+            ]),
+      ];
+  const verifyTools = options.checklist
+    ? "Use `ec_verify` (required `mode`, optional `files`, never accepts `checklistItemId`) for focused checks and full `ec_verify_diff` with `checklistItemId` omitting `paths` and `scopedOnly` for pinned completion."
+    : "Use `ec_verify` (required `mode`, optional `files`) for focused checks and full `ec_verify_diff` for checkout checks.";
+  const reviewEvidence = options.review
+    ? " Validate every acceptance criterion with concrete command, test, or diff evidence before finishing."
+    : "";
+  const selfReviewClaim = native
+    ? "Label as self-review and never claim independent review."
+    : "Report current evidence and remaining gaps, label as self-review, and never claim or record independent review.";
+  const verifyLead = native
+    ? "For substantial edits, inspect `ec_diff`, self-review, fix findings, and recheck."
+    : "Inspect `ec_diff`, self-review against acceptance criteria, repair findings, and rerun checks.";
+  return [
+    readBullet,
+    ...trackingBullets,
+    `- ${verifyLead} ${verifyTools}${reviewEvidence} ${selfReviewClaim}`,
+  ];
+};
+
 // Codex limits each instruction section to 4,000 bytes.
 export const ecCodeOrchestrationSections = (
   rosterResolved: boolean,
@@ -218,16 +256,13 @@ export const ecCodeOrchestrationSections = (
 ): ReadonlyArray<string> => {
   const mode = adaptive.resolvedExecutionMode;
   const caps = new Set<AdaptiveCapability>(adaptive.activatedCapabilities ?? []);
-  const normalizedDelegatedRole = delegatedRole?.trim().toLowerCase();
-  const isDelegatedChildRole =
-    normalizedDelegatedRole !== undefined &&
-    normalizedDelegatedRole.length > 0 &&
-    normalizedDelegatedRole !== "orchestrator";
+  const normalizedDelegatedRole = normalizeDelegatedChildRole(delegatedRole);
+  const delegatedChild = isDelegatedChildRole(delegatedRole);
   const independentReviewer =
     adaptive.isIndependentReviewer === true ||
     (normalizedDelegatedRole !== undefined &&
       INDEPENDENT_REVIEWER_ROLES.has(normalizedDelegatedRole));
-  if (independentReviewer || isDelegatedChildRole) {
+  if (independentReviewer || delegatedChild) {
     return delegatedSections(
       normalizedDelegatedRole ?? "reviewer",
       independentReviewer,
@@ -238,11 +273,13 @@ export const ecCodeOrchestrationSections = (
   // Mode A: single-agent native execution without team delegation overhead.
   if (mode === "native") {
     const nativeBullets = [
-      "Execute this task directly in single-agent native mode (no team delegation).",
-      "- Workspace reads: prefer bounded `ec_ws_search`/`ec_ws_read` slices over dumping whole files, and call `ec_build_hint` before builds.",
-      "- Task tracking: for multi-step tasks, use `ec_checklist` to track ordered milestones and record verification evidence before completing.",
-      '- Cross-turn notes: use `ec_scratchpad` (`action:"append"`) to record verified facts, decisions, and handoff notes across turns.',
-      "- SIM memory: reuse verified lessons via `ec_lesson_*`.",
+      `Work directly without delegation or child agents. ${SOLO_DIRECT_PLAN_SENTENCE}`,
+      ...soloWorkflowBullets({
+        mode: "native",
+        checklist: adaptive.activatedCapabilities === undefined || caps.has("checklist"),
+        scratchpad: adaptive.activatedCapabilities === undefined || caps.has("scratchpad"),
+        review: false,
+      }),
       `- ${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS}`,
       ...commonUtilityBullets,
     ];
@@ -252,11 +289,13 @@ export const ecCodeOrchestrationSections = (
   // Mode B: single-agent augmented execution activating only enabled Scratchpad/Checklist/Review guidance.
   if (mode === "augmented") {
     const augmentedBullets = [
-      "Execute this task in single-agent augmented mode using only the activated Egress Code capabilities below.",
-      ...(caps.has("scratchpad") ? [scratchpadBullet(caps.has("checklist"))] : []),
-      ...(caps.has("checklist") ? [EC_CODE_CHECKLIST_BULLET] : []),
-      ...(caps.has("review") ? [EC_CODE_REVIEW_VERIFICATION_BULLET] : []),
-      "- Workspace reads: use bounded `ec_ws_map`/`ec_ws_search`/`ec_ws_symbols`/`ec_ws_read`/`ec_ws_recent` slices and `ec_build_hint` before builds.",
+      `Execute this task in single-agent augmented mode using only the activated Egress Code capabilities below. ${SOLO_DIRECT_PLAN_SENTENCE}`,
+      ...soloWorkflowBullets({
+        mode: "augmented",
+        checklist: caps.has("checklist"),
+        scratchpad: caps.has("scratchpad"),
+        review: caps.has("review"),
+      }),
       ...commonUtilityBullets,
     ];
     return [
@@ -273,11 +312,13 @@ export const ecCodeOrchestrationSections = (
     (adaptive.recommendedRoles === undefined || adaptive.recommendedRoles.length === 0);
   if (hybridLean) {
     const hybridBullets = [
-      "Execute in adaptive hybrid mode: stay lean while scope is localized, and rely on in-flight escalation if dependencies, risk, or context pressure grow.",
-      ...(caps.has("scratchpad") ? [scratchpadBullet(caps.has("checklist"))] : []),
-      ...(caps.has("checklist") ? [EC_CODE_CHECKLIST_BULLET] : []),
-      ...(caps.has("review") ? [EC_CODE_REVIEW_VERIFICATION_BULLET] : []),
-      "- Workspace reads: use bounded `ec_ws_map`/`ec_ws_search`/`ec_ws_symbols`/`ec_ws_read`/`ec_ws_recent` slices and `ec_build_hint` before builds.",
+      `Execute in adaptive hybrid mode, staying lean while scope is localized and relying on in-flight escalation if dependencies, risk, or context pressure grow. ${SOLO_DIRECT_PLAN_SENTENCE}`,
+      ...soloWorkflowBullets({
+        mode: "hybrid",
+        checklist: caps.has("checklist"),
+        scratchpad: caps.has("scratchpad"),
+        review: caps.has("review"),
+      }),
       ...commonUtilityBullets,
     ];
     return [
@@ -438,7 +479,7 @@ function acpInstructionSections(state: EcAcpInstructionState) {
   if (!state.hasEcMcp) return [mode];
 
   const subagent =
-    state.delegatedRole !== undefined && EC_CODE_ACP_SUBAGENT_ROLES.has(state.delegatedRole);
+    state.isIndependentReviewer === true || isDelegatedChildRole(state.delegatedRole);
   return [
     mode,
     ...(subagent ? [] : [EC_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()]),
@@ -446,7 +487,11 @@ function acpInstructionSections(state: EcAcpInstructionState) {
     ...ecCodeOrchestrationSections(state.rosterResolved, state.delegatedRole, state),
     ...(state.resolvedExecutionMode === "native"
       ? []
-      : [subagent ? ACP_DELEGATED_FALLBACK : EC_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS]),
+      : [
+          subagent || state.resolvedExecutionMode === "augmented"
+            ? ACP_DELEGATED_FALLBACK
+            : EC_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS,
+        ]),
   ];
 }
 

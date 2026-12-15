@@ -8,6 +8,7 @@ import { CodexDriver, type CodexDriverEnv } from "./Drivers/CodexDriver.ts";
 import { CursorDriver, type CursorDriverEnv } from "@egresscode/provider-cursor/server";
 import { FxDriver, type FxDriverEnv } from "@egresscode/provider-fx/server";
 import { GrokDriver, type GrokDriverEnv } from "@egresscode/provider-grok/server";
+import { OpenAIDriver, type OpenAIDriverEnv } from "@egresscode/provider-openai/server";
 import { OpenCodeDriver, type OpenCodeDriverEnv } from "@egresscode/provider-opencode/server";
 import { MuseDriver, type MuseDriverEnv } from "@egresscode/provider-muse/server";
 import { PiDriver, type PiDriverEnv } from "@egresscode/provider-pi/server";
@@ -26,6 +27,7 @@ export type BuiltInDriversEnv =
   | FxDriverEnv
   | GrokDriverEnv
   | KiroDriverEnv
+  | OpenAIDriverEnv
   | OpenCodeDriverEnv
   | PiDriverEnv
   | MuseDriverEnv;
@@ -36,6 +38,7 @@ export const BUILT_IN_DRIVERS: ReadonlyArray<AnyProviderDriver<BuiltInDriversEnv
   CursorDriver,
   GrokDriver,
   FxDriver,
+  OpenAIDriver,
   OpenCodeDriver,
   AntigravityDriver,
   KiroDriver,
@@ -48,6 +51,7 @@ export type BuiltInUsageReadersEnv =
   | ProviderUsageReaderEnv<typeof ClaudeDriver>
   | ProviderUsageReaderEnv<typeof CodexDriver>
   | ProviderUsageReaderEnv<typeof GrokDriver>
+  | ProviderUsageReaderEnv<typeof OpenAIDriver>
   | ProviderUsageReaderEnv<typeof OpenCodeDriver>
   | ProviderUsageReaderEnv<typeof AntigravityDriver>
   | ProviderUsageReaderEnv<typeof CursorDriver>
@@ -62,6 +66,7 @@ export const BUILT_IN_USAGE_DRIVERS: ReadonlyArray<
   ClaudeDriver,
   CodexDriver,
   GrokDriver,
+  OpenAIDriver,
   PiDriver,
   OpenCodeDriver,
   MuseDriver,

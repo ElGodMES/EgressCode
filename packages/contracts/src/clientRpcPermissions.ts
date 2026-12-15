@@ -22,7 +22,12 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.surfaceReport]: AuthOrchestrationOperateScope,
   [WS_METHODS.surfaceClear]: AuthOrchestrationOperateScope,
   [WS_METHODS.subscribeSurfaceSharing]: AuthOrchestrationReadScope,
+  [WS_METHODS.providerAuthStart]: AuthProvidersManageScope,
+  [WS_METHODS.providerAuthRespond]: AuthProvidersManageScope,
+  [WS_METHODS.providerAuthComplete]: AuthProvidersManageScope,
+  [WS_METHODS.providerAuthCancel]: AuthProvidersManageScope,
   [WS_METHODS.providerAuthRemoveMethod]: AuthProvidersManageScope,
+  [WS_METHODS.providerAuthLogout]: AuthProvidersManageScope,
   [WS_METHODS.previewClose]: AuthPreviewOperateScope,
   // Stopping a server signals its processes, as closing a terminal does.
   [WS_METHODS.previewStopLocalServer]: AuthTerminalOperateScope,

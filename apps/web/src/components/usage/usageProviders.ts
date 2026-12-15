@@ -28,6 +28,11 @@ export const PROVIDER_PRESENTATION: Record<UsageProviderKind, UsageProviderPrese
     driverKind: ProviderDriverKind.make("grok"),
   },
   cursor: { label: "Cursor", color: "#8b8b8b", driverKind: ProviderDriverKind.make("cursor") },
+  openai: {
+    label: "OpenAI API",
+    color: "#10a37f",
+    driverKind: ProviderDriverKind.make("openai"),
+  },
   opencode: {
     label: "OpenCode",
     color: "#5b9bbd",

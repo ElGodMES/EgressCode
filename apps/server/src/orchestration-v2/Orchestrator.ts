@@ -249,7 +249,11 @@ import {
   ThreadForkServiceV2,
 } from "./ThreadForkService.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
-import type * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
+import {
+  canAuthorizeNamedTeam,
+  isSlashCommandPrompt,
+} from "@egresscode/provider-core/adaptiveRouter";
+import * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
 import {
   isUsageLimitAlternateEligible,
   parseUsageLimitResetAtMs,
@@ -1246,7 +1250,7 @@ function queuedRunModelSelection(
 }
 
 function teamMessageText(text: string, prompt: string | undefined) {
-  return prompt && !/^\s*\/[^\s/]+(?:\s|$)/u.test(text)
+  return prompt && !isSlashCommandPrompt(text)
     ? { text: prompt + "\n\n" + text, teamRequestText: text }
     : { text };
 }
@@ -1794,7 +1798,10 @@ function lastDeliveredRunForProviderThread(
       isHandoffSourceRun(run) &&
       run.providerThreadId === providerThreadId &&
       (run.status === "completed" ||
-        projection.providerTurns.some((turn) => turn.runAttemptId === run.activeAttemptId)),
+        projection.providerTurns.some(
+          (turn) =>
+            turn.runAttemptId === run.activeAttemptId && !ProviderAdapter.isPromptUnsent(turn),
+        )),
   );
 }
 
@@ -6810,12 +6817,44 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (teamSlot != null &&
       !input.forceRestart &&
       startingTeamSlot({ ...input, teamSlot }) !== undefined
-        ? (yield* resolveSelectedTeam(
-            input.projection.thread,
-            teamSlot,
-            input.command,
-            targetRun.modelSelection,
-          )).prompt
+        ? yield* Effect.gen(function* () {
+            const project = Option.getOrUndefined(
+              yield* projects
+                .get(input.projection.thread.projectId)
+                .pipe(mapDispatchError(input.command)),
+            );
+            const settings = yield* serverSettings.getSettings.pipe(
+              mapDispatchError(input.command),
+            );
+            const effective = resolveProjectSettings(
+              settings,
+              input.projection.thread.projectId,
+              project,
+            ).settings;
+            const resolvedRuntimePolicy = yield* runtimePolicy
+              .resolve({
+                thread: input.projection.thread,
+                modelSelection: targetRun.modelSelection,
+              })
+              .pipe(mapDispatchError(input.command));
+            if (
+              !canAuthorizeNamedTeam({
+                settings: effective.adaptiveExecution,
+                providerCapabilities: session.providerSession.capabilities,
+                runtimeMode: resolvedRuntimePolicy.runtimeMode,
+                maxRuntimeMode:
+                  resolvedRuntimePolicy.maxRuntimeMode ?? managedPolicy?.limits?.maxRuntimeMode,
+              })
+            ) {
+              return undefined;
+            }
+            return (yield* resolveSelectedTeam(
+              input.projection.thread,
+              teamSlot,
+              input.command,
+              targetRun.modelSelection,
+            )).prompt;
+          })
         : undefined);
     const selectionChanged = !modelSelectionsEqual(targetRun.modelSelection, input.modelSelection);
     const providerInstanceChanged =

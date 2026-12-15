@@ -214,6 +214,8 @@ export function resolveOutboxTurnDispatchPlan(input: {
     agentTeams: teams,
     roles,
     providerInstanceEntries,
+    providerInstances:
+      resolvedProjectSettings?.providerInstances ?? serverConfig.settings?.providerInstances,
     composerSelection,
   });
   const turnIdleCompaction = resolveAdaptiveTurnIdleCompaction(adaptivePlan.idleCompactionMode);
@@ -1367,6 +1369,24 @@ export function createThreadOutboxDelivery(): {
         worktreePath: checkout.value.worktreePath,
         startFromOrigin: false,
       };
+      const postCheckoutConfig = appAtomRegistry.get(
+        serverEnvironment.configValueAtom(queuedMessage.environmentId),
+      );
+      if (!postCheckoutConfig) return yield* retryDelivery;
+      if (
+        isModelSelectionUnavailable(
+          postCheckoutConfig,
+          dispatchPlan.modelSelection,
+          creation.projectId,
+        )
+      ) {
+        const { title, detail } = describeUnavailableModelSelection(
+          postCheckoutConfig,
+          dispatchPlan.modelSelection,
+          creation.projectId,
+        );
+        return yield* restoreQueuedMessage(persistedMessage, `${title}. ${detail}`);
+      }
     }
     launchedCreations.set(persistedMessage.messageId, { revision: deliveryRevision, workspace });
     const deliveryResult = yield* deliveryCommand(threadEnvironment.startTurn, {

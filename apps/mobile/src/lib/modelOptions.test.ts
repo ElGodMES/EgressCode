@@ -375,9 +375,10 @@ describe("mobile model options", () => {
 
     expect(resolveSelectableModelSelection(config, usable, null)).toBe(usable);
     expect(resolveSelectableModelSelection(config, disabled, null)).toBeNull();
-    expect(resolveSelectableModelSelection(config, removed, null)).toBeNull();
+    // Removed custom named account whose driver cannot be verified fails closed and stays unavailable.
+    expect(resolveSelectableModelSelection(config, removed, null)).toBe(removed);
     expect(isModelSelectionUnavailable(config, disabled, null)).toBe(true);
-    expect(isModelSelectionUnavailable(config, removed, null)).toBe(false);
+    expect(isModelSelectionUnavailable(config, removed, null)).toBe(true);
     expect(resolveSelectableModelSelection(null, disabled, null)).toBe(disabled);
   });
 
@@ -513,15 +514,148 @@ describe("mobile model options", () => {
       ]);
     });
 
-    it("keeps offline selections without assuming that an unknown instance is Antigravity", () => {
+    it("keeps offline selections and fails closed when an unknown custom instance is absent from the server", () => {
       const unknownConfig = { ...config, providers: [] };
 
       expect(resolveDefaultableModelSelection(null, selection, null)).toBe(selection);
       expect(isModelSelectionUnavailable(null, selection, null)).toBe(false);
       expect(buildModelOptions(null, selection, undefined, null)[0]?.selection).toBe(selection);
       expect(buildModelOptions(null, selection, undefined, null)[0]?.isUnavailable).not.toBe(true);
-      expect(isModelSelectionUnavailable(unknownConfig, selection, null)).toBe(false);
-      expect(resolveSelectableModelSelection(unknownConfig, selection, null)).toBeNull();
+      expect(isModelSelectionUnavailable(unknownConfig, selection, null)).toBe(true);
+      expect(resolveSelectableModelSelection(unknownConfig, selection, null)).toBe(selection);
+    });
+  });
+
+  describe("native OpenAI and missing named account billing guards", () => {
+    const savedWork = {
+      instanceId: ProviderInstanceId.make("saved-work"),
+      model: "gpt-6-luna",
+    };
+    const codexProvider = {
+      instanceId: ProviderInstanceId.make("codex"),
+      driver: "codex",
+      displayName: "Codex",
+      enabled: true,
+      installed: true,
+      status: "ready",
+      availability: "available",
+      auth: { status: "authenticated" },
+      models: [
+        { slug: "gpt-5.4", name: "GPT-5.4", isCustom: false, isDefault: true, capabilities: null },
+      ],
+    };
+
+    it("blocks a missing saved-work project default while keeping ready Codex user-selectable", () => {
+      const config = {
+        providers: [codexProvider],
+        settings: { providerInstances: {} },
+      } as unknown as ServerConfig;
+
+      const projectDefault = resolveDefaultableModelSelection(config, savedWork, null);
+      const options = buildModelOptions(config, projectDefault, undefined, null);
+      const selected = resolveNewTaskModelSelection({
+        draftSelection: null,
+        projectDefaultSelection: projectDefault,
+        stickySelection: null,
+        modelOptions: options,
+      });
+
+      expect(projectDefault).toEqual(savedWork);
+      expect(selected).toEqual(savedWork);
+      expect(isModelSelectionUnavailable(config, selected, null)).toBe(true);
+      expect(
+        options.find((o) => o.selection.instanceId === savedWork.instanceId)?.isUnavailable,
+      ).toBe(true);
+      expect(
+        options.find((o) => o.selection.instanceId === codexProvider.instanceId)?.isUnavailable,
+      ).not.toBe(true);
+    });
+
+    it("preserves hidden or removed native OpenAI models and never auto-picks in native-only catalogs", () => {
+      const openAiWork = ProviderInstanceId.make("openai-work");
+      const openAiPersonal = ProviderInstanceId.make("openai-personal");
+      const luna = { instanceId: openAiWork, model: "gpt-6-luna" };
+      const config = {
+        providers: [
+          {
+            instanceId: openAiWork,
+            driver: "openai",
+            displayName: "OpenAI Work",
+            enabled: true,
+            installed: true,
+            status: "ready",
+            availability: "available",
+            auth: { status: "authenticated" },
+            models: [
+              {
+                slug: "gpt-6-luna",
+                name: "GPT-6 Luna",
+                isCustom: false,
+                isDefault: false,
+                capabilities: null,
+              },
+              {
+                slug: "gpt-6-pro",
+                name: "GPT-6 Pro",
+                isCustom: false,
+                isDefault: true,
+                capabilities: null,
+              },
+            ],
+          },
+          {
+            instanceId: openAiPersonal,
+            driver: "openai",
+            displayName: "OpenAI Personal",
+            enabled: true,
+            installed: true,
+            status: "ready",
+            availability: "available",
+            auth: { status: "authenticated" },
+            models: [
+              {
+                slug: "gpt-6-pro",
+                name: "GPT-6 Pro",
+                isCustom: false,
+                isDefault: true,
+                capabilities: null,
+              },
+            ],
+          },
+        ],
+        settings: {
+          providerInstances: {
+            [openAiWork]: { driver: "openai", enabled: true, config: {} },
+            [openAiPersonal]: { driver: "openai", enabled: true, config: {} },
+          },
+          providerModelPreferences: {
+            [openAiWork]: { hiddenModels: ["gpt-6-luna"] },
+          },
+        },
+      } as unknown as ServerConfig;
+
+      // Hidden gpt-6-luna stays selected and marked unavailable rather than substituting gpt-6-pro.
+      expect(resolveDefaultableModelSelection(config, luna, null)).toBe(luna);
+      expect(isModelSelectionUnavailable(config, luna, null)).toBe(true);
+      const hiddenOptions = buildModelOptions(config, luna, undefined, null);
+      expect(hiddenOptions.find((o) => o.selection.model === "gpt-6-luna")).toMatchObject({
+        isUnavailable: true,
+        selection: luna,
+      });
+
+      // Native-only catalog with no selection/default does not auto-select any OpenAI account.
+      expect(
+        resolveNewTaskModelSelection({
+          draftSelection: null,
+          projectDefaultSelection: null,
+          stickySelection: null,
+          modelOptions: buildModelOptions(config, null, undefined, null),
+        }),
+      ).toBeNull();
+
+      // Locked OpenAI thread only lists its own account, never a sibling OpenAI account.
+      const lockedOptions = buildModelOptions(config, luna, openAiWork, null);
+      expect(lockedOptions.every((o) => o.selection.instanceId === openAiWork)).toBe(true);
     });
   });
 

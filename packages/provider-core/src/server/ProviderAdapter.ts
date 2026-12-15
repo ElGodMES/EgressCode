@@ -32,6 +32,7 @@ import {
   RunAttemptId,
   RunId,
   ThreadId,
+  TrimmedNonEmptyString,
   TurnItemId,
 } from "@egresscode/contracts";
 import * as Context from "effect/Context";
@@ -833,3 +834,100 @@ export class ProviderAdapterV2 extends Context.Service<
     ) => Effect.Effect<ProviderAdapterV2SessionRuntime, ProviderAdapterV2Error, Scope.Scope>;
   }
 >()("@egresscode/provider-core/server/ProviderAdapter/ProviderAdapterV2") {}
+
+export type ProviderPromptDeliveryOutcome = "accepted" | "unsent" | "uncertain";
+
+export type ProviderPromptDeliverySettle = (
+  outcome: ProviderPromptDeliveryOutcome,
+) => Effect.Effect<void>;
+
+export interface ProviderPromptDeliveryReceipt {
+  readonly claim: () => ProviderPromptDeliverySettle;
+}
+
+/**
+ * Optional server-internal per-operation delivery receipt for ordinary prompt turns.
+ * Unclaimed adapters retain synchronous return semantics; claimed adapters settle once.
+ */
+export const ProviderPromptDelivery = Context.Reference<ProviderPromptDeliveryReceipt | undefined>(
+  "@egresscode/provider-core/server/ProviderAdapter/ProviderPromptDelivery",
+  {
+    defaultValue: () => undefined,
+  },
+);
+
+const PROMPT_UNSENT_FINGERPRINT_PREFIX = "ec:prompt-unsent:";
+
+const promptUnsentFingerprint = (attemptId: string): string =>
+  `${PROMPT_UNSENT_FINGERPRINT_PREFIX}${attemptId}`;
+
+const isEcWeakOpenCodeTurnRef = (
+  turn: Pick<OrchestrationV2ProviderTurn, "runAttemptId"> & {
+    readonly nativeTurnRef?: OrchestrationV2ProviderTurn["nativeTurnRef"] | undefined;
+  },
+): boolean => {
+  const nativeRef = turn.nativeTurnRef;
+  return (
+    turn.runAttemptId !== null &&
+    nativeRef !== undefined &&
+    nativeRef !== null &&
+    nativeRef.driver === "opencode" &&
+    nativeRef.strength === "weak" &&
+    nativeRef.nativeId !== null &&
+    nativeRef.nativeId.startsWith("msg_ec_turn_") &&
+    nativeRef.nativeId.endsWith(`:${turn.runAttemptId}`)
+  );
+};
+
+/**
+ * Stamps an attempt-qualified unsent fingerprint on an EC-generated weak
+ * OpenCode2 provider turn without changing native IDs or overwriting provider fingerprints.
+ */
+export function markPromptUnsent<
+  T extends Pick<OrchestrationV2ProviderTurn, "runAttemptId" | "nativeTurnRef"> & {
+    readonly status?: OrchestrationV2ProviderTurn["status"];
+  },
+>(turn: T): T {
+  if (turn.status === "completed") return turn;
+  const nativeRef = turn.nativeTurnRef;
+  if (
+    nativeRef === null ||
+    turn.runAttemptId === null ||
+    nativeRef.fingerprint !== undefined ||
+    !isEcWeakOpenCodeTurnRef(turn)
+  ) {
+    return turn;
+  }
+  return {
+    ...turn,
+    nativeTurnRef: {
+      ...nativeRef,
+      fingerprint: TrimmedNonEmptyString.make(promptUnsentFingerprint(turn.runAttemptId)),
+    },
+  };
+}
+
+/**
+ * True only for persisted weak OpenCode2 turns explicitly marked unsent before
+ * prompt delivery. Unmarked, completed, and legacy turns remain delivered.
+ */
+export function isPromptUnsent(
+  turn:
+    | (Pick<OrchestrationV2ProviderTurn, "runAttemptId"> & {
+        readonly nativeTurnRef?: OrchestrationV2ProviderTurn["nativeTurnRef"] | undefined;
+        readonly status?: OrchestrationV2ProviderTurn["status"];
+      })
+    | undefined,
+): boolean {
+  if (turn === undefined || turn.status === "completed") return false;
+  const nativeRef = turn.nativeTurnRef;
+  if (
+    nativeRef === undefined ||
+    nativeRef === null ||
+    turn.runAttemptId === null ||
+    !isEcWeakOpenCodeTurnRef(turn)
+  ) {
+    return false;
+  }
+  return nativeRef.fingerprint === promptUnsentFingerprint(turn.runAttemptId);
+}

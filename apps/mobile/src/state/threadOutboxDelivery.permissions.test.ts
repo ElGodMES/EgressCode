@@ -108,7 +108,10 @@ vi.mock("./threads", async () => {
   };
 });
 vi.mock("./git", () => ({ gitEnvironment: { preparePullRequestThread: state.checkout } }));
-vi.mock("../lib/modelOptions", () => ({ isModelSelectionUnavailable: state.modelUnavailable }));
+vi.mock("../lib/modelOptions", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/modelOptions")>()),
+  isModelSelectionUnavailable: state.modelUnavailable,
+}));
 vi.mock("../lib/uuid", () => ({ uuidv4: () => "uuid", randomHex: () => "abcd" }));
 vi.mock("../lib/attachmentUpload", () => ({ prepareTurnAttachments: state.prepare }));
 vi.mock("./composer-attachment-uploads", () => ({ uploadComposerAttachmentShared: vi.fn() }));
@@ -891,5 +894,36 @@ describe("queued delivery timing", () => {
     await deliveryAfter(() => appAtomRegistry.set(environments, connected));
     expect(state.start).toHaveBeenCalledTimes(2);
     expect(remaining()).toEqual([]);
+  });
+
+  it("blocks an unavailable or placeholder native selection from leaving the outbox even with sparse server settings", async () => {
+    const env = EnvironmentId.make("secondary");
+    const configAtom = serverEnvironment.configValueAtom(env) as Atom.Writable<ServerConfig>;
+    state.cleanups.push(appAtomRegistry.mount(configAtom));
+    const original = appAtomRegistry.get(configAtom);
+    const { isModelSelectionUnavailable } =
+      await vi.importActual<typeof import("../lib/modelOptions")>("../lib/modelOptions");
+    const { createExplicitBillingAccountRequiredSelection } = await vi.importActual<
+      typeof import("@egresscode/shared/usageLimits")
+    >("@egresscode/shared/usageLimits");
+    state.modelUnavailable.mockImplementation(isModelSelectionUnavailable);
+    appAtomRegistry.set(configAtom, {
+      ...original,
+      settings: undefined as unknown as ServerConfig["settings"],
+    });
+    state.cleanups.push(() => appAtomRegistry.set(configAtom, original));
+    setOperateGrant(env, true);
+
+    await state.manager.enqueue(
+      message({
+        text: "Do not bill placeholder",
+        modelSelection: createExplicitBillingAccountRequiredSelection("gpt-5.4"),
+      }),
+    );
+    await runDrain();
+
+    expect(state.start).not.toHaveBeenCalled();
+    expect(remaining()).toEqual([]);
+    expect(state.draftText).toContain("Do not bill placeholder");
   });
 });

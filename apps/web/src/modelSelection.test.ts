@@ -1485,4 +1485,72 @@ describe("composer fallback to another instance of the same driver", () => {
     expect(selectedInstanceId).toBe(ProviderInstanceId.make("codex"));
     expect(state.modelOptions?.[selectedInstanceId]).toBeUndefined();
   });
+
+  it("preserves removed or hidden native OpenAI models instead of substituting a higher-priced visible model", () => {
+    const openAiDriver = ProviderDriverKind.make("openai");
+    const openAiId = ProviderInstanceId.make("openai-work");
+    const removedLunaProvider = provider({
+      provider: openAiDriver,
+      instanceId: openAiId,
+      models: ["gpt-6-pro"],
+    });
+    const settings = {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      providerInstances: {
+        [openAiId]: { driver: openAiDriver, enabled: true, config: {} },
+      },
+    };
+
+    // Disappeared gpt-6-luna must stay preserved as unavailable rather than switching to gpt-6-pro.
+    expect(
+      resolveAppModelSelectionForInstance(openAiId, settings, [removedLunaProvider], "gpt-6-luna"),
+    ).toBe("gpt-6-luna");
+    expect(
+      resolveEffectiveDefaultModelSelection(settings, [removedLunaProvider], {
+        instanceId: openAiId,
+        model: "gpt-6-luna",
+      }),
+    ).toEqual({ instanceId: openAiId, model: "gpt-6-luna" });
+    const [removedEntry] = deriveProviderInstanceEntries([removedLunaProvider]);
+    expect(getAppModelOptionsForInstance(settings, removedEntry!, "gpt-6-luna")).toContainEqual(
+      expect.objectContaining({ slug: "gpt-6-luna", isUnavailable: true }),
+    );
+
+    // Hidden gpt-6-luna on an otherwise valid OpenAI instance must stay preserved rather than switching to gpt-6-pro.
+    const fullOpenAiProvider = provider({
+      provider: openAiDriver,
+      instanceId: openAiId,
+      models: ["gpt-6-luna", "gpt-6-pro"],
+    });
+    const hiddenSettings: UnifiedSettings = {
+      ...settings,
+      providerModelPreferences: { [openAiId]: { hiddenModels: ["gpt-6-luna"], modelOrder: [] } },
+    };
+    expect(
+      resolveAppModelSelectionForInstance(
+        openAiId,
+        hiddenSettings,
+        [fullOpenAiProvider],
+        "gpt-6-luna",
+      ),
+    ).toBe("gpt-6-luna");
+    const [hiddenEntry] = deriveProviderInstanceEntries([fullOpenAiProvider]);
+    expect(
+      getAppModelOptionsForInstance(hiddenSettings, hiddenEntry!, "gpt-6-luna"),
+    ).toContainEqual(expect.objectContaining({ slug: "gpt-6-luna", isUnavailable: true }));
+
+    // Null model on native OpenAI must not silently pick gpt-6-pro.
+    expect(
+      resolveAppModelSelectionForInstance(openAiId, settings, [fullOpenAiProvider], null),
+    ).toBeNull();
+
+    // Text generation fallback must not switch from disabled Codex into OpenAI.
+    const disabledCodex = {
+      ...provider({ provider: codex, instanceId: "codex", models: ["gpt-5.4"] }),
+      enabled: false,
+    };
+    expect(resolveAppModelSelectionState(settings, [disabledCodex, fullOpenAiProvider])).toEqual(
+      NO_PROVIDER_MODEL_SELECTION,
+    );
+  });
 });

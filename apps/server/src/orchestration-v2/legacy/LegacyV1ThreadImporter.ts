@@ -16,6 +16,7 @@ import {
   type OrchestrationV2TurnItem,
   ProjectId,
   ProviderInstanceId,
+  type ServerSettings as ContractServerSettings,
   ThreadId,
   ThreadLinkedPullRequest,
   ThreadPullRequestLink,
@@ -23,6 +24,10 @@ import {
 } from "@egresscode/contracts";
 import * as KeyedLock from "@egresscode/shared/KeyedLock";
 import * as NodeSqliteClient from "@egresscode/shared/nodeSqliteClient";
+import {
+  canAutomaticallySelectProvider,
+  createExplicitBillingAccountRequiredSelection,
+} from "@egresscode/shared/usageLimits";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -33,6 +38,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as EventSink from "../EventSink.ts";
+import * as ServerSettings from "../../serverSettings.ts";
 import { randomUuidV4 } from "@egresscode/provider-core/server/randomUuid";
 
 const IMPORT_EVENT_PREFIX = "migration:v1";
@@ -138,15 +144,20 @@ function parseJson(json: string): unknown {
   }
 }
 
-function modelSelectionFor(row: LegacyThreadRow) {
+function modelSelectionFor(row: LegacyThreadRow, settings?: ContractServerSettings | undefined) {
   const decoded =
     row.model_selection_json === null
       ? Option.none()
       : decodeModelSelection(parseJson(row.model_selection_json));
-  return Option.getOrElse(decoded, () => ({
-    instanceId: ProviderInstanceId.make("codex"),
-    model: DEFAULT_MODEL,
-  }));
+  return Option.getOrElse(decoded, () => {
+    const fallback = {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: DEFAULT_MODEL,
+    };
+    return canAutomaticallySelectProvider(fallback, { settings })
+      ? fallback
+      : createExplicitBillingAccountRequiredSelection(DEFAULT_MODEL);
+  });
 }
 
 function attachmentsFor(row: LegacyMessageRow) {
@@ -196,11 +207,15 @@ function nullableDateTime(value: string | null, fallback: DateTime.Utc): DateTim
   return value === null ? null : dateTimeOr(value, fallback);
 }
 
-function importedThread(row: LegacyThreadRow, importedAt: DateTime.Utc): OrchestrationV2AppThread {
+function importedThread(
+  row: LegacyThreadRow,
+  importedAt: DateTime.Utc,
+  settings?: ContractServerSettings | undefined,
+): OrchestrationV2AppThread {
   const createdAt = dateTimeOr(row.created_at, dateTimeOr(row.updated_at, importedAt));
   const updatedAt = dateTimeOr(row.updated_at, createdAt);
   const threadId = ThreadId.make(row.thread_id);
-  const modelSelection = modelSelectionFor(row);
+  const modelSelection = modelSelectionFor(row, settings);
   const branch = row.branch?.trim() || null;
   const worktreePath = row.worktree_path?.trim() || null;
   const pullRequests = Option.getOrElse(
@@ -345,6 +360,7 @@ function chunks<A>(items: ReadonlyArray<A>, size: number): Array<ReadonlyArray<A
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const eventSink = yield* EventSink.EventSinkV2;
+  const layerServerSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const transcriptImports = yield* KeyedLock.make<ThreadId>();
 
   const listMessages = (threadId: ThreadId) =>
@@ -441,6 +457,11 @@ const make = Effect.gen(function* () {
 
   const reconcileShellsBase = Effect.gen(function* () {
     const now = yield* DateTime.now;
+    const runtimeServerSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+    const serverSettingsService = Option.orElse(runtimeServerSettings, () => layerServerSettings);
+    const settings = Option.isSome(serverSettingsService)
+      ? yield* serverSettingsService.value.getSettings.pipe(Effect.catch(() => Effect.undefined))
+      : undefined;
     const repairRows = yield* sql<LegacyRepairRow>`
       SELECT
         thread.thread_id,
@@ -489,7 +510,7 @@ const make = Effect.gen(function* () {
       const decoded = decodeStoredThread(row.payload_json);
       if (Option.isNone(decoded)) continue;
       const current = decoded.value;
-      const legacy = importedThread(row, now);
+      const legacy = importedThread(row, now, settings);
       const legacyPullRequests = legacy.pullRequests ?? [];
       const repaired: OrchestrationV2AppThread = {
         ...current,
@@ -585,7 +606,7 @@ const make = Effect.gen(function* () {
     let importedThreadCount = repairedThreadCount;
     let importedMessageCount = 0;
     for (const row of rows) {
-      const thread = importedThread(row, now);
+      const thread = importedThread(row, now, settings);
       const previews = yield* listShellMessages(thread.id);
       const events: Array<OrchestrationV2DomainEvent> = [
         {

@@ -19,6 +19,8 @@ type ChildProcessCommand = {
   readonly args: ReadonlyArray<string>;
   readonly options: {
     readonly shell?: boolean | string;
+    readonly env?: Record<string, string | undefined>;
+    readonly extendEnv?: boolean;
   };
 };
 
@@ -285,6 +287,31 @@ describe("runProcess", () => {
       expect(result.stdout).toBe("stdin payload");
       expect(result.code).toBe(0);
     }),
+  );
+
+  it.effect(
+    "passes extendEnv:false through to ChildProcess without inheriting host env when requested",
+    () =>
+      Effect.gen(function* () {
+        let capturedExtendEnv: boolean | undefined;
+        let capturedEnv: Record<string, string | undefined> | undefined;
+        const spawner = makeSpawner((command) => {
+          capturedExtendEnv = command.options.extendEnv;
+          capturedEnv = command.options.env;
+          return Effect.succeed(makeHandle({ stdout: "isolated" }));
+        });
+
+        const result = yield* runWith(spawner)({
+          command: "fake",
+          args: ["env-check"],
+          env: { PATH: "/usr/bin" },
+          extendEnv: false,
+        });
+
+        expect(result.stdout).toBe("isolated");
+        expect(capturedExtendEnv).toBe(false);
+        expect(capturedEnv).toEqual({ PATH: "/usr/bin" });
+      }),
   );
 });
 

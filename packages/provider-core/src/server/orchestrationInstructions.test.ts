@@ -633,6 +633,107 @@ describe("EC orchestration instructions", () => {
     }
   });
 
+  it("gives single-agent native, augmented, and lean hybrid modes a complete solo workflow without delegation or independent-review claims", () => {
+    const assertFocusedVerifyContract = (text: string, expectChecklistPinning: boolean) => {
+      assert.include(text, "ec_diff");
+      assert.include(text, "ec_verify");
+      assert.include(text, "ec_verify_diff");
+      assert.match(text, /`ec_verify`[^.\n]*`mode`[^.\n]*`files`/i);
+      assert.notInclude(text, "files only");
+      if (expectChecklistPinning) {
+        assert.match(text, /`ec_verify`[^.\n]*never accepts `checklistItemId`/i);
+        assert.match(
+          text,
+          /`ec_verify_diff`[^.\n]*`checklistItemId`[^.\n]*`paths`[^.\n]*`scopedOnly`/i,
+        );
+      } else {
+        assert.notInclude(text, "checklistItemId");
+      }
+    };
+
+    const nativeEmpty = ecCodeOrchestrationSections(true, undefined, {
+      resolvedExecutionMode: "native",
+      activatedCapabilities: [],
+    }).join("\n\n");
+    assert.include(nativeEmpty, "## Egress Code execution (native)");
+    assert.match(nativeEmpty, /Plan mode[^.\n]*read-only/i);
+    assert.match(nativeEmpty, /self-review/i);
+    assert.match(nativeEmpty, /never claim[^.\n]*independent review/i);
+    assertFocusedVerifyContract(nativeEmpty, false);
+    assert.notInclude(nativeEmpty, "ec_checklist");
+    assert.notInclude(nativeEmpty, "ec_scratchpad");
+    assert.notInclude(nativeEmpty, "delegate_task");
+
+    const nativeLegacyDefault = ecCodeOrchestrationSections(true, undefined, {
+      resolvedExecutionMode: "native",
+    }).join("\n\n");
+    assert.include(nativeLegacyDefault, "ec_checklist");
+    assert.include(nativeLegacyDefault, "ec_scratchpad");
+    assertFocusedVerifyContract(nativeLegacyDefault, true);
+    assert.notInclude(nativeLegacyDefault, "delegate_task");
+
+    const nativeChecklistOnly = ecCodeOrchestrationSections(true, undefined, {
+      resolvedExecutionMode: "native",
+      activatedCapabilities: ["checklist"],
+    }).join("\n\n");
+    assert.include(nativeChecklistOnly, "ec_checklist");
+    assert.notInclude(nativeChecklistOnly, "ec_scratchpad");
+    assertFocusedVerifyContract(nativeChecklistOnly, true);
+
+    const augmentedAll = ecCodeOrchestrationSections(true, undefined, {
+      resolvedExecutionMode: "augmented",
+      activatedCapabilities: ["scratchpad", "checklist", "review"],
+    });
+    for (const section of augmentedAll) {
+      assert.isBelow(Buffer.byteLength(section, "utf8"), 4_000);
+      assert.notMatch(section, /\u2014/);
+    }
+    const augmentedText = augmentedAll.join("\n\n");
+    assert.include(augmentedText, "## Egress Code execution (augmented)");
+    assert.match(augmentedText, /Plan mode[^.\n]*read-only/i);
+    assert.match(augmentedText, /subagents or child agents/i);
+    assert.include(augmentedText, "ec_checklist");
+    assert.match(
+      augmentedText,
+      /files,\s*full `baseSha`,\s*acceptance criteria,\s*and `verifyCmd`/i,
+    );
+    assert.include(augmentedText, "ec_scratchpad");
+    assertFocusedVerifyContract(augmentedText, true);
+    assert.match(augmentedText, /never claim or record independent review/i);
+    assert.notInclude(augmentedText, "delegate_task");
+    assert.notInclude(augmentedText, "orchestrator_capabilities");
+
+    const acpAugmented = ecAcpPromptWithInstructions({
+      prompt: "Implement the fix.",
+      state: {
+        interactionMode: "default",
+        hasEcMcp: true,
+        hasDeviceTools: false,
+        rosterResolved: false,
+        resolvedExecutionMode: "augmented",
+        activatedCapabilities: ["checklist", "scratchpad"],
+      },
+    });
+    assert.include(acpAugmented, "ACP fallback");
+    assert.include(acpAugmented, "ec_checklist");
+    assert.include(acpAugmented, "ec_scratchpad");
+    assertFocusedVerifyContract(acpAugmented, true);
+    assert.notInclude(acpAugmented, "delegate_task");
+    assert.notInclude(acpAugmented, "orchestrator_capabilities");
+
+    const leanHybrid = ecCodeOrchestrationSections(false, undefined, {
+      resolvedExecutionMode: "hybrid",
+      activatedCapabilities: ["scratchpad"],
+    }).join("\n\n");
+    assert.include(leanHybrid, "## Egress Code execution (hybrid)");
+    assert.match(leanHybrid, /single-agent[^.\n]*escalat/i);
+    assert.include(leanHybrid, "ec_scratchpad");
+    assertFocusedVerifyContract(leanHybrid, false);
+    assert.match(leanHybrid, /never claim or record independent review/i);
+    assert.notInclude(leanHybrid, "ec_checklist");
+    assert.notInclude(leanHybrid, "delegate_task");
+  });
+
   it("aligns resolved team lead and trimmed delegated child sections on numeric limits, early stop, unread reporting, and review isolation", () => {
     const resolvedLead = EC_CODE_ORCHESTRATION_INSTRUCTIONS_RESOLVED_ROSTER;
     for (const pattern of [
@@ -692,6 +793,46 @@ describe("EC orchestration instructions", () => {
 
     const inspectorText = inspectorSections.join("\n");
     assert.include(inspectorText, "Inspect only. No delegation, edits or team writes.");
+  });
+
+  it("classifies custom delegated child roles consistently in ACP instructions without leaking top-level delegation or browser/device prose", () => {
+    for (const customRole of ["docs-auditor", "  Custom-Worker  "]) {
+      const acpChild = ecAcpPromptWithInstructions({
+        prompt: "Audit the docs.",
+        state: {
+          interactionMode: "default",
+          hasEcMcp: true,
+          hasDeviceTools: true,
+          rosterResolved: true,
+          delegatedRole: customRole,
+          resolvedExecutionMode: "team",
+          activatedCapabilities: ["checklist", "scratchpad"],
+        },
+      });
+      assert.include(acpChild, "Delegate only if authorized.");
+      assert.include(acpChild, "ACP fallback: for a missing permitted tool");
+      assert.notInclude(acpChild, "delegate_task");
+      assert.notInclude(acpChild, "orchestrator_capabilities");
+      assert.notInclude(acpChild, "## Egress Code browser");
+      assert.notInclude(acpChild, "device_");
+    }
+
+    for (const topLevelRole of [undefined, "orchestrator", "  Orchestrator  "]) {
+      const acpTopLevel = ecAcpPromptWithInstructions({
+        prompt: "Coordinate the task.",
+        state: {
+          interactionMode: "default",
+          hasEcMcp: true,
+          hasDeviceTools: true,
+          rosterResolved: true,
+          ...(topLevelRole !== undefined ? { delegatedRole: topLevelRole } : {}),
+          resolvedExecutionMode: "team",
+          activatedCapabilities: ["team", "checklist", "scratchpad"],
+        },
+      });
+      assert.include(acpTopLevel, "## Egress Code browser");
+      assert.include(acpTopLevel, "delegate_task");
+    }
   });
 
   it("bounds resolved team lead and review-role orchestration instructions while preserving solo and test-engineer guidance", () => {

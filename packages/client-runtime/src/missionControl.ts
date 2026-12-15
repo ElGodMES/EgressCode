@@ -1544,7 +1544,8 @@ export function deriveExecutionTelemetryViewModel(
 ): ExecutionTelemetryViewModel {
   const data = snapshot ?? EMPTY_EXECUTION_TELEMETRY_SNAPSHOT;
   const attributedTokens = data.directTokens + data.coordinationOverheadTokens;
-  const rawTotalTokens = data.inputTokens + data.outputTokens + data.reasoningTokens;
+  // Reasoning tokens are reported as a subset of outputTokens, except in reasoning-only partial snapshots.
+  const rawTotalTokens = data.inputTokens + Math.max(data.outputTokens, data.reasoningTokens);
   const totalTokens = Math.max(attributedTokens, rawTotalTokens);
   const overheadRatio =
     attributedTokens > 0 ? Math.min(1, data.coordinationOverheadTokens / attributedTokens) : 0;

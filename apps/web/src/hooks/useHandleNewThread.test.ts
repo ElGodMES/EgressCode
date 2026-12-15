@@ -1,16 +1,50 @@
 import { describe, expect, it, vi } from "vite-plus/test";
-import type { EnvironmentId, ProjectId, RuntimeMode } from "@egresscode/contracts";
+import {
+  EnvironmentId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type RuntimeMode,
+} from "@egresscode/contracts";
 
 const testState = vi.hoisted(() => {
   let completeProjectFileRead: (value: null) => void = () => undefined;
   let projectFileRead = Promise.resolve<null>(null);
   let projectRemoved = false;
   let connectedEnvironmentIds = ["environment-primary", "environment-ssh"];
-  let targetSettings = {
+  let primaryProviders: Array<Record<string, unknown>> = [
+    { instanceId: "codex", driver: "codex", enabled: true, installed: true, status: "ready" },
+  ];
+  let sshProviders: Array<Record<string, unknown>> = [
+    { instanceId: "codex", driver: "codex", enabled: true, installed: true, status: "ready" },
+  ];
+  let openDraftSession: {
+    readonly environmentId: string;
+    readonly logicalProjectKey: string;
+    readonly promotedTo: null;
+    readonly threadId: string;
+    readonly createdAt: string;
+    readonly runtimeMode: string;
+    readonly interactionMode: string;
+  } | null = null;
+  let openDraftComposer: Record<string, unknown> | null = null;
+  let stickyState: {
+    readonly stickyModelSelectionByProvider: Record<string, { instanceId: string; model: string }>;
+    readonly stickyModelSelectionEnvironmentByProvider: Record<string, string>;
+    readonly stickyActiveProvider: string | null;
+    readonly stickyActiveProviderEnvironmentId: string | null;
+  } = {
+    stickyModelSelectionByProvider: {},
+    stickyModelSelectionEnvironmentByProvider: {},
+    stickyActiveProvider: null,
+    stickyActiveProviderEnvironmentId: null,
+  };
+  let targetSettings: Record<string, unknown> = {
     defaultThreadEnvMode: "local" as "local" | "worktree" | null,
     newWorktreesStartFromOrigin: false,
     defaultModelSelection: null,
     defaultRuntimeMode: "full-access" as RuntimeMode,
+    providerInstances: {},
   };
   let storedDraft: {
     readonly draftId: string;
@@ -33,19 +67,36 @@ const testState = vi.hoisted(() => {
     }),
   };
   const draftStore = {
-    getComposerDraft: vi.fn((draftId: string) => ({ draftId })),
+    get stickyModelSelectionByProvider() {
+      return stickyState.stickyModelSelectionByProvider;
+    },
+    get stickyModelSelectionEnvironmentByProvider() {
+      return stickyState.stickyModelSelectionEnvironmentByProvider;
+    },
+    get stickyActiveProvider() {
+      return stickyState.stickyActiveProvider;
+    },
+    get stickyActiveProviderEnvironmentId() {
+      return stickyState.stickyActiveProviderEnvironmentId;
+    },
+    getComposerDraft: vi.fn((draftId: string) =>
+      openDraftComposer !== null && openDraftRoute?.draftId === draftId
+        ? { draftId, ...openDraftComposer }
+        : { draftId },
+    ),
     getDraftSessionByLogicalProjectKey: vi.fn(() => storedDraft),
     getDraftSession: vi.fn(() =>
       openDraftRoute === null
         ? null
-        : {
+        : (openDraftSession ?? {
+            environmentId: "environment-ssh",
             logicalProjectKey: "remote-project",
             promotedTo: null,
             threadId: "thread-open",
             createdAt: "2026-01-01T00:00:00.000Z",
             runtimeMode: "full-access",
             interactionMode: "default",
-          },
+          }),
     ),
     getDraftThread: vi.fn(() => null),
     applyStickyState: vi.fn(),
@@ -90,6 +141,49 @@ const testState = vi.hoisted(() => {
     get targetSettings() {
       return targetSettings;
     },
+    get primaryProviders() {
+      return primaryProviders;
+    },
+    get sshProviders() {
+      return sshProviders;
+    },
+    setProviders(
+      nextPrimary: Array<Record<string, unknown>>,
+      nextSsh: Array<Record<string, unknown>>,
+    ) {
+      primaryProviders = nextPrimary;
+      sshProviders = nextSsh;
+    },
+    setTargetSettingsPatch(patch: Record<string, unknown>) {
+      targetSettings = { ...targetSettings, ...patch };
+    },
+    setOpenDraftCarry(input: {
+      readonly draftId: string;
+      readonly environmentId: string;
+      readonly activeProvider: string;
+      readonly model: string;
+    }) {
+      openDraftRoute = { kind: "draft", draftId: input.draftId };
+      openDraftSession = {
+        environmentId: input.environmentId,
+        logicalProjectKey: "other-project",
+        promotedTo: null,
+        threadId: "thread-carry",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      };
+      openDraftComposer = {
+        activeProvider: input.activeProvider,
+        modelSelectionByProvider: {
+          [input.activeProvider]: { instanceId: input.activeProvider, model: input.model },
+        },
+        modelSelectionExplicit: true,
+      };
+    },
+    setStickyState(next: typeof stickyState) {
+      stickyState = next;
+    },
     reset(
       nextStoredDraft: typeof storedDraft,
       workspaceDefaults = {
@@ -99,6 +193,20 @@ const testState = vi.hoisted(() => {
     ) {
       storedDraft = nextStoredDraft;
       openDraftRoute = null;
+      openDraftSession = null;
+      openDraftComposer = null;
+      stickyState = {
+        stickyModelSelectionByProvider: {},
+        stickyModelSelectionEnvironmentByProvider: {},
+        stickyActiveProvider: null,
+        stickyActiveProviderEnvironmentId: null,
+      };
+      primaryProviders = [
+        { instanceId: "codex", driver: "codex", enabled: true, installed: true, status: "ready" },
+      ];
+      sshProviders = [
+        { instanceId: "codex", driver: "codex", enabled: true, installed: true, status: "ready" },
+      ];
       draftsWithUserText = new Set();
       projectRemoved = false;
       connectedEnvironmentIds = ["environment-primary", "environment-ssh"];
@@ -107,11 +215,14 @@ const testState = vi.hoisted(() => {
         newWorktreesStartFromOrigin: workspaceDefaults.startFromOrigin,
         defaultModelSelection: null,
         defaultRuntimeMode: "full-access",
+        providerInstances: {},
       };
       router.state.location.href = "/";
       router.navigate.mockClear();
+      draftStore.applyStickyState.mockClear();
       draftStore.setDraftThreadContext.mockClear();
       draftStore.setLogicalProjectDraftThreadId.mockClear();
+      draftStore.setModelSelection.mockClear();
       draftStore.setPrompt.mockClear();
       projectFileRead = new Promise<null>((resolve) => {
         completeProjectFileRead = resolve;
@@ -126,13 +237,21 @@ const testServerConfigs = () =>
     [
       "environment-primary",
       {
+        providers: testState.primaryProviders,
         settings: {
           ...testState.targetSettings,
+          providerInstances: {},
           newWorktreesStartFromOrigin: !testState.targetSettings.newWorktreesStartFromOrigin,
         },
       },
     ],
-    ["environment-ssh", { settings: testState.targetSettings }],
+    [
+      "environment-ssh",
+      {
+        providers: testState.sshProviders,
+        settings: testState.targetSettings,
+      },
+    ],
   ]);
 
 vi.mock("../rpc/atomRegistry", () => ({
@@ -156,7 +275,8 @@ vi.mock("@egresscode/client-runtime/environment", () => ({
   scopeProjectRef: (environmentId: string, projectId: string) => ({ environmentId, projectId }),
   scopeThreadRef: (environmentId: string, threadId: string) => ({ environmentId, threadId }),
 }));
-vi.mock("@egresscode/contracts", () => ({
+vi.mock("@egresscode/contracts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@egresscode/contracts")>()),
   DEFAULT_RUNTIME_MODE: "default",
   DEFAULT_SERVER_SETTINGS: {},
 }));
@@ -186,14 +306,16 @@ vi.mock("@tanstack/react-router", () => ({
   useParams: () => null,
   useRouter: () => testState.router,
 }));
-vi.mock("react", () => ({
+vi.mock("react", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("react")>()),
   useCallback: <T>(callback: T) => callback,
   useMemo: <T>(factory: () => T) => factory(),
 }));
 vi.mock("../components/Sidebar.logic", () => ({
   orderItemsByPreferredIds: ({ items }: { items: unknown[] }) => items,
 }));
-vi.mock("../composerDraftStore", () => {
+vi.mock("../composerDraftStore", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../composerDraftStore")>();
   const useComposerDraftStore = Object.assign(() => null, {
     getState: () => testState.draftStore,
   });
@@ -201,15 +323,18 @@ vi.mock("../composerDraftStore", () => {
     composerDraftHasUserContent: (draft: { readonly draftId?: string } | null | undefined) =>
       testState.hasUserText(draft),
     markPromotedDraftThreadByRef: vi.fn(),
+    resolveEligibleStickyState: actual.resolveEligibleStickyState,
     useComposerDraftStore,
   };
 });
 vi.mock("../lib/chatThreadActions", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/chatThreadActions")>()),
   hasExplicitComposerModelSelection: () => false,
-  resolveNewThreadModelSelectionOverride: () => null,
 }));
-vi.mock("../providerInstances", () => ({ resolveDefaultProviderModelSelection: () => null }));
+vi.mock("../providerInstances", () => ({
+  resolveDefaultProviderModelSelection: () => null,
+  resolveProjectDefaultProviderModelSelection: () => null,
+}));
 vi.mock("../lib/ecProjectFileDefaults", () => ({
   readEcProjectFile: () => testState.projectFileRead,
 }));
@@ -398,6 +523,92 @@ describe("useNewThreadHandler", () => {
 
     expect(opened).toEqual({ draftId: "draft-delayed", threadId: "thread-delayed" });
     expect(testState.router.navigate).toHaveBeenCalledOnce();
+  });
+
+  it("blocks cross-server carry and passes destination billing metadata when codex is remapped to openai on the target server", async () => {
+    testState.reset(null);
+    testState.setProviders(
+      [{ instanceId: "codex", driver: "codex", enabled: true, installed: true, status: "ready" }],
+      [{ instanceId: "codex", driver: "openai", enabled: true, installed: true, status: "ready" }],
+    );
+    testState.setTargetSettingsPatch({
+      providerInstances: {
+        codex: { driver: ProviderDriverKind.make("openai"), enabled: true, config: {} },
+      },
+    });
+    testState.setOpenDraftCarry({
+      draftId: "draft-from-primary",
+      environmentId: "environment-primary",
+      activeProvider: "codex",
+      model: "gpt-5.4",
+    });
+
+    await useNewThreadHandler()({
+      environmentId: EnvironmentId.make("environment-ssh"),
+      projectId: ProjectId.make("project-remote"),
+    });
+
+    expect(testState.draftStore.setModelSelection).not.toHaveBeenCalled();
+    expect(testState.draftStore.applyStickyState).toHaveBeenCalledWith(
+      "draft-delayed",
+      expect.objectContaining({
+        targetEnvironmentId: "environment-ssh",
+        billingSourcesForEnvironment: expect.any(Function),
+      }),
+    );
+    const applyArgs = testState.draftStore.applyStickyState.mock.calls[0]?.[1] as {
+      readonly billingSourcesForEnvironment: (id: EnvironmentId) => unknown;
+    };
+    const { resolveEligibleStickyState } = await import("../composerDraftStore");
+    const eligible = resolveEligibleStickyState(
+      {
+        stickyModelSelectionByProvider: {
+          [ProviderInstanceId.make("codex")]: {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-5.4",
+          },
+        },
+        stickyModelSelectionEnvironmentByProvider: {
+          [ProviderInstanceId.make("codex")]: EnvironmentId.make("environment-primary"),
+        },
+        stickyActiveProvider: ProviderInstanceId.make("codex"),
+        stickyActiveProviderEnvironmentId: EnvironmentId.make("environment-primary"),
+      },
+      EnvironmentId.make("environment-ssh"),
+      { billingSourcesForEnvironment: applyArgs.billingSourcesForEnvironment as never },
+    );
+    expect(eligible.activeProvider).toBeNull();
+    expect(eligible.modelSelectionByProvider).toEqual({});
+  });
+
+  it("preserves verified non-native carry across servers and remaps reusable drafts before applying sticky state", async () => {
+    const reusable = {
+      draftId: "draft-reusable-cross",
+      environmentId: "environment-primary",
+      promotedTo: null,
+      threadId: "thread-reusable-cross",
+    };
+    testState.reset(reusable);
+    testState.setOpenDraftCarry({
+      draftId: "draft-from-primary",
+      environmentId: "environment-primary",
+      activeProvider: "codex",
+      model: "gpt-5.4",
+    });
+
+    await useNewThreadHandler()({
+      environmentId: EnvironmentId.make("environment-ssh"),
+      projectId: ProjectId.make("project-remote"),
+    });
+
+    expect(
+      testState.draftStore.setLogicalProjectDraftThreadId.mock.invocationCallOrder[0],
+    ).toBeLessThan(testState.draftStore.applyStickyState.mock.invocationCallOrder[0] ?? Infinity);
+    expect(testState.draftStore.setModelSelection).toHaveBeenCalledWith(
+      "draft-reusable-cross",
+      { instanceId: "codex", model: "gpt-5.4" },
+      { replaceOptions: true },
+    );
   });
 });
 

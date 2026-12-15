@@ -49,6 +49,16 @@ import {
   normalizeCustomModelSlug,
   normalizeModelSlug,
 } from "@egresscode/shared/model";
+import {
+  canAutomaticallySelectProvider,
+  canCarryProviderSelectionToEnvironment,
+  createExplicitBillingAccountRequiredSelection,
+  EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID,
+  isExplicitBillingAccountRequiredInstanceId,
+  isExplicitBillingProviderDriver,
+  type ProviderBillingMetadataSources,
+  type ProviderBillingSourcesLookup,
+} from "@egresscode/shared/usageLimits";
 import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
 import * as Option from "effect/Option";
 import type {
@@ -180,6 +190,22 @@ function mergeComposerDraftStates(
     const value = Equal.equals(local[key], baseline[key]) ? stored[key] : local[key];
     return value === undefined ? {} : { [key]: value };
   };
+  const pickPair = <
+    K1 extends keyof PersistedComposerDraftStoreState,
+    K2 extends keyof PersistedComposerDraftStoreState,
+  >(
+    first: K1,
+    second: K2,
+  ) => {
+    const changed =
+      !Equal.equals(local[first], baseline[first]) ||
+      !Equal.equals(local[second], baseline[second]);
+    const source = changed ? local : stored;
+    return {
+      ...(source[first] === undefined ? {} : { [first]: source[first] }),
+      ...(source[second] === undefined ? {} : { [second]: source[second] }),
+    };
+  };
   return {
     draftsByThreadKey: mergeDraftRecord(
       stored.draftsByThreadKey,
@@ -196,9 +222,9 @@ function mergeComposerDraftStates(
       local.logicalProjectDraftThreadKeyByLogicalProjectKey,
       baseline.logicalProjectDraftThreadKeyByLogicalProjectKey,
     ),
-    ...pick("stickyModelSelectionByProvider"),
+    ...pickPair("stickyModelSelectionByProvider", "stickyModelSelectionEnvironmentByProvider"),
     ...pick("stickyOptionsByModelByProvider"),
-    ...pick("stickyActiveProvider"),
+    ...pickPair("stickyActiveProvider", "stickyActiveProviderEnvironmentId"),
   };
 }
 
@@ -441,10 +467,14 @@ const PersistedComposerDraftStoreState = Schema.Struct({
   stickyModelSelectionByProvider: Schema.optionalKey(
     Schema.Record(ProviderInstanceId, ModelSelection),
   ),
+  stickyModelSelectionEnvironmentByProvider: Schema.optionalKey(
+    Schema.Record(ProviderInstanceId, EnvironmentId),
+  ),
   stickyOptionsByModelByProvider: Schema.optionalKey(
     Schema.Record(ProviderInstanceId, Schema.Record(Schema.String, ProviderOptionSelections)),
   ),
   stickyActiveProvider: Schema.optionalKey(Schema.NullOr(ProviderInstanceId)),
+  stickyActiveProviderEnvironmentId: Schema.optionalKey(Schema.NullOr(EnvironmentId)),
 });
 type PersistedComposerDraftStoreState = typeof PersistedComposerDraftStoreState.Type;
 
@@ -563,10 +593,12 @@ interface ComposerDraftStoreState {
   promotedDraftRedirects: Record<string, ScopedThreadRef>;
   rewindingThreadKeys: ReadonlySet<string>;
   stickyModelSelectionByProvider: Partial<Record<ProviderInstanceId, ModelSelection>>;
+  stickyModelSelectionEnvironmentByProvider: Partial<Record<ProviderInstanceId, EnvironmentId>>;
   stickyOptionsByModelByProvider: Partial<
     Record<ProviderInstanceId, Partial<Record<string, ReadonlyArray<ProviderOptionSelection>>>>
   >;
   stickyActiveProvider: ProviderInstanceId | null;
+  stickyActiveProviderEnvironmentId: EnvironmentId | null;
   getComposerDraft: (target: ComposerThreadTarget) => ComposerThreadDraftState | null;
   getDraftSessionByLogicalProjectKey: (logicalProjectKey: string) => ProjectDraftSession | null;
   getDraftThreadByProjectRef: (projectRef: ScopedProjectRef) => ProjectDraftSession | null;
@@ -596,6 +628,7 @@ interface ComposerDraftStoreState {
       environmentSelection?: "auto" | "manual";
       loadBalancedEnvironmentId?: EnvironmentId | null;
       checkoutPullRequest?: DraftCheckoutPullRequest | null;
+      billingSourcesForEnvironment?: ProviderBillingSourcesLookup;
     },
   ) => void;
   setProjectDraftThreadId: (
@@ -614,6 +647,7 @@ interface ComposerDraftStoreState {
       environmentSelection?: "auto" | "manual";
       loadBalancedEnvironmentId?: EnvironmentId | null;
       checkoutPullRequest?: DraftCheckoutPullRequest | null;
+      billingSourcesForEnvironment?: ProviderBillingSourcesLookup;
     },
   ) => void;
   setDraftThreadContext: (
@@ -631,6 +665,7 @@ interface ComposerDraftStoreState {
       environmentSelection?: "auto" | "manual";
       loadBalancedEnvironmentId?: EnvironmentId | null;
       checkoutPullRequest?: DraftCheckoutPullRequest | null;
+      billingSourcesForEnvironment?: ProviderBillingSourcesLookup;
     },
   ) => void;
   clearProjectDraftThreadId: (projectRef: ScopedProjectRef) => void;
@@ -641,7 +676,10 @@ interface ComposerDraftStoreState {
   markDraftThreadPromoting: (threadRef: ComposerThreadTarget, promotedTo?: ScopedThreadRef) => void;
   finalizePromotedDraftThread: (threadRef: ComposerThreadTarget) => void;
   clearDraftThread: (threadRef: ComposerThreadTarget) => void;
-  setStickyModelSelection: (modelSelection: ModelSelection | null | undefined) => void;
+  setStickyModelSelection: (
+    modelSelection: ModelSelection | null | undefined,
+    environmentId?: EnvironmentId | null,
+  ) => void;
   setPrompt: (threadRef: ComposerThreadTarget, prompt: string) => void;
   setTerminalContexts: (threadRef: ComposerThreadTarget, contexts: TerminalContextDraft[]) => void;
   setModelSelection: (
@@ -655,7 +693,15 @@ interface ComposerDraftStoreState {
   ) => void;
   /** Lets the thread's model show again once the server accepted this exact pick. */
   releaseModelSelection: (threadRef: ScopedThreadRef, modelSelection: ModelSelection) => void;
-  applyStickyState: (threadRef: ComposerThreadTarget) => void;
+  applyStickyState: (
+    threadRef: ComposerThreadTarget,
+    options?: {
+      readonly targetEnvironmentId?: EnvironmentId | null;
+      readonly billingSourcesForEnvironment?: ProviderBillingSourcesLookup;
+      readonly billingSources?: ProviderBillingMetadataSources;
+      readonly sourceBillingSources?: ProviderBillingMetadataSources;
+    },
+  ) => void;
   setProviderModelOptions: (
     threadRef: ComposerThreadTarget,
     provider: ProviderDriverKind,
@@ -854,8 +900,10 @@ const EMPTY_PERSISTED_DRAFT_STORE_STATE = Object.freeze<PersistedComposerDraftSt
   draftThreadsByThreadKey: {},
   logicalProjectDraftThreadKeyByLogicalProjectKey: {},
   stickyModelSelectionByProvider: {},
+  stickyModelSelectionEnvironmentByProvider: {},
   stickyOptionsByModelByProvider: {},
   stickyActiveProvider: null,
+  stickyActiveProviderEnvironmentId: null,
 });
 
 const EMPTY_IMAGES: ComposerImageAttachment[] = [];
@@ -1298,8 +1346,12 @@ export function deriveEffectiveComposerModelState(input: {
           { preserveUnavailableSelection: preserveThreadModel },
         )
       : null) ??
-    // Antigravity has no static model or cross-account catalog fallback.
-    (input.selectedProvider === "antigravity" && input.selectedInstanceId ? "" : null) ??
+    // Antigravity and native OpenAI have no static model or cross-account catalog fallback.
+    ((input.selectedProvider === "antigravity" ||
+      isExplicitBillingProviderDriver(input.selectedProvider)) &&
+    input.selectedInstanceId
+      ? ""
+      : null) ??
     resolveAppModelSelection(
       input.selectedProvider,
       input.settings,
@@ -1329,7 +1381,10 @@ export function deriveEffectiveComposerModelState(input: {
         activeSelection.model,
         { preserveUnavailableSelection: true },
       ) ??
-      (input.selectedProvider === "antigravity" ? "" : null) ??
+      (input.selectedProvider === "antigravity" ||
+      isExplicitBillingProviderDriver(input.selectedProvider)
+        ? ""
+        : null) ??
       resolveAppModelSelection(
         input.selectedProvider,
         input.settings,
@@ -1595,6 +1650,188 @@ function normalizeComposerTarget(
     return draftId.length > 0 ? DraftId.make(draftId) : null;
   }
   return target;
+}
+
+function resolveComposerTargetEnvironmentId(
+  state: ComposerThreadLookupState,
+  target: ComposerThreadTarget,
+  threadKey: string,
+): EnvironmentId | null {
+  if (typeof target !== "string") {
+    return target.environmentId;
+  }
+  const draftThread = state.draftThreadsByThreadKey[threadKey];
+  if (draftThread) {
+    return draftThread.environmentId;
+  }
+  return parseScopedThreadKey(threadKey)?.environmentId ?? null;
+}
+
+function normalizePersistedEnvironmentId(value: unknown): EnvironmentId | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? EnvironmentId.make(trimmed) : null;
+}
+
+function compactStickyEnvironmentByProvider(
+  value: unknown,
+): NonNullable<PersistedComposerDraftStoreState["stickyModelSelectionEnvironmentByProvider"]> {
+  if (!value || typeof value !== "object") return {};
+  const result: Record<ProviderInstanceId, EnvironmentId> = {};
+  for (const [rawInstanceId, rawEnvironmentId] of Object.entries(
+    value as Record<string, unknown>,
+  )) {
+    const instanceId = normalizeProviderInstanceId(rawInstanceId);
+    const environmentId = normalizePersistedEnvironmentId(rawEnvironmentId);
+    if (instanceId !== null && environmentId !== null) {
+      result[instanceId] = environmentId;
+    }
+  }
+  return result;
+}
+
+export function resolveEligibleStickyState(
+  state: Pick<
+    ComposerDraftStoreState,
+    | "stickyModelSelectionByProvider"
+    | "stickyModelSelectionEnvironmentByProvider"
+    | "stickyActiveProvider"
+    | "stickyActiveProviderEnvironmentId"
+  >,
+  targetEnvironmentId: EnvironmentId | null,
+  options?: {
+    readonly billingSourcesForEnvironment?: ProviderBillingSourcesLookup | undefined;
+    readonly billingSources?: ProviderBillingMetadataSources | undefined;
+    readonly sourceBillingSources?: ProviderBillingMetadataSources | undefined;
+  },
+): {
+  readonly modelSelectionByProvider: Partial<Record<ProviderInstanceId, ModelSelection>>;
+  readonly activeProvider: ProviderInstanceId | null;
+} {
+  const stickyMap = state.stickyModelSelectionByProvider;
+  const stickyEnvMap = state.stickyModelSelectionEnvironmentByProvider;
+  const filteredStickyMap: Partial<Record<ProviderInstanceId, ModelSelection>> = {};
+  for (const [rawInstanceId, selection] of Object.entries(stickyMap)) {
+    if (!selection) continue;
+    const instanceId = rawInstanceId as ProviderInstanceId;
+    if (isExplicitBillingAccountRequiredInstanceId(instanceId)) continue;
+    const sourceEnvironmentId = stickyEnvMap[instanceId] ?? null;
+    const eligible = canCarryProviderSelectionToEnvironment({
+      selection,
+      sourceEnvironmentId,
+      destinationEnvironmentId: targetEnvironmentId,
+      billingSourcesForEnvironment: options?.billingSourcesForEnvironment,
+      sourceBillingSources: options?.sourceBillingSources,
+      destinationBillingSources: options?.billingSources,
+    });
+    if (!eligible) continue;
+    filteredStickyMap[instanceId] = selection;
+  }
+  const rawStickyActiveProvider = state.stickyActiveProvider;
+  const activeSelection =
+    rawStickyActiveProvider !== null ? filteredStickyMap[rawStickyActiveProvider] : undefined;
+  const activeSourceEnvId =
+    state.stickyActiveProviderEnvironmentId ??
+    (rawStickyActiveProvider !== null ? (stickyEnvMap[rawStickyActiveProvider] ?? null) : null);
+  const stickyActiveProvider =
+    rawStickyActiveProvider !== null &&
+    activeSelection !== undefined &&
+    canCarryProviderSelectionToEnvironment({
+      selection: activeSelection,
+      sourceEnvironmentId: activeSourceEnvId,
+      destinationEnvironmentId: targetEnvironmentId,
+      billingSourcesForEnvironment: options?.billingSourcesForEnvironment,
+      sourceBillingSources: options?.sourceBillingSources,
+      destinationBillingSources: options?.billingSources,
+    })
+      ? rawStickyActiveProvider
+      : null;
+  return {
+    modelSelectionByProvider: compactModelSelectionByProvider(filteredStickyMap),
+    activeProvider: stickyActiveProvider,
+  };
+}
+
+function retargetComposerDraftForEnvironment(
+  existingDraft: ComposerThreadDraftState,
+  sourceEnvironmentId: EnvironmentId,
+  destinationEnvironmentId: EnvironmentId,
+  billingSourcesForEnvironment?: ProviderBillingSourcesLookup,
+): ComposerThreadDraftState {
+  if (sourceEnvironmentId === destinationEnvironmentId) {
+    return existingDraft;
+  }
+  const baseDraft = clearStaleFileUploadMetadata(existingDraft, destinationEnvironmentId);
+  const carriedMap: Partial<Record<ProviderInstanceId, ModelSelection>> = {};
+  for (const [rawInstanceId, selection] of Object.entries(baseDraft.modelSelectionByProvider)) {
+    if (!selection) continue;
+    const instanceId = rawInstanceId as ProviderInstanceId;
+    if (
+      canCarryProviderSelectionToEnvironment({
+        selection,
+        sourceEnvironmentId,
+        destinationEnvironmentId,
+        billingSourcesForEnvironment,
+      })
+    ) {
+      carriedMap[instanceId] = selection;
+    }
+  }
+  const activeProvider = baseDraft.activeProvider;
+  const activeSelection =
+    activeProvider !== null ? baseDraft.modelSelectionByProvider[activeProvider] : undefined;
+  const activeTarget = activeSelection ?? activeProvider;
+  let nextActiveProvider: ProviderInstanceId | null = null;
+  let nextExplicit = baseDraft.modelSelectionExplicit;
+  const nextMap: Partial<Record<ProviderInstanceId, ModelSelection>> = { ...carriedMap };
+  if (activeProvider !== null && activeTarget !== null) {
+    if (
+      canCarryProviderSelectionToEnvironment({
+        selection: activeTarget,
+        sourceEnvironmentId,
+        destinationEnvironmentId,
+        billingSourcesForEnvironment,
+      })
+    ) {
+      nextActiveProvider = activeProvider;
+    } else {
+      const sourceSources = billingSourcesForEnvironment?.(sourceEnvironmentId) ?? undefined;
+      const destinationSources =
+        billingSourcesForEnvironment?.(destinationEnvironmentId) ?? undefined;
+      const billedOnSource = !canAutomaticallySelectProvider(activeTarget, sourceSources);
+      const billedOnDestination =
+        destinationSources !== undefined &&
+        !canAutomaticallySelectProvider(activeTarget, destinationSources);
+      if (baseDraft.modelSelectionExplicit === true || billedOnSource || billedOnDestination) {
+        const placeholder = createExplicitBillingAccountRequiredSelection(activeSelection?.model);
+        nextMap[EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID] = placeholder;
+        nextActiveProvider = EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID;
+        nextExplicit = true;
+      } else {
+        nextActiveProvider = null;
+        nextExplicit = undefined;
+      }
+    }
+  } else {
+    nextActiveProvider = null;
+    nextExplicit = undefined;
+  }
+  const compactedMap = compactModelSelectionByProvider(nextMap);
+  if (
+    baseDraft === existingDraft &&
+    Equal.equals(existingDraft.modelSelectionByProvider, compactedMap) &&
+    existingDraft.activeProvider === nextActiveProvider &&
+    existingDraft.modelSelectionExplicit === nextExplicit
+  ) {
+    return existingDraft;
+  }
+  const { modelSelectionExplicit: _previousExplicit, ...retained } = baseDraft;
+  return {
+    ...retained,
+    modelSelectionByProvider: compactedMap,
+    activeProvider: nextActiveProvider,
+    ...(nextExplicit === true ? { modelSelectionExplicit: true as const } : {}),
+  };
 }
 
 export function resolveComposerDraftKey(
@@ -2508,10 +2745,14 @@ export function partializeComposerDraftStoreState(
     stickyModelSelectionByProvider: compactModelSelectionByProvider(
       state.stickyModelSelectionByProvider,
     ),
+    stickyModelSelectionEnvironmentByProvider: compactStickyEnvironmentByProvider(
+      state.stickyModelSelectionEnvironmentByProvider,
+    ),
     stickyOptionsByModelByProvider: compactStickyOptionsByModel(
       state.stickyOptionsByModelByProvider,
     ),
     stickyActiveProvider: state.stickyActiveProvider,
+    stickyActiveProviderEnvironmentId: state.stickyActiveProviderEnvironmentId,
   };
 }
 
@@ -2533,7 +2774,11 @@ function normalizeCurrentPersistedComposerDraftStoreState(
     );
 
   let stickyModelSelectionByProvider: Partial<Record<ProviderInstanceId, ModelSelection>> = {};
+  let stickyModelSelectionEnvironmentByProvider: NonNullable<
+    PersistedComposerDraftStoreState["stickyModelSelectionEnvironmentByProvider"]
+  > = {};
   let stickyActiveProvider: ProviderInstanceId | null = null;
+  let stickyActiveProviderEnvironmentId: EnvironmentId | null = null;
   if (
     normalizedPersistedState.stickyModelSelectionByProvider &&
     typeof normalizedPersistedState.stickyModelSelectionByProvider === "object"
@@ -2541,8 +2786,14 @@ function normalizeCurrentPersistedComposerDraftStoreState(
     stickyModelSelectionByProvider = normalizePersistedModelSelectionByProvider(
       normalizedPersistedState.stickyModelSelectionByProvider,
     );
+    stickyModelSelectionEnvironmentByProvider = compactStickyEnvironmentByProvider(
+      normalizedPersistedState.stickyModelSelectionEnvironmentByProvider,
+    );
     stickyActiveProvider = normalizeProviderInstanceId(
       normalizedPersistedState.stickyActiveProvider,
+    );
+    stickyActiveProviderEnvironmentId = normalizePersistedEnvironmentId(
+      normalizedPersistedState.stickyActiveProviderEnvironmentId,
     );
   } else {
     const stickyModelOptions =
@@ -2570,6 +2821,36 @@ function normalizeCurrentPersistedComposerDraftStoreState(
     stickyActiveProvider = normalizeProviderInstanceId(normalizedPersistedState.stickyProvider);
   }
 
+  const compactedStickyMap = compactModelSelectionByProvider(
+    Object.fromEntries(
+      Object.entries(stickyModelSelectionByProvider).filter(
+        ([instanceId]) => !isExplicitBillingAccountRequiredInstanceId(instanceId),
+      ),
+    ),
+  );
+  const filteredStickyEnvMap: Record<ProviderInstanceId, EnvironmentId> = {};
+  for (const [instanceId, envId] of Object.entries(stickyModelSelectionEnvironmentByProvider)) {
+    if (
+      envId &&
+      !isExplicitBillingAccountRequiredInstanceId(instanceId) &&
+      compactedStickyMap[instanceId as ProviderInstanceId] !== undefined
+    ) {
+      filteredStickyEnvMap[instanceId as ProviderInstanceId] = envId;
+    }
+  }
+  const sanitizedStickyActiveProvider =
+    stickyActiveProvider !== null &&
+    !isExplicitBillingAccountRequiredInstanceId(stickyActiveProvider) &&
+    compactedStickyMap[stickyActiveProvider] !== undefined
+      ? stickyActiveProvider
+      : null;
+  const sanitizedStickyActiveProviderEnvironmentId =
+    sanitizedStickyActiveProvider !== null
+      ? (stickyActiveProviderEnvironmentId ??
+        filteredStickyEnvMap[sanitizedStickyActiveProvider] ??
+        null)
+      : null;
+
   return {
     draftsByThreadKey: normalizePersistedDraftsByThreadId(
       normalizedPersistedState.draftsByThreadKey ?? normalizedPersistedState.draftsByThreadId,
@@ -2577,12 +2858,14 @@ function normalizeCurrentPersistedComposerDraftStoreState(
     ),
     draftThreadsByThreadKey,
     logicalProjectDraftThreadKeyByLogicalProjectKey,
-    stickyModelSelectionByProvider: compactModelSelectionByProvider(stickyModelSelectionByProvider),
+    stickyModelSelectionByProvider: compactedStickyMap,
+    stickyModelSelectionEnvironmentByProvider: filteredStickyEnvMap,
     stickyOptionsByModelByProvider:
       normalizedPersistedState.stickyOptionsByModelByProvider === undefined
-        ? seedStickyOptionsByModel(stickyModelSelectionByProvider)
+        ? seedStickyOptionsByModel(compactedStickyMap)
         : compactStickyOptionsByModel(normalizedPersistedState.stickyOptionsByModelByProvider),
-    stickyActiveProvider,
+    stickyActiveProvider: sanitizedStickyActiveProvider,
+    stickyActiveProviderEnvironmentId: sanitizedStickyActiveProviderEnvironmentId,
   };
 }
 
@@ -2823,8 +3106,10 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
         promotedDraftRedirects: {},
         rewindingThreadKeys: new Set<string>(),
         stickyModelSelectionByProvider: {},
+        stickyModelSelectionEnvironmentByProvider: {},
         stickyOptionsByModelByProvider: {},
         stickyActiveProvider: null,
+        stickyActiveProviderEnvironmentId: null,
         getComposerDraft: (target) => getComposerDraftState(get(), target),
         getDraftSessionByLogicalProjectKey: (logicalProjectKey) => {
           const normalizedLogicalProjectKey = logicalProjectDraftKey(logicalProjectKey);
@@ -2965,15 +3250,19 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               existingThread.environmentId !== projectRef.environmentId &&
               existingDraft !== undefined
             ) {
-              const nextDraft = clearStaleFileUploadMetadata(
+              const nextDraft = retargetComposerDraftForEnvironment(
                 existingDraft,
+                existingThread.environmentId,
                 projectRef.environmentId,
+                options?.billingSourcesForEnvironment,
               );
               if (nextDraft !== existingDraft) {
-                nextDraftsByThreadKey = {
-                  ...state.draftsByThreadKey,
-                  [draftId]: nextDraft,
-                };
+                nextDraftsByThreadKey = { ...state.draftsByThreadKey };
+                if (shouldRemoveDraft(nextDraft)) {
+                  delete nextDraftsByThreadKey[draftId];
+                } else {
+                  nextDraftsByThreadKey[draftId] = nextDraft;
+                }
               }
             }
             const previousDraftThread =
@@ -3117,10 +3406,34 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                 existing.checkoutPullRequest,
               ) &&
               scopedThreadRefsEqual(nextDraftThread.promotedTo, existing.promotedTo);
-            if (isUnchanged) {
+            const existingDraft = state.draftsByThreadKey[threadKey];
+            let nextDraftsByThreadKey = state.draftsByThreadKey;
+            if (
+              existing.environmentId !== nextProjectRef.environmentId &&
+              existingDraft !== undefined
+            ) {
+              const nextDraft = retargetComposerDraftForEnvironment(
+                existingDraft,
+                existing.environmentId,
+                nextProjectRef.environmentId,
+                options.billingSourcesForEnvironment,
+              );
+              if (nextDraft !== existingDraft) {
+                nextDraftsByThreadKey = { ...state.draftsByThreadKey };
+                if (shouldRemoveDraft(nextDraft)) {
+                  delete nextDraftsByThreadKey[threadKey];
+                } else {
+                  nextDraftsByThreadKey[threadKey] = nextDraft;
+                }
+              }
+            }
+            if (isUnchanged && nextDraftsByThreadKey === state.draftsByThreadKey) {
               return state;
             }
             return {
+              ...(nextDraftsByThreadKey !== state.draftsByThreadKey
+                ? { draftsByThreadKey: nextDraftsByThreadKey }
+                : {}),
               draftThreadsByThreadKey: {
                 ...state.draftThreadsByThreadKey,
                 [threadKey]: nextDraftThread,
@@ -3231,12 +3544,13 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             return removeDraftThreadReferences(state, threadKey);
           });
         },
-        setStickyModelSelection: (modelSelection) => {
+        setStickyModelSelection: (modelSelection, environmentId) => {
           const normalized = normalizeModelSelection(modelSelection);
           set((state) => {
-            if (!normalized) {
+            if (!normalized || isExplicitBillingAccountRequiredInstanceId(normalized.instanceId)) {
               return state;
             }
+            const resolvedEnvironmentId = environmentId ?? null;
             const current = state.stickyModelSelectionByProvider[normalized.instanceId];
             // Model-only updates omit options; preserve sticky traits across model switches and new chats.
             const nextSelection =
@@ -3247,28 +3561,44 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               ...state.stickyModelSelectionByProvider,
               [normalized.instanceId]: nextSelection,
             };
-            if (Equal.equals(state.stickyModelSelectionByProvider, nextMap)) {
-              return state.stickyActiveProvider === normalized.instanceId
-                ? state
-                : { stickyActiveProvider: normalized.instanceId };
+            const nextEnvMap: Partial<Record<ProviderInstanceId, EnvironmentId>> = {
+              ...state.stickyModelSelectionEnvironmentByProvider,
+            };
+            if (resolvedEnvironmentId !== null) {
+              nextEnvMap[normalized.instanceId] = resolvedEnvironmentId;
+            } else {
+              delete nextEnvMap[normalized.instanceId];
+            }
+            if (
+              Equal.equals(state.stickyModelSelectionByProvider, nextMap) &&
+              Equal.equals(state.stickyModelSelectionEnvironmentByProvider, nextEnvMap) &&
+              state.stickyActiveProvider === normalized.instanceId &&
+              state.stickyActiveProviderEnvironmentId === resolvedEnvironmentId
+            ) {
+              return state;
             }
             return {
               stickyModelSelectionByProvider: nextMap,
+              stickyModelSelectionEnvironmentByProvider: nextEnvMap,
               stickyActiveProvider: normalized.instanceId,
+              stickyActiveProviderEnvironmentId: resolvedEnvironmentId,
             };
           });
         },
-        applyStickyState: (threadRef) => {
+        applyStickyState: (threadRef, options) => {
           const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
           if (threadKey.length === 0) {
             return;
           }
           set((state) => {
-            const stickyMap = state.stickyModelSelectionByProvider;
-            const stickyActiveProvider = state.stickyActiveProvider;
+            const targetEnvironmentId =
+              options?.targetEnvironmentId !== undefined
+                ? options.targetEnvironmentId
+                : resolveComposerTargetEnvironmentId(state, threadRef, threadKey);
+            const { modelSelectionByProvider: nextMap, activeProvider: stickyActiveProvider } =
+              resolveEligibleStickyState(state, targetEnvironmentId, options);
             const existing = state.draftsByThreadKey[threadKey];
             const base = existing ?? createEmptyThreadDraft();
-            const nextMap = compactModelSelectionByProvider(stickyMap);
             if (
               Equal.equals(base.modelSelectionByProvider, nextMap) &&
               base.activeProvider === stickyActiveProvider &&
@@ -3347,7 +3677,8 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
           });
         },
         setModelSelection: (threadRef, modelSelection, opts) => {
-          const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
+          const currentState = get();
+          const threadKey = resolveComposerDraftKey(currentState, threadRef) ?? "";
           if (threadKey.length === 0) {
             return;
           }
@@ -3448,10 +3779,21 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             );
 
             let nextStickyMap = state.stickyModelSelectionByProvider;
+            let nextStickyEnvMap = state.stickyModelSelectionEnvironmentByProvider;
             let nextOptionsByModel = state.stickyOptionsByModelByProvider;
             let nextStickyActiveProvider = state.stickyActiveProvider;
-            if (options?.persistSticky === true) {
+            let nextStickyActiveProviderEnvironmentId = state.stickyActiveProviderEnvironmentId;
+            const shouldPersistSticky =
+              options?.persistSticky === true &&
+              !isExplicitBillingAccountRequiredInstanceId(instanceKey);
+            if (shouldPersistSticky) {
+              const resolvedEnvironmentId = resolveComposerTargetEnvironmentId(
+                state,
+                threadRef,
+                threadKey,
+              );
               nextStickyMap = { ...state.stickyModelSelectionByProvider };
+              nextStickyEnvMap = { ...state.stickyModelSelectionEnvironmentByProvider };
               const stickyBase =
                 nextStickyMap[instanceKey] ??
                 base.modelSelectionByProvider[instanceKey] ??
@@ -3489,9 +3831,27 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                   [instanceKey]: rememberedByModel,
                 };
               }
-              nextStickyActiveProvider = options.instanceId
+              if (nextStickyMap[instanceKey] !== undefined) {
+                if (resolvedEnvironmentId !== null) {
+                  nextStickyEnvMap[instanceKey] = resolvedEnvironmentId;
+                } else {
+                  delete nextStickyEnvMap[instanceKey];
+                }
+              }
+              const candidateActiveProvider = options.instanceId
                 ? instanceKey
                 : (base.activeProvider ?? instanceKey);
+              if (
+                !isExplicitBillingAccountRequiredInstanceId(candidateActiveProvider) &&
+                nextStickyMap[candidateActiveProvider] !== undefined
+              ) {
+                nextStickyActiveProvider = candidateActiveProvider;
+                nextStickyActiveProviderEnvironmentId =
+                  candidateActiveProvider === instanceKey
+                    ? resolvedEnvironmentId
+                    : (nextStickyEnvMap[candidateActiveProvider] ??
+                      state.stickyActiveProviderEnvironmentId);
+              }
             }
 
             const { modelSelectionExplicit: _previousExplicit, ...restBase } = base;
@@ -3510,11 +3870,13 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
 
             return {
               draftsByThreadKey: nextDraftsByThreadKey,
-              ...(options?.persistSticky === true
+              ...(shouldPersistSticky
                 ? {
                     stickyModelSelectionByProvider: nextStickyMap,
+                    stickyModelSelectionEnvironmentByProvider: nextStickyEnvMap,
                     stickyOptionsByModelByProvider: nextOptionsByModel,
                     stickyActiveProvider: nextStickyActiveProvider,
+                    stickyActiveProviderEnvironmentId: nextStickyActiveProviderEnvironmentId,
                   }
                 : {}),
             };
@@ -4527,8 +4889,12 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
           logicalProjectDraftThreadKeyByLogicalProjectKey:
             normalizedPersisted.logicalProjectDraftThreadKeyByLogicalProjectKey,
           stickyModelSelectionByProvider: normalizedPersisted.stickyModelSelectionByProvider ?? {},
+          stickyModelSelectionEnvironmentByProvider:
+            normalizedPersisted.stickyModelSelectionEnvironmentByProvider ?? {},
           stickyOptionsByModelByProvider: normalizedPersisted.stickyOptionsByModelByProvider ?? {},
           stickyActiveProvider: normalizedPersisted.stickyActiveProvider ?? null,
+          stickyActiveProviderEnvironmentId:
+            normalizedPersisted.stickyActiveProviderEnvironmentId ?? null,
         };
       },
     },

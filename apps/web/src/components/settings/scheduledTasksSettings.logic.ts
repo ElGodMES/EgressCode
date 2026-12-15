@@ -30,6 +30,10 @@ import {
   resolveProjectSettings,
   type LegacyProjectSettingsFields,
 } from "@egresscode/shared/projectSettings";
+import {
+  canAutomaticallySelectProvider,
+  canAutomaticallySubstituteProvider,
+} from "@egresscode/shared/usageLimits";
 import { getActiveLocale, m, type MessageResolver } from "../../i18n/messages";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 
@@ -427,6 +431,7 @@ export function scheduledTaskDefaultModel(
   project: (LegacyProjectSettingsFields & { readonly id: ProjectId }) | null,
   entries: readonly ProviderInstanceEntry[],
 ): ModelSelection | null {
+  const billingSources = { providers: entries, settings };
   const available = entries.filter(
     (entry) =>
       entry.enabled &&
@@ -434,20 +439,40 @@ export function scheduledTaskDefaultModel(
       entry.isAvailable &&
       entry.snapshot.auth.status !== "unauthenticated",
   );
+  const isAvailableSelection = (selection: ModelSelection): boolean =>
+    available.some((entry) => {
+      if (entry.instanceId !== selection.instanceId) return false;
+      const model = entry.models.find((candidate) => candidate.slug === selection.model);
+      if (model?.isLegacy === true) return false;
+      if (!canAutomaticallySelectProvider(entry, billingSources)) {
+        if (!model) return false;
+        const hiddenModels =
+          settings.providerModelPreferences?.[entry.instanceId]?.hiddenModels ?? [];
+        if (!model.isCustom && hiddenModels.includes(model.slug)) return false;
+      }
+      return true;
+    });
+
   const configured = resolveProjectSettings(settings, project?.id ?? null, project).settings
     .defaultModelSelection;
-  for (const selection of [configured, settings.defaultModelSelection]) {
-    if (
-      selection &&
-      available.some(
-        (entry) =>
-          entry.instanceId === selection.instanceId &&
-          entry.models.find((model) => model.slug === selection.model)?.isLegacy !== true,
-      )
-    )
-      return selection;
+  if (configured !== null) {
+    if (isAvailableSelection(configured)) return configured;
+    if (!canAutomaticallySelectProvider(configured, billingSources)) return null;
   }
-  const models = available.flatMap((entry) =>
+  const serverDefault = settings.defaultModelSelection;
+  if (
+    serverDefault !== null &&
+    isAvailableSelection(serverDefault) &&
+    (configured === null
+      ? canAutomaticallySelectProvider(serverDefault, billingSources)
+      : canAutomaticallySubstituteProvider(configured, serverDefault, billingSources))
+  ) {
+    return serverDefault;
+  }
+  const automaticEntries = available.filter((entry) =>
+    canAutomaticallySelectProvider(entry, billingSources),
+  );
+  const models = automaticEntries.flatMap((entry) =>
     entry.models
       .filter((model) => !model.isLegacy)
       .map((model) => ({ instanceId: entry.instanceId, model })),

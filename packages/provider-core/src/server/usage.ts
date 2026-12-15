@@ -2,6 +2,7 @@ import {
   UsageProviderKind,
   type ProviderInstanceId,
   type ServerSettings,
+  type UsageCategoryCost,
   type UsageReadError,
   type UsageSource,
   type UsageTokenTotals,
@@ -19,6 +20,7 @@ export const PROVIDER_DRIVER_TO_USAGE_PROVIDER: Readonly<Record<string, UsagePro
   codex: "codex",
   grok: "grok",
   cursor: "cursor",
+  openai: "openai",
   opencode: "opencode",
   antigravity: "antigravity",
   pi: "pi",
@@ -49,6 +51,9 @@ export interface UsageRecord {
   /** The part of `totals.cacheCreationTokens` written with a 1-hour TTL. */
   readonly cacheCreation1hTokens?: number;
   readonly reportedCostUsd: number | null;
+  /** Local model-priced category estimate when a provider uses rates/TTLs outside LiteLLM (e.g. OpenAI 30m/12h cache writes). */
+  readonly estimatedCategoryCostUsd?: UsageCategoryCost;
+  readonly estimatedCacheSavingsUsd?: number;
   readonly speed: UsageSpeed;
   readonly unresolvedServiceTierTurnId?: string;
   readonly dedupeKey: string | null;

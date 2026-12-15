@@ -35,6 +35,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
+import * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import { restartContinuationRun } from "./RestartContinuation.ts";
 
@@ -1274,12 +1275,18 @@ it.effect("reads the run that owns a background roster, not a queued or resumed 
 );
 
 it.effect.each([
-  ["a wake cut before it started", { status: "starting", startedAt: null }],
+  ["a wake cut before it started", { status: "starting", startedAt: null }, false],
   [
     "a prompt the provider never accepted",
     { status: "running", activeAttemptId: RunAttemptId.make("attempt:unaccepted") },
+    false,
   ],
-] as const)("wakes the run whose subagent lost its shell, past %s", ([, later]) =>
+  [
+    "an OpenCode2 turn marked unsent",
+    { status: "running", activeAttemptId: RunAttemptId.make("attempt:oc2-unsent") },
+    true,
+  ],
+] as const)("wakes the run whose subagent lost its shell, past %s", ([, later, withUnsentTurn]) =>
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
@@ -1309,12 +1316,40 @@ it.effect.each([
       },
     });
     const settledRun = yield* createRun(threadId, "completed", { providerThreadId });
-    yield* createRun(threadId, later.status, {
+    const laterRunId = yield* createRun(threadId, later.status, {
       ordinal: 2,
       providerThreadId,
       completedAt: null,
       ...later,
     });
+    if (withUnsentTurn && "activeAttemptId" in later && later.activeAttemptId !== undefined) {
+      const ocDriver = ProviderDriverKind.make("opencode");
+      yield* projections.apply({
+        id: EventId.make(`event:${threadId}:unsent-turn`),
+        type: "provider-turn.updated",
+        threadId,
+        runId: laterRunId,
+        nodeId: NodeId.make(`node:${laterRunId}`),
+        driver: ocDriver,
+        providerInstanceId,
+        occurredAt: now,
+        payload: ProviderAdapter.markPromptUnsent({
+          id: ProviderTurnId.make(`turn:${laterRunId}`),
+          providerThreadId,
+          nodeId: NodeId.make(`node:${laterRunId}`),
+          runAttemptId: later.activeAttemptId,
+          nativeTurnRef: {
+            driver: ocDriver,
+            nativeId: `msg_ec_turn_ses_proj:${later.activeAttemptId}`,
+            strength: "weak" as const,
+          },
+          ordinal: 2,
+          status: "failed" as const,
+          startedAt: now,
+          completedAt: now,
+        }),
+      });
+    }
     yield* projections.apply({
       id: EventId.make(`event:${threadId}:roster`),
       type: "provider-thread.updated",

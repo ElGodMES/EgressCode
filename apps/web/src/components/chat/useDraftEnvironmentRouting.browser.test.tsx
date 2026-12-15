@@ -10,6 +10,7 @@ import {
   scopeThreadRef,
 } from "@egresscode/client-runtime/environment";
 import { createModelSelection } from "@egresscode/shared/model";
+import { EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID } from "@egresscode/shared/usageLimits";
 import { DEFAULT_UNIFIED_SETTINGS } from "@egresscode/contracts/settings";
 import {
   EnvironmentId,
@@ -332,14 +333,14 @@ it.each([
     model: "sol",
   },
 ])("$name when the draft switches machine by hand", async ({ explicit, remoteDefault, model }) => {
-  const { b, draftId, input, store } = fanoutSetup();
+  const { a, b, draftId, input, store } = fanoutSetup();
   const codex = ProviderInstanceId.make("codex");
   resources.projects = resources.projects.map((project) =>
     project.environmentId === b && remoteDefault
       ? { ...project, defaultModelSelection: createModelSelection(codex, "luna") }
       : project,
   );
-  store.setStickyModelSelection(createModelSelection(codex, "sol"));
+  store.setStickyModelSelection(createModelSelection(codex, "sol"), a);
   store.setModelSelection(draftId, createModelSelection(codex, "sol"), { explicit });
   await using screen = await render(
     <Harness
@@ -352,4 +353,96 @@ it.each([
   expect(draft?.activeProvider).toBe(codex);
   expect(draft?.modelSelectionByProvider[codex]?.model).toBe(model);
   expect(draft?.modelSelectionExplicit === true).toBe(explicit);
+});
+
+it("keeps native OpenAI drafts from auto-routing to another machine sharing the same instanceId/model and requires destination choice on manual switch", async () => {
+  const { a, b, draftId, input, store, selectionsOn } = fanoutSetup();
+  const workOpenAi = ProviderInstanceId.make("work");
+  const openAiDriver = ProviderDriverKind.make("openai");
+  const codex = ProviderInstanceId.make("codex");
+  const openAiProvider = {
+    instanceId: workOpenAi,
+    driver: openAiDriver,
+    enabled: true,
+    installed: true,
+    status: "ready",
+    availability: "available",
+    auth: { status: "authenticated" },
+    models: [{ slug: "gpt-6-luna", name: "GPT-6 Luna", isCustom: false, capabilities: null }],
+  } as unknown as ServerProvider;
+  const providersByEnvironment = new Map<EnvironmentId, ReadonlyArray<ServerProvider>>([
+    [a, [...(input.providersByEnvironment.get(a) ?? []), openAiProvider]],
+    [b, [...(input.providersByEnvironment.get(b) ?? []), openAiProvider]],
+  ]);
+
+  // 1. Automatic pre-send refresh must only consider the draft's current machine (a), never b.
+  store.setDraftThreadContext(draftId, {
+    environmentSelection: "auto",
+    loadBalancedEnvironmentId: a,
+  });
+  store.setModelSelection(draftId, createModelSelection(workOpenAi, "gpt-6-luna"), {
+    explicit: true,
+  });
+  appAtomRegistry.set(selectionsOn(a), null);
+  resources.refreshSelection.mockClear();
+  resources.refreshSelection.mockImplementation(async (ids) => ids[0] ?? null);
+  {
+    await using screen = await render(
+      <Harness
+        input={{
+          ...input,
+          automaticEnvironment: true,
+          providersByEnvironment,
+          activeProviderInstanceId: workOpenAi,
+          selectedProvider: openAiDriver,
+          draftThread: store.getDraftSession(draftId),
+        }}
+      />,
+    );
+    await screen.getByRole("button", { name: "Send" }).click();
+    await vi.waitFor(() => expect(resources.refreshSelection).toHaveBeenCalled());
+    expect(resources.refreshSelection).toHaveBeenCalledWith([a]);
+    expect(store.getDraftSession(draftId)?.environmentId).toBe(a);
+  }
+
+  // 2. Manual switch on a single-model native OpenAI draft requires destination-specific choice on b.
+  //    Multi-model fanout keeps Codex but requires destination choice for the OpenAI entry.
+  store.setDraftThreadContext(draftId, {
+    environmentSelection: "manual",
+    loadBalancedEnvironmentId: null,
+  });
+  store.setModelSelection(draftId, createModelSelection(workOpenAi, "gpt-6-luna"), {
+    explicit: true,
+  });
+  appAtomRegistry.set(selectionsOn(a), [
+    createModelSelection(codex, "gpt-5.4"),
+    createModelSelection(workOpenAi, "gpt-6-luna"),
+  ]);
+  appAtomRegistry.set(selectionsOn(b), null);
+  {
+    await using screen = await render(
+      <Harness
+        input={{
+          ...input,
+          automaticEnvironment: false,
+          providersByEnvironment,
+          activeProviderInstanceId: workOpenAi,
+          selectedProvider: openAiDriver,
+          draftThread: store.getDraftSession(draftId),
+        }}
+      />,
+    );
+    await screen.getByRole("button", { name: `Switch to ${b}` }).click();
+    await expect.element(screen.getByText(b)).toBeInTheDocument();
+  }
+
+  const switchedDraft = store.getComposerDraft(draftId);
+  expect(switchedDraft?.activeProvider).toBe(EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID);
+  expect(
+    switchedDraft?.modelSelectionByProvider[EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID]?.model,
+  ).toBe("gpt-6-luna");
+  expect(appAtomRegistry.get(selectionsOn(b))).toEqual([
+    createModelSelection(codex, "gpt-5.4"),
+    createModelSelection(EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID, "gpt-6-luna"),
+  ]);
 });

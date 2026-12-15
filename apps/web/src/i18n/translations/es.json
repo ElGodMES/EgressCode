@@ -9986,5 +9986,9 @@
   "b5261596d78624ee": "Resumen de la observación",
   "4457a2552bb5fbf5": "{count, plural, one {{count} registro} other {{count} registros}}",
   "5f4bea355d230d22": "Revisión {revision}",
-  "a0cc19e60dd99851": "Abrir uso"
+  "a0cc19e60dd99851": "Abrir uso",
+  "b61061d5e49140ae": "Elige una cuenta y un modelo",
+  "536a820f2ff726da": "Selecciona al menos un modelo.",
+  "0f8c550a6c396668": "El enlace solicitó {provider} ({model}). Elige una cuenta y un modelo antes de enviar.",
+  "246e91fb59dc9bd0": "El enlace solicitó {provider}. Elige una cuenta y un modelo antes de enviar."
 }

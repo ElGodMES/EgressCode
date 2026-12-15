@@ -1573,4 +1573,247 @@ describe("UsageLimitRecoveryWorker choice sweep", () => {
         }).pipe(Effect.provide(layer));
       }),
   );
+
+  it.effect(
+    "offers reset-only recovery and preserves opted-in same-account resume for OpenAI while excluding cross-provider alternates and unrecoverable failures",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs);
+        const openAiNamedId = ProviderInstanceId.make("openai-billed");
+        const openAiOtherId = ProviderInstanceId.make("openai-other");
+        const openAiProvider = {
+          ...alternateProvider,
+          instanceId: openAiNamedId,
+          driver: ProviderDriverKind.make("openai"),
+          provider: ProviderDriverKind.make("openai"),
+          models: [
+            {
+              slug: "gpt-6.2-sol",
+              name: "GPT-6.2 Sol",
+              isCustom: false,
+              isDefault: true,
+              capabilities: null,
+            },
+          ],
+        };
+        const openAiOtherProvider = {
+          ...openAiProvider,
+          instanceId: openAiOtherId,
+        };
+        const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+        const codexCandidate = failedThread(60_000, -10_000);
+        const openAiFutureReset = failedThread(60_000, -10_000, {
+          id: ThreadId.make("thread:openai-limited"),
+          modelSelection: { instanceId: openAiNamedId, model: "gpt-6.2-sol" },
+        });
+        // Previously opted in to wait until reset, and the reset window has elapsed.
+        const optedInResetAt = DateTime.formatIso(DateTime.makeUnsafe(nowMs - 5_000));
+        const openAiOptedInReady = failedThread(20_000, 5_000, {
+          id: ThreadId.make("thread:openai-opted-in"),
+          modelSelection: { instanceId: openAiNamedId, model: "gpt-6.2-sol" },
+          limitRecovery: {
+            runId: RunId.make("run:limited"),
+            resetAt: optedInResetAt,
+            autoResume: true,
+            snooze: false,
+          },
+        });
+        // No reset timestamp (e.g. $0 balance / insufficient quota): no offer, no retry.
+        const openAiNoReset = failedThread(60_000, -10_000, {
+          id: ThreadId.make("thread:openai-no-reset"),
+          modelSelection: { instanceId: openAiNamedId, model: "gpt-6.2-sol" },
+          usageLimitResetAt: null,
+        });
+        // Ambiguous / non-usage_limit failure: no implicit retry or offer.
+        const openAiAmbiguous = failedThread(60_000, -10_000, {
+          id: ThreadId.make("thread:openai-ambiguous"),
+          modelSelection: { instanceId: openAiNamedId, model: "gpt-6.2-sol" },
+          lastErrorClass: "provider_error",
+        });
+        const layer = UsageLimitRecoveryWorker.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Scheduler.layer,
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getLimitRecoveryCandidates: () =>
+                  Effect.succeed([
+                    codexCandidate,
+                    openAiFutureReset,
+                    openAiOptedInReady,
+                    openAiNoReset,
+                    openAiAmbiguous,
+                  ]),
+                getLimitRecoveryWakeAt: () => Effect.succeed(null),
+              }),
+              Layer.mock(ThreadManagement.ThreadManagementService)({
+                dispatch: (command) =>
+                  Ref.update(dispatched, (list) => [...list, command]).pipe(
+                    Effect.as({ sequence: 1, replayed: false } as never),
+                  ),
+              }),
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                streamDomainEvents: Stream.never,
+              }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([
+                  openAiProvider,
+                  openAiOtherProvider,
+                  alternateProvider,
+                ]),
+              }),
+              Layer.mock(ServerSettings.ServerSettingsService)({
+                getSettings: Effect.succeed({
+                  ...DEFAULT_SERVER_SETTINGS,
+                  autoResumeLimitedThreads: false,
+                  snoozeLimitedThreads: false,
+                  fallbackModelSelection: { instanceId: openAiNamedId, model: "gpt-6.2-sol" },
+                  providerInstances: {
+                    ...DEFAULT_SERVER_SETTINGS.providerInstances,
+                    [openAiNamedId]: {
+                      driver: ProviderDriverKind.make("openai"),
+                      enabled: true,
+                    },
+                    [openAiOtherId]: {
+                      driver: ProviderDriverKind.make("openai"),
+                      enabled: true,
+                    },
+                  },
+                }),
+                streamChanges: Stream.never,
+              }),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          yield* TestClock.adjust("5 seconds");
+          const commands = yield* Ref.get(dispatched);
+          // Future-reset OpenAI thread receives a reset-only choice offer with zero alternates.
+          const openAiOffer = commands.find(
+            (command) =>
+              command.type === "thread.usage-limit-choice.offer" &&
+              command.threadId === ThreadId.make("thread:openai-limited"),
+          );
+          assert.isDefined(openAiOffer);
+          if (openAiOffer?.type === "thread.usage-limit-choice.offer") {
+            assert.equal(openAiOffer.resetAt, openAiFutureReset.usageLimitResetAt);
+            assert.deepEqual(openAiOffer.alternates, []);
+          }
+          // Previously opted-in OpenAI thread resumes on the same account/model after reset.
+          const optedInResume = commands.find(
+            (command) =>
+              command.type === "message.dispatch" &&
+              command.threadId === ThreadId.make("thread:openai-opted-in"),
+          );
+          assert.isDefined(optedInResume);
+          // No-reset ($0 / quota) and ambiguous failures receive no offer or retry.
+          assert.deepEqual(
+            commands.filter(
+              (command) =>
+                "threadId" in command &&
+                (command.threadId === ThreadId.make("thread:openai-no-reset") ||
+                  command.threadId === ThreadId.make("thread:openai-ambiguous")),
+            ),
+            [],
+          );
+          // Neither Codex nor OpenAI is ever offered an OpenAI alternate.
+          const offeredOpenAiAlternates = commands.flatMap((command) =>
+            command.type === "thread.usage-limit-choice.offer"
+              ? command.alternates.filter(
+                  (alt) =>
+                    alt.selection.instanceId === openAiNamedId ||
+                    alt.selection.instanceId === openAiOtherId,
+                )
+              : [],
+          );
+          assert.deepEqual(offeredOpenAiAlternates, []);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "preserves auto-resume arming and reset-only offer for a named OpenAI thread when its runtime snapshot is missing while excluding alternates",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs);
+        const openAiNamedId = ProviderInstanceId.make("openai-missing-snap");
+        const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+        const armed = yield* Ref.make<ReadonlyArray<ThreadId>>([]);
+        const openAiCandidate = failedThread(60_000, -10_000, {
+          id: ThreadId.make("thread:openai-missing-snap"),
+          modelSelection: { instanceId: openAiNamedId, model: "gpt-6.2-sol" },
+        });
+        const codexCandidate = failedThread(60_000, -10_000, {
+          id: ThreadId.make("thread:codex-with-openai-fallback"),
+        });
+        const layer = UsageLimitRecoveryWorker.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Scheduler.layer,
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getLimitRecoveryCandidates: () => Effect.succeed([openAiCandidate, codexCandidate]),
+                getLimitRecoveryWakeAt: () => Effect.succeed(null),
+              }),
+              Layer.mock(ThreadManagement.ThreadManagementService)({
+                dispatch: (command) =>
+                  Ref.update(dispatched, (list) => [...list, command]).pipe(
+                    Effect.as({ sequence: 1, replayed: false } as never),
+                  ),
+              }),
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                streamDomainEvents: Stream.never,
+                autoArmLimitRecovery: (input) =>
+                  Ref.update(armed, (ids) => [...ids, input.threadId]),
+              }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                // Snapshot for openai-missing-snap is absent; claudeAgent alternate is ready.
+                getProviders: Effect.succeed([alternateProvider]),
+              }),
+              Layer.mock(ServerSettings.ServerSettingsService)({
+                getSettings: Effect.succeed({
+                  ...DEFAULT_SERVER_SETTINGS,
+                  autoResumeLimitedThreads: true,
+                  snoozeLimitedThreads: false,
+                  fallbackModelSelection: { instanceId: openAiNamedId, model: "gpt-6.2-sol" },
+                  providerInstances: {
+                    ...DEFAULT_SERVER_SETTINGS.providerInstances,
+                    [openAiNamedId]: {
+                      driver: ProviderDriverKind.make("openai"),
+                      enabled: false,
+                    },
+                  },
+                }),
+                streamChanges: Stream.never,
+              }),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          yield* TestClock.adjust("5 seconds");
+          const commands = yield* Ref.get(dispatched);
+          const openAiOffer = commands.find(
+            (command) =>
+              command.type === "thread.usage-limit-choice.offer" &&
+              command.threadId === ThreadId.make("thread:openai-missing-snap"),
+          );
+          assert.isDefined(openAiOffer);
+          if (openAiOffer?.type === "thread.usage-limit-choice.offer") {
+            assert.equal(openAiOffer.resetAt, openAiCandidate.usageLimitResetAt);
+            assert.deepEqual(openAiOffer.alternates, []);
+          }
+          assert.include(yield* Ref.get(armed), ThreadId.make("thread:openai-missing-snap"));
+          const codexOffer = commands.find(
+            (command) =>
+              command.type === "thread.usage-limit-choice.offer" &&
+              command.threadId === ThreadId.make("thread:codex-with-openai-fallback"),
+          );
+          assert.isDefined(codexOffer);
+          if (codexOffer?.type === "thread.usage-limit-choice.offer") {
+            assert.deepEqual(
+              codexOffer.alternates.map((alt) => alt.selection.instanceId),
+              [alternateProvider.instanceId],
+            );
+          }
+        }).pipe(Effect.provide(layer));
+      }),
+  );
 });

@@ -9,10 +9,12 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- CLI fast path reads @path arguments without loading Effect FileSystem.
 import * as NodeFSP from "node:fs/promises";
-import * as NodeModule from "node:module";
 
 import { discardResponseBody, responsePayloads } from "@egresscode/shared/mcpResponsePayloads";
 import { stripLessonCreationReceipt } from "./lessonCreationReceipt.ts";
+import { createLongTimeoutMcpFetch, MCP_BRIDGE_HEADERS_TIMEOUT_MS } from "./longTimeoutMcpFetch.ts";
+
+export { createLongTimeoutMcpFetch, MCP_BRIDGE_HEADERS_TIMEOUT_MS };
 
 /** ACP mandates stdio MCP support; HTTP/SSE support varies. */
 
@@ -41,50 +43,7 @@ interface JsonRpcEnvelope {
 }
 
 const MCP_PROTOCOL_VERSION = "2025-06-18";
-export const MCP_BRIDGE_HEADERS_TIMEOUT_MS = 15 * 60 * 1_000;
 const SESSION_TERMINATE_TIMEOUT_MS = 5_000;
-
-interface UndiciAgent {
-  close(): Promise<void>;
-}
-
-interface UndiciModule {
-  readonly Agent?: new (options: {
-    readonly allowH2?: boolean;
-    readonly headersTimeout?: number;
-    readonly bodyTimeout?: number;
-  }) => UndiciAgent;
-  readonly fetch?: (
-    url: string,
-    init?: Omit<RequestInit, "dispatcher"> & { readonly dispatcher?: UndiciAgent },
-  ) => Promise<Response>;
-}
-
-export function createLongTimeoutMcpFetch(): {
-  readonly fetchImplementation: (url: string, init?: RequestInit) => Promise<Response>;
-  readonly close: () => Promise<void>;
-} {
-  try {
-    const undici = NodeModule.createRequire(import.meta.url)("undici") as UndiciModule;
-    if (typeof undici.Agent !== "function" || typeof undici.fetch !== "function") {
-      return { fetchImplementation: fetch, close: () => Promise.resolve() };
-    }
-    const undiciFetch = undici.fetch;
-    const agent = new undici.Agent({
-      allowH2: false,
-      headersTimeout: MCP_BRIDGE_HEADERS_TIMEOUT_MS,
-      bodyTimeout: 0,
-    });
-    return {
-      // Pair undici's Agent with its own fetch so Electron/Node 22-24's older
-      // built-in undici does not pass an incompatible handler to undici 8.
-      fetchImplementation: (url, init) => undiciFetch(url, { ...init, dispatcher: agent }),
-      close: () => agent.close().catch(() => undefined),
-    };
-  } catch {
-    return { fetchImplementation: fetch, close: () => Promise.resolve() };
-  }
-}
 
 export interface AcpMcpStdioBridgeOptions {
   readonly endpoint: string;

@@ -89,10 +89,28 @@ describe("applyUsageLimitsUpdate", () => {
     ).toEqual({ checkedAt, windows: [weekly], unavailable: { reason: "probeFailed" } });
   });
 
-  it("preserves reset credits and a $0 cap when a streamed window update changes usage", () => {
+  it("preserves reset credits, localBudget, and a $0 cap when a streamed window update changes usage", () => {
     const resetCredits = { availableCount: 2, nextExpiresAt: "2026-10-01T00:00:00.000Z" };
+    const localBudget = {
+      scope: "application" as const,
+      periodStartAt: "2026-09-01T00:00:00.000Z",
+      periodEndAt: "2026-10-01T00:00:00.000Z",
+      anchorDay: 1,
+      monthlySpendLimitMicroUsd: 50_000,
+      settledSpendMicroUsd: 12_500,
+      activeReservedMicroUsd: 3_000,
+      unresolvedHoldMicroUsd: 0,
+      totalCommittedMicroUsd: 15_500,
+      remainingMicroUsd: 34_500,
+      activeConcurrentRequests: 1,
+      maxConcurrentRequests: 2,
+      maxOutputTokens: 4096,
+      unresolvedRequestCount: 0,
+      blockedByZeroCap: false,
+      isLocalEstimateOnly: true as const,
+    };
     const next = applyUsageLimitsUpdate({
-      previous: { ...published, resetCredits, zeroSpendCap: true },
+      previous: { ...published, resetCredits, zeroSpendCap: true, localBudget },
       checkedAt: "2026-09-03T12:00:05.000Z",
       update: { windows: [{ ...session, usedPercent: 55 }] },
     });
@@ -102,6 +120,7 @@ describe("applyUsageLimitsUpdate", () => {
       windows: [{ ...session, usedPercent: 55 }, weekly],
       resetCredits,
       zeroSpendCap: true,
+      localBudget,
     });
   });
 });
@@ -134,6 +153,66 @@ describe("resolveUsageLimitsAfterProbe", () => {
     const newer = { ...probed, checkedAt: "2026-09-03T12:00:06.000Z" };
     expect(resolveUsageLimitsAfterProbe({ published: live, probed: sameTime })).toEqual(sameTime);
     expect(resolveUsageLimitsAfterProbe({ published: live, probed: newer })).toEqual(newer);
+  });
+
+  it("preserves newer published localBudget and zeroSpendCap transitions over an older probe", () => {
+    const baseBudget = {
+      scope: "application" as const,
+      periodStartAt: "2026-09-01T00:00:00.000Z",
+      periodEndAt: "2026-10-01T00:00:00.000Z",
+      anchorDay: 1,
+      settledSpendMicroUsd: 0,
+      activeReservedMicroUsd: 0,
+      unresolvedHoldMicroUsd: 0,
+      totalCommittedMicroUsd: 0,
+      activeConcurrentRequests: 0,
+      maxConcurrentRequests: 2,
+      maxOutputTokens: 4096,
+      unresolvedRequestCount: 0,
+      isLocalEstimateOnly: true as const,
+    };
+    const zeroCapLimits = {
+      checkedAt: "2026-09-03T12:00:00.000Z",
+      windows: [],
+      zeroSpendCap: true,
+      localBudget: {
+        ...baseBudget,
+        monthlySpendLimitMicroUsd: 0,
+        remainingMicroUsd: 0,
+        blockedByZeroCap: true,
+      },
+    };
+    const fundedLimits = {
+      checkedAt: "2026-09-03T12:00:05.000Z",
+      windows: [
+        {
+          id: "openai-local-monthly-spend",
+          kind: "monthly" as const,
+          label: "Local monthly cap",
+          usedPercent: 25,
+          resetsAt: "2026-10-01T00:00:00.000Z",
+        },
+      ],
+      localBudget: {
+        ...baseBudget,
+        monthlySpendLimitMicroUsd: 50_000,
+        settledSpendMicroUsd: 12_500,
+        totalCommittedMicroUsd: 12_500,
+        remainingMicroUsd: 37_500,
+        blockedByZeroCap: false,
+      },
+    };
+
+    // Newer funded live update beats older $0-cap probe and drops stale zeroSpendCap.
+    expect(
+      resolveUsageLimitsAfterProbe({ published: fundedLimits, probed: zeroCapLimits }),
+    ).toEqual(fundedLimits);
+
+    // Newer $0-cap live update beats older funded probe and restores zeroSpendCap.
+    const newerZeroCap = { ...zeroCapLimits, checkedAt: "2026-09-03T12:00:10.000Z" };
+    expect(resolveUsageLimitsAfterProbe({ published: newerZeroCap, probed: fundedLimits })).toEqual(
+      newerZeroCap,
+    );
   });
 
   it("keeps the last good windows through a failed probe but not an unsupported one", () => {

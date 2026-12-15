@@ -12,10 +12,16 @@ import {
 import * as Schema from "effect/Schema";
 
 import {
+  canAuthorizeNamedTeam,
+  constrainSoloExecutionDecision,
   evaluateAdaptiveExecution,
   evaluateInFlightTransition,
   extractTaskSignalProfile,
+  isSlashCommandPrompt,
   resolveAdaptiveContextByteBudget,
+  resolveAdaptiveContextCeilingBytes,
+  resolveSoloBaselineCapabilities,
+  resolveSoloExecutionSettings,
   sanitizeRationaleSummary,
 } from "./adaptiveRouter.ts";
 import { resolveValidatedProviderCapabilities } from "./server/capabilityDiscovery.ts";
@@ -328,6 +334,114 @@ describe("adaptiveRouter: Mode A/B/C/D routing", () => {
     expect(decision.resolvedMode).not.toBe("team");
     expect(decision.maxParallelAgents).toBe(1);
     expect(decision.reasonCodes).toContain("runtime_mode_supervised_cap");
+  });
+
+  it("keeps auto teamPolicy:disabled non-delegating, preserves explicit team overrides with provider restrictions, and shares context ceilings", () => {
+    const disabledAutoUncertain = evaluateAdaptiveExecution({
+      prompt: "Investigate why intermittent queue delays occur and compare tradeoffs.",
+      settings: {
+        ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+        executionMode: "auto",
+        capabilities: {
+          scratchpadPolicy: "disabled",
+          checklistPolicy: "disabled",
+          teamPolicy: "disabled",
+        },
+      },
+      decidedAt: FIXED_TIMESTAMP,
+    });
+    expect(disabledAutoUncertain.resolvedMode).toBe("native");
+    expect(disabledAutoUncertain.activatedCapabilities).toEqual([]);
+
+    const explicitTeamOverDisabledPolicy = evaluateAdaptiveExecution({
+      prompt: "Refactor server auth and web login flow across multiple modules.",
+      settings: {
+        ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+        executionMode: "team",
+        capabilities: {
+          scratchpadPolicy: "auto",
+          checklistPolicy: "auto",
+          teamPolicy: "disabled",
+        },
+      },
+      decidedAt: FIXED_TIMESTAMP,
+    });
+    expect(explicitTeamOverDisabledPolicy.resolvedMode).toBe("team");
+    expect(explicitTeamOverDisabledPolicy.activatedCapabilities).toContain("team");
+
+    const explicitTeamBlockedByProvider = evaluateAdaptiveExecution({
+      prompt: "Refactor server auth and web login flow across multiple modules.",
+      settings: {
+        ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+        executionMode: "team",
+        capabilities: {
+          scratchpadPolicy: "auto",
+          checklistPolicy: "auto",
+          teamPolicy: "disabled",
+        },
+      },
+      providerCapabilities: makeProviderCapabilities({
+        supportsMcpTools: false,
+        supportsSubagents: false,
+      }),
+      decidedAt: FIXED_TIMESTAMP,
+    });
+    expect(explicitTeamBlockedByProvider.resolvedMode).toBe("augmented");
+    expect(explicitTeamBlockedByProvider.reasonCodes).toContain(
+      "provider_lacks_delegation_fallback",
+    );
+    expect(explicitTeamBlockedByProvider.activatedCapabilities).not.toContain("team");
+    expect(explicitTeamBlockedByProvider.maxParallelAgents).toBe(1);
+
+    expect(resolveAdaptiveContextCeilingBytes({})).toBeUndefined();
+    expect(
+      resolveAdaptiveContextCeilingBytes({
+        usageSaver: {
+          mode: "custom",
+          preserveVerificationQuality: true,
+          customBudget: { maxInputTokens: 2_000, maxTotalTokens: 1_500 },
+        },
+        contextWindowTokens: 1_200,
+      }),
+    ).toBe(Math.floor(1_200 * 0.1 * 4));
+
+    const soloFromTeamSettings = resolveSoloExecutionSettings({
+      ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+      executionMode: "team",
+      capabilities: {
+        scratchpadPolicy: "disabled",
+        checklistPolicy: "auto",
+        teamPolicy: "enabled",
+      },
+    });
+    expect(soloFromTeamSettings.executionMode).toBe("auto");
+    expect(soloFromTeamSettings.capabilities.teamPolicy).toBe("disabled");
+
+    const constrainedHybrid = constrainSoloExecutionDecision(
+      {
+        ...explicitTeamOverDisabledPolicy,
+        resolvedMode: "hybrid",
+        activatedCapabilities: ["team", "reservations", "scratchpad", "checklist"],
+        recommendedRoles: ["implementer", "reviewer"],
+        maxParallelAgents: 3,
+      },
+      soloFromTeamSettings,
+    );
+    expect(constrainedHybrid.resolvedMode).toBe("augmented");
+    expect(constrainedHybrid.activatedCapabilities).toEqual(["checklist"]);
+    expect(constrainedHybrid.recommendedRoles).toBeUndefined();
+    expect(constrainedHybrid.maxParallelAgents).toBe(1);
+
+    const constrainedAllDisabled = constrainSoloExecutionDecision(constrainedHybrid, {
+      ...soloFromTeamSettings,
+      capabilities: {
+        scratchpadPolicy: "disabled",
+        checklistPolicy: "disabled",
+        teamPolicy: "disabled",
+      },
+    });
+    expect(constrainedAllDisabled.resolvedMode).toBe("native");
+    expect(constrainedAllDisabled.activatedCapabilities).toEqual([]);
   });
 });
 
@@ -741,8 +855,8 @@ describe("orchestrationInstructions: adaptive Mode A/B/C/D and independent revie
     });
 
     assert.include(nativePrompt, "## Egress Code execution (native)");
-    assert.include(nativePrompt, "ec_checklist");
-    assert.include(nativePrompt, "ec_scratchpad");
+    assert.notInclude(nativePrompt, "ec_checklist");
+    assert.notInclude(nativePrompt, "ec_scratchpad");
     assert.notInclude(nativePrompt, "ponytail");
     assert.notInclude(nativePrompt, "superpowers");
     assert.notInclude(nativePrompt, "filesystem");
@@ -768,6 +882,8 @@ describe("orchestrationInstructions: adaptive Mode A/B/C/D and independent revie
     assert.equal(nativeWithCaps.length, 1);
     const nativeWithCapsText = nativeWithCaps[0]!;
     assert.include(nativeWithCapsText, "## Egress Code execution (native)");
+    assert.include(nativeWithCapsText, "ec_checklist");
+    assert.include(nativeWithCapsText, "ec_scratchpad");
     assert.notInclude(nativeWithCapsText, "## Egress Code orchestration");
     assert.notInclude(nativeWithCapsText, "delegate_task");
     assert.notInclude(nativeWithCapsText, "orchestrator_capabilities");
@@ -1020,6 +1136,582 @@ describe("orchestrationInstructions: adaptive Mode A/B/C/D and independent revie
     expect(augDeescalate.transition?.direction).toBe("deescalate");
     expect(augDeescalate.transition?.toMode).toBe("native");
   });
+
+  it("regenerates constrained solo decision metadata and releases other automatic capabilities when one capability is disabled or pinned", () => {
+    const baseDecision = evaluateAdaptiveExecution({
+      prompt: "Audit OAuth security across apps/server/src/auth.ts and apps/web/src/auth.tsx.",
+      settings: {
+        ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+        executionMode: "auto",
+        capabilities: {
+          scratchpadPolicy: "enabled",
+          checklistPolicy: "enabled",
+          teamPolicy: "enabled",
+        },
+      },
+      decidedAt: FIXED_TIMESTAMP,
+    });
+    const lowSignals = extractTaskSignalProfile({ prompt: "What is 2 + 2?" });
+    const laterIso = "2026-04-02T12:00:00.000Z";
+
+    const disabledBoth = constrainSoloExecutionDecision(
+      {
+        ...baseDecision,
+        releasedRoles: ["reviewer"],
+      },
+      resolveSoloExecutionSettings({
+        ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+        executionMode: "auto",
+        capabilities: {
+          scratchpadPolicy: "disabled",
+          checklistPolicy: "disabled",
+          teamPolicy: "enabled",
+        },
+      }),
+      {
+        signals: lowSignals,
+        usageSaverMode: "efficiency-first",
+        decidedAt: laterIso,
+      },
+    );
+    expect(disabledBoth.resolvedMode).toBe("augmented");
+    expect(disabledBoth.activatedCapabilities).toEqual(["review"]);
+    expect(disabledBoth.recommendedRoles).toBeUndefined();
+    expect(disabledBoth.releasedRoles).toBeUndefined();
+    expect(disabledBoth.reasonCodes).not.toContain("capability_scratchpad_enabled");
+    expect(disabledBoth.reasonCodes).not.toContain("capability_checklist_enabled");
+    expect(disabledBoth.reasonCodes).not.toContain("capability_team_enabled");
+    expect(disabledBoth.rationaleSummary).toContain("capabilities [review]");
+    expect(disabledBoth.rationaleSummary).toContain("efficiency-first");
+    expect(disabledBoth.usageSaverMode).toBe("efficiency-first");
+    expect(disabledBoth.signals).toEqual(lowSignals);
+    expect(disabledBoth.decidedAt).toBe(laterIso);
+
+    const disabledNoCaps = constrainSoloExecutionDecision(
+      {
+        ...baseDecision,
+        activatedCapabilities: ["scratchpad", "checklist"],
+        reasonCodes: ["capability_scratchpad_enabled", "capability_checklist_enabled"],
+        releasedRoles: ["reviewer"],
+      },
+      resolveSoloExecutionSettings({
+        ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+        executionMode: "auto",
+        capabilities: {
+          scratchpadPolicy: "disabled",
+          checklistPolicy: "disabled",
+          teamPolicy: "disabled",
+        },
+      }),
+      {
+        signals: lowSignals,
+        usageSaverMode: "balanced",
+        decidedAt: laterIso,
+      },
+    );
+    expect(disabledNoCaps.resolvedMode).toBe("native");
+    expect(disabledNoCaps.activatedCapabilities).toEqual([]);
+    expect(disabledNoCaps.recommendedRoles).toBeUndefined();
+    expect(disabledNoCaps.releasedRoles).toBeUndefined();
+    expect(disabledNoCaps.reasonCodes).toEqual(["localized_low_overhead_task"]);
+    expect(disabledNoCaps.rationaleSummary).toContain("Resolved native execution");
+    expect(disabledNoCaps.rationaleSummary).toContain("capabilities [none]");
+
+    // Disabling scratchpad must not block releasing automatic checklist/review after 2 calm turns.
+    const scratchpadDisabledSettings = resolveSoloExecutionSettings({
+      ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+      executionMode: "auto",
+      capabilities: {
+        scratchpadPolicy: "disabled",
+        checklistPolicy: "auto",
+        teamPolicy: "disabled",
+      },
+    });
+    const priorWithChecklistAndReview = constrainSoloExecutionDecision(
+      {
+        ...baseDecision,
+        resolvedMode: "augmented",
+        activatedCapabilities: ["checklist", "review"],
+      },
+      scratchpadDisabledSettings,
+    );
+    const blockedByRiskMargin = evaluateInFlightTransition({
+      currentDecision: priorWithChecklistAndReview,
+      settings: scratchpadDisabledSettings,
+      signals: { ...lowSignals, riskScore: 0.6, riskLevel: "medium" },
+      activeChecklistItemCount: 0,
+      turnsSinceLastTransition: 2,
+      transitionedAt: laterIso,
+    });
+    expect(blockedByRiskMargin.shouldTransition).toBe(false);
+
+    const releasedWithScratchpadDisabled = evaluateInFlightTransition({
+      currentDecision: priorWithChecklistAndReview,
+      settings: scratchpadDisabledSettings,
+      signals: lowSignals,
+      activeChecklistItemCount: 0,
+      turnsSinceLastTransition: 2,
+      transitionedAt: laterIso,
+    });
+    expect(releasedWithScratchpadDisabled.shouldTransition).toBe(true);
+    expect(releasedWithScratchpadDisabled.transition?.direction).toBe("deescalate");
+    expect(releasedWithScratchpadDisabled.nextDecision.resolvedMode).toBe("native");
+    expect(releasedWithScratchpadDisabled.nextDecision.activatedCapabilities).toEqual([]);
+
+    // Pinning scratchpad enabled must keep scratchpad while releasing automatic checklist/review.
+    const scratchpadPinnedSettings = resolveSoloExecutionSettings({
+      ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+      executionMode: "auto",
+      capabilities: {
+        scratchpadPolicy: "enabled",
+        checklistPolicy: "auto",
+        teamPolicy: "disabled",
+      },
+    });
+    const priorWithPinnedScratchpad = constrainSoloExecutionDecision(
+      {
+        ...baseDecision,
+        resolvedMode: "augmented",
+        activatedCapabilities: ["scratchpad", "checklist", "review"],
+      },
+      scratchpadPinnedSettings,
+    );
+    const releasedNonPinned = evaluateInFlightTransition({
+      currentDecision: priorWithPinnedScratchpad,
+      settings: scratchpadPinnedSettings,
+      signals: lowSignals,
+      activeChecklistItemCount: 0,
+      turnsSinceLastTransition: 2,
+      transitionedAt: laterIso,
+    });
+    expect(releasedNonPinned.shouldTransition).toBe(true);
+    expect(releasedNonPinned.transition?.direction).toBe("reconfigure");
+    expect(releasedNonPinned.nextDecision.resolvedMode).toBe("augmented");
+    expect(releasedNonPinned.nextDecision.activatedCapabilities).toEqual(["scratchpad"]);
+    expect(releasedNonPinned.transition?.deactivatedCapabilities).toEqual(["checklist", "review"]);
+  });
+
+  it("releases automatic capabilities down to the solo baseline in explicit Augmented mode while preserving non-solo behavior", () => {
+    const lowSignals = extractTaskSignalProfile({ prompt: "What is 2 + 2?" });
+    const laterIso = "2026-04-02T12:00:00.000Z";
+    const augmentedAutoSettings = resolveSoloExecutionSettings({
+      ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+      executionMode: "augmented",
+      capabilities: {
+        scratchpadPolicy: "auto",
+        checklistPolicy: "auto",
+        teamPolicy: "disabled",
+      },
+    });
+    expect(resolveSoloBaselineCapabilities(augmentedAutoSettings)).toEqual(["scratchpad"]);
+    expect(
+      resolveSoloBaselineCapabilities(
+        resolveSoloExecutionSettings({
+          ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+          executionMode: "augmented",
+          capabilities: {
+            scratchpadPolicy: "auto",
+            checklistPolicy: "enabled",
+            teamPolicy: "disabled",
+          },
+        }),
+      ),
+    ).toEqual(["checklist"]);
+    expect(
+      resolveSoloBaselineCapabilities(
+        resolveSoloExecutionSettings({
+          ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+          executionMode: "augmented",
+          capabilities: {
+            scratchpadPolicy: "enabled",
+            checklistPolicy: "enabled",
+            teamPolicy: "disabled",
+          },
+        }),
+      ),
+    ).toEqual(["scratchpad", "checklist"]);
+    expect(
+      resolveSoloBaselineCapabilities(
+        resolveSoloExecutionSettings({
+          ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+          executionMode: "native",
+          capabilities: {
+            scratchpadPolicy: "enabled",
+            checklistPolicy: "enabled",
+            teamPolicy: "disabled",
+          },
+        }),
+      ),
+    ).toEqual([]);
+
+    const securityDecision = constrainSoloExecutionDecision(
+      evaluateAdaptiveExecution({
+        prompt:
+          "Perform a security audit of OAuth authentication across apps/server/src/auth.ts and apps/web/src/auth.tsx.",
+        settings: augmentedAutoSettings,
+        decidedAt: FIXED_TIMESTAMP,
+      }),
+      augmentedAutoSettings,
+    );
+    expect(securityDecision.requestedMode).toBe("augmented");
+    expect(securityDecision.resolvedMode).toBe("augmented");
+    expect(securityDecision.activatedCapabilities).toEqual(["scratchpad", "checklist", "review"]);
+
+    // Non-solo call (no soloBaselineCapabilities) still retains all capabilities in explicit Augmented mode.
+    const nonSoloRetained = evaluateInFlightTransition({
+      currentDecision: securityDecision,
+      settings: augmentedAutoSettings,
+      signals: lowSignals,
+      activeChecklistItemCount: 0,
+      turnsSinceLastTransition: 2,
+      transitionedAt: laterIso,
+    });
+    expect(nonSoloRetained.shouldTransition).toBe(false);
+
+    // Solo explicit Augmented mode retains on calm turn 1 and releases extras on calm turn 2.
+    const calm1 = evaluateInFlightTransition({
+      currentDecision: securityDecision,
+      settings: augmentedAutoSettings,
+      signals: lowSignals,
+      activeChecklistItemCount: 0,
+      turnsSinceLastTransition: 1,
+      transitionedAt: laterIso,
+      soloBaselineCapabilities: resolveSoloBaselineCapabilities(augmentedAutoSettings),
+    });
+    expect(calm1.shouldTransition).toBe(false);
+
+    const calm2 = evaluateInFlightTransition({
+      currentDecision: securityDecision,
+      settings: augmentedAutoSettings,
+      signals: lowSignals,
+      activeChecklistItemCount: 0,
+      turnsSinceLastTransition: 2,
+      transitionedAt: laterIso,
+      soloBaselineCapabilities: resolveSoloBaselineCapabilities(augmentedAutoSettings),
+    });
+    expect(calm2.shouldTransition).toBe(true);
+    expect(calm2.transition?.direction).toBe("reconfigure");
+    expect(calm2.transition?.toMode).toBe("augmented");
+    expect(calm2.transition?.deactivatedCapabilities).toEqual(["checklist", "review"]);
+    expect(calm2.transition?.reasonCodes).toContain("overhead_no_longer_justified");
+    expect(calm2.nextDecision.requestedMode).toBe("augmented");
+    expect(calm2.nextDecision.resolvedMode).toBe("augmented");
+    expect(calm2.nextDecision.activatedCapabilities).toEqual(["scratchpad"]);
+
+    // Already at baseline emits no redundant transition.
+    const alreadyAtBaseline = evaluateInFlightTransition({
+      currentDecision: calm2.nextDecision,
+      settings: augmentedAutoSettings,
+      signals: lowSignals,
+      activeChecklistItemCount: 0,
+      turnsSinceLastTransition: 2,
+      transitionedAt: laterIso,
+      soloBaselineCapabilities: resolveSoloBaselineCapabilities(augmentedAutoSettings),
+    });
+    expect(alreadyAtBaseline.shouldTransition).toBe(false);
+
+    // Context pressure or risk margin blocks release.
+    const blockedByPressure = evaluateInFlightTransition({
+      currentDecision: securityDecision,
+      settings: augmentedAutoSettings,
+      signals: lowSignals,
+      contextOccupancyRatio: 0.8,
+      activeChecklistItemCount: 0,
+      turnsSinceLastTransition: 2,
+      transitionedAt: laterIso,
+      soloBaselineCapabilities: resolveSoloBaselineCapabilities(augmentedAutoSettings),
+    });
+    expect(blockedByPressure.shouldTransition).toBe(false);
+
+    // Explicit Augmented with scratchpad disabled and checklist auto releases down to checklist baseline.
+    const checklistFallbackSettings = resolveSoloExecutionSettings({
+      ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+      executionMode: "augmented",
+      capabilities: {
+        scratchpadPolicy: "disabled",
+        checklistPolicy: "auto",
+        teamPolicy: "disabled",
+      },
+    });
+    expect(resolveSoloBaselineCapabilities(checklistFallbackSettings)).toEqual(["checklist"]);
+    const checklistPrior = constrainSoloExecutionDecision(
+      securityDecision,
+      checklistFallbackSettings,
+    );
+    const checklistReleased = evaluateInFlightTransition({
+      currentDecision: checklistPrior,
+      settings: checklistFallbackSettings,
+      signals: lowSignals,
+      activeChecklistItemCount: 0,
+      turnsSinceLastTransition: 2,
+      transitionedAt: laterIso,
+      soloBaselineCapabilities: resolveSoloBaselineCapabilities(checklistFallbackSettings),
+    });
+    expect(checklistReleased.shouldTransition).toBe(true);
+    expect(checklistReleased.transition?.direction).toBe("reconfigure");
+    expect(checklistReleased.nextDecision.resolvedMode).toBe("augmented");
+    expect(checklistReleased.nextDecision.activatedCapabilities).toEqual(["checklist"]);
+    expect(checklistReleased.transition?.deactivatedCapabilities).toEqual(["review"]);
+
+    // Explicit Augmented with both tracking policies disabled releases review to native while preserving requestedMode.
+    const bothDisabledSettings = resolveSoloExecutionSettings({
+      ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+      executionMode: "augmented",
+      capabilities: {
+        scratchpadPolicy: "disabled",
+        checklistPolicy: "disabled",
+        teamPolicy: "disabled",
+      },
+    });
+    expect(resolveSoloBaselineCapabilities(bothDisabledSettings)).toEqual([]);
+    const reviewOnlyPrior = constrainSoloExecutionDecision(securityDecision, bothDisabledSettings);
+    const reviewReleased = evaluateInFlightTransition({
+      currentDecision: reviewOnlyPrior,
+      settings: bothDisabledSettings,
+      signals: lowSignals,
+      activeChecklistItemCount: 0,
+      turnsSinceLastTransition: 2,
+      transitionedAt: laterIso,
+      soloBaselineCapabilities: resolveSoloBaselineCapabilities(bothDisabledSettings),
+    });
+    expect(reviewReleased.shouldTransition).toBe(true);
+    expect(reviewReleased.transition?.direction).toBe("deescalate");
+    expect(reviewReleased.nextDecision.requestedMode).toBe("augmented");
+    expect(reviewReleased.nextDecision.resolvedMode).toBe("native");
+    expect(reviewReleased.nextDecision.activatedCapabilities).toEqual([]);
+    expect(reviewReleased.transition?.deactivatedCapabilities).toEqual(["review"]);
+  });
+
+  it("does not de-escalate an explicit requestedMode team decision on calm follow-up turns", () => {
+    const teamSettings: AdaptiveExecutionSettings = {
+      ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+      executionMode: "team",
+      capabilities: {
+        scratchpadPolicy: "auto",
+        checklistPolicy: "enabled",
+        teamPolicy: "disabled",
+      },
+    };
+    const teamDecision = evaluateAdaptiveExecution({
+      prompt: "Check the helper function.",
+      settings: teamSettings,
+      providerCapabilities: makeProviderCapabilities({ supportsSubagents: true }),
+      decidedAt: FIXED_TIMESTAMP,
+    });
+    expect(teamDecision.requestedMode).toBe("team");
+    expect(teamDecision.resolvedMode).toBe("team");
+
+    const calmFollowUp = evaluateInFlightTransition({
+      currentDecision: {
+        ...teamDecision,
+        recommendedRoles: [],
+      },
+      settings: teamSettings,
+      providerCapabilities: makeProviderCapabilities({ supportsSubagents: true }),
+      signals: extractTaskSignalProfile({ prompt: "What is 2 + 2?" }),
+      activeRoles: [],
+      activeChecklistItemCount: 0,
+      remainingChecklistItemCount: 0,
+      turnsSinceLastTransition: 3,
+      transitionedAt: "2026-04-01T12:05:00.000Z",
+    });
+    expect(calmFollowUp.shouldTransition).toBe(false);
+    expect(calmFollowUp.nextDecision.resolvedMode).toBe("team");
+    expect(calmFollowUp.nextDecision.activatedCapabilities).toContain("team");
+  });
+
+  it("canAuthorizeNamedTeam honors Native opt-out, delegation capabilities, and supervised approval restrictions", () => {
+    const fullCaps = makeProviderCapabilities({ supportsSubagents: true });
+    const noDelegationCaps = makeProviderCapabilities({
+      supportsSubagents: false,
+      supportsMcpTools: false,
+    });
+    const supervisedBlockedCaps: OrchestrationV2ProviderCapabilities = {
+      ...fullCaps,
+      approvals: { ...fullCaps.approvals, approvalsCanOriginateFromSubagents: false },
+    };
+
+    expect(
+      canAuthorizeNamedTeam({
+        settings: { ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS, executionMode: "auto" },
+        providerCapabilities: fullCaps,
+        runtimeMode: "full-access",
+      }),
+    ).toBe(true);
+    expect(
+      canAuthorizeNamedTeam({
+        settings: { ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS, executionMode: "native" },
+        providerCapabilities: fullCaps,
+        runtimeMode: "full-access",
+      }),
+    ).toBe(false);
+    expect(
+      canAuthorizeNamedTeam({
+        settings: { ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS, executionMode: "auto" },
+        providerCapabilities: noDelegationCaps,
+        runtimeMode: "full-access",
+      }),
+    ).toBe(false);
+    expect(
+      canAuthorizeNamedTeam({
+        settings: { ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS, executionMode: "auto" },
+        providerCapabilities: supervisedBlockedCaps,
+        runtimeMode: "approval-required",
+      }),
+    ).toBe(false);
+    expect(
+      canAuthorizeNamedTeam({
+        settings: { ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS, executionMode: "auto" },
+        providerCapabilities: supervisedBlockedCaps,
+        runtimeMode: "full-access",
+        maxRuntimeMode: "approval-required",
+      }),
+    ).toBe(false);
+  });
+
+  it("constrains retained Team decisions under current tracking, escalation, Plan, and runtime policies", () => {
+    const fullCaps = makeProviderCapabilities({ supportsSubagents: true });
+    const supervisedBlockedCaps: OrchestrationV2ProviderCapabilities = {
+      ...fullCaps,
+      approvals: { ...fullCaps.approvals, approvalsCanOriginateFromSubagents: false },
+    };
+    const teamBaseSettings = {
+      ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+      executionMode: "team" as const,
+      capabilities: {
+        scratchpadPolicy: "enabled" as const,
+        checklistPolicy: "enabled" as const,
+        teamPolicy: "auto" as const,
+      },
+      orchestrationPolicy: {
+        ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS.orchestrationPolicy,
+        allowDynamicEscalation: true,
+        maxParallelAgents: 4,
+      },
+    };
+    const initialTeam = evaluateAdaptiveExecution({
+      prompt:
+        "Coordinate auth, billing, and CLI changes across apps/server/src/a.ts, apps/web/src/b.ts, apps/mobile/src/c.ts, and packages/contracts/src/d.ts with security review.",
+      settings: teamBaseSettings,
+      providerCapabilities: fullCaps,
+      runtimeMode: "full-access",
+      decidedAt: "2026-04-01T12:00:00.000Z",
+    });
+    expect(initialTeam.resolvedMode).toBe("team");
+    expect(initialTeam.activatedCapabilities).toContain("scratchpad");
+    expect(initialTeam.activatedCapabilities).toContain("checklist");
+    expect(initialTeam.activatedCapabilities).toContain("reservations");
+    expect(initialTeam.recommendedRoles).toContain("implementer");
+
+    // Disable checklist while dynamic escalation is disabled: checklist is stripped and rationale rebuilt.
+    const checklistDisabled = evaluateInFlightTransition({
+      currentDecision: initialTeam,
+      settings: {
+        ...teamBaseSettings,
+        capabilities: {
+          ...teamBaseSettings.capabilities,
+          checklistPolicy: "disabled",
+        },
+        orchestrationPolicy: {
+          ...teamBaseSettings.orchestrationPolicy,
+          allowDynamicEscalation: false,
+        },
+      },
+      providerCapabilities: fullCaps,
+      runtimeMode: "full-access",
+      transitionedAt: "2026-04-01T12:01:00.000Z",
+    });
+    expect(checklistDisabled.nextDecision.resolvedMode).toBe("team");
+    expect(checklistDisabled.nextDecision.activatedCapabilities).not.toContain("checklist");
+    expect(checklistDisabled.nextDecision.activatedCapabilities).toContain("scratchpad");
+    expect(checklistDisabled.nextDecision.activatedCapabilities).toContain("team");
+    expect(checklistDisabled.nextDecision.rationaleSummary).not.toContain("checklist");
+
+    // Disable both tracking capabilities: neither scratchpad nor checklist remains, review stays.
+    const bothDisabled = evaluateInFlightTransition({
+      currentDecision: checklistDisabled.nextDecision,
+      settings: {
+        ...teamBaseSettings,
+        capabilities: {
+          ...teamBaseSettings.capabilities,
+          scratchpadPolicy: "disabled",
+          checklistPolicy: "disabled",
+        },
+        orchestrationPolicy: {
+          ...teamBaseSettings.orchestrationPolicy,
+          allowDynamicEscalation: false,
+        },
+      },
+      providerCapabilities: fullCaps,
+      runtimeMode: "full-access",
+      transitionedAt: "2026-04-01T12:02:00.000Z",
+    });
+    expect(bothDisabled.nextDecision.activatedCapabilities).not.toContain("scratchpad");
+    expect(bothDisabled.nextDecision.activatedCapabilities).not.toContain("checklist");
+    expect(bothDisabled.nextDecision.activatedCapabilities).toContain("team");
+    expect(bothDisabled.nextDecision.activatedCapabilities).toContain("review");
+
+    // Re-enable checklist individually even with dynamic escalation disabled.
+    const checklistReenabled = evaluateInFlightTransition({
+      currentDecision: bothDisabled.nextDecision,
+      settings: {
+        ...teamBaseSettings,
+        capabilities: {
+          ...teamBaseSettings.capabilities,
+          scratchpadPolicy: "disabled",
+          checklistPolicy: "enabled",
+        },
+        orchestrationPolicy: {
+          ...teamBaseSettings.orchestrationPolicy,
+          allowDynamicEscalation: false,
+        },
+      },
+      providerCapabilities: fullCaps,
+      runtimeMode: "full-access",
+      transitionedAt: "2026-04-01T12:03:00.000Z",
+    });
+    expect(checklistReenabled.nextDecision.activatedCapabilities).toContain("checklist");
+    expect(checklistReenabled.nextDecision.activatedCapabilities).not.toContain("scratchpad");
+    expect(checklistReenabled.nextDecision.rationaleSummary).toContain("checklist");
+
+    // Plan mode strips reservations and implementer role and clamps parallelism.
+    const planConstrained = evaluateInFlightTransition({
+      currentDecision: initialTeam,
+      settings: {
+        ...teamBaseSettings,
+        orchestrationPolicy: {
+          ...teamBaseSettings.orchestrationPolicy,
+          allowDynamicEscalation: false,
+          maxParallelAgents: 6,
+        },
+      },
+      providerCapabilities: fullCaps,
+      runtimeMode: "full-access",
+      interactionMode: "plan",
+      transitionedAt: "2026-04-01T12:04:00.000Z",
+    });
+    expect(planConstrained.nextDecision.activatedCapabilities).not.toContain("reservations");
+    expect(planConstrained.nextDecision.recommendedRoles ?? []).not.toContain("implementer");
+    expect(planConstrained.nextDecision.maxParallelAgents).toBeLessThanOrEqual(3);
+
+    // Supervised runtime downgrade blocks Team even when dynamic escalation is disabled.
+    const supervisedDowngraded = evaluateInFlightTransition({
+      currentDecision: initialTeam,
+      settings: {
+        ...teamBaseSettings,
+        orchestrationPolicy: {
+          ...teamBaseSettings.orchestrationPolicy,
+          allowDynamicEscalation: false,
+        },
+      },
+      providerCapabilities: supervisedBlockedCaps,
+      runtimeMode: "approval-required",
+      transitionedAt: "2026-04-01T12:05:00.000Z",
+    });
+    expect(supervisedDowngraded.shouldTransition).toBe(true);
+    expect(supervisedDowngraded.nextDecision.resolvedMode).toBe("augmented");
+    expect(supervisedDowngraded.nextDecision.activatedCapabilities).not.toContain("team");
+  });
 });
 
 describe("usage.ts: UsageProviderKind parity", () => {
@@ -1040,5 +1732,18 @@ describe("usage.ts: UsageProviderKind parity", () => {
     expect(Object.values(PROVIDER_DRIVER_TO_USAGE_PROVIDER)).toEqual(
       expect.arrayContaining([...UsageProviderKind.literals]),
     );
+  });
+});
+
+describe("isSlashCommandPrompt shared command grammar", () => {
+  it("classifies single-segment commands separately from multi-segment absolute paths and plain text", () => {
+    expect(isSlashCommandPrompt("/compact")).toBe(true);
+    expect(isSlashCommandPrompt("  /goal finish tests")).toBe(true);
+    expect(isSlashCommandPrompt("/logout")).toBe(true);
+    expect(isSlashCommandPrompt("/name")).toBe(true);
+    expect(isSlashCommandPrompt("/home/user/project/file.ts needs review")).toBe(false);
+    expect(isSlashCommandPrompt("  /var/log/app.log check errors")).toBe(false);
+    expect(isSlashCommandPrompt('Quote "/compact" in plain text')).toBe(false);
+    expect(isSlashCommandPrompt("Refactor /api/routes")).toBe(false);
   });
 });

@@ -24,7 +24,12 @@ import {
   rememberCheckoutIsRepo,
   threadErrorIsServerRuntime,
 } from "./ChatView.logic";
-import { ProviderDriverKind, type ServerProvider } from "@egresscode/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  ProviderDriverKind,
+  type ServerProvider,
+} from "@egresscode/contracts";
+import { EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID } from "@egresscode/shared/usageLimits";
 import { deriveProviderInstanceEntries } from "../providerInstances";
 import { ensureInlineContextReferences } from "../lib/composerContextReferences";
 import {
@@ -59,7 +64,9 @@ import { DraftId, hydrateImagesFromPersisted, useComposerDraftStore } from "../c
 import { derivePhase } from "../session-logic";
 import { makeThreadFixture, makeThreadProjectionFixture } from "../test-fixtures";
 import {
+  deriveComposerExplicitChoiceState,
   getAntigravitySendBlockReason,
+  getExplicitBillingModelBlockReason,
   resolveComposerProviderSelection,
   resolveWorktreeSetupProgress,
   peekRememberedThreadTimeline,
@@ -771,6 +778,71 @@ describe("resolveComposerProviderSelection", () => {
 
     expect(selection.selectedProviderEntry).toBeUndefined();
     expect(selection.unavailableProviderInstanceId).toBe(missingInstanceId);
+  });
+
+  it("keeps missing saved-work, disabled OpenAI, and locked OpenAI blocked instead of falling back to Codex or another OpenAI account", () => {
+    const codex = entry("codex");
+    const openAiWork = entry("openai", "openai-work", {
+      enabled: false,
+      status: "disabled",
+      models: [{ slug: "gpt-6-luna", name: "GPT-6 Luna", isCustom: false, capabilities: null }],
+    });
+    const openAiPersonal = entry("openai", "openai-personal", {
+      status: "ready",
+      models: [{ slug: "gpt-6-pro", name: "GPT-6 Pro", isCustom: false, capabilities: null }],
+    });
+    const missingSavedWork = ProviderInstanceId.make("saved-work");
+
+    // Missing saved-work with only ready Codex stays unavailable.
+    const missingSelection = resolveComposerProviderSelection({
+      entries: [codex],
+      candidateInstanceIds: [missingSavedWork],
+      lockedProvider: null,
+      lockedInstanceId: null,
+    });
+    expect(missingSelection.selectedProviderEntry).toBeUndefined();
+    expect(missingSelection.unavailableProviderInstanceId).toBe(missingSavedWork);
+
+    // Disabled OpenAI account A with ready OpenAI account B and Codex stays unavailable.
+    const disabledOpenAi = resolveComposerProviderSelection({
+      entries: [openAiWork, openAiPersonal, codex],
+      candidateInstanceIds: [openAiWork.instanceId, codex.instanceId],
+      lockedProvider: null,
+      lockedInstanceId: null,
+    });
+    expect(disabledOpenAi.selectedProviderEntry).toBeUndefined();
+    expect(disabledOpenAi.unavailableProviderInstanceId).toBe(openAiWork.instanceId);
+
+    // Disabled Codex with only ready OpenAI does not switch into OpenAI.
+    const disabledCodexIntoOpenAi = resolveComposerProviderSelection({
+      entries: [{ ...codex, enabled: false }, openAiPersonal],
+      candidateInstanceIds: [codex.instanceId],
+      lockedProvider: null,
+      lockedInstanceId: null,
+    });
+    expect(disabledCodexIntoOpenAi.selectedProviderEntry).toBeUndefined();
+
+    // Locked OpenAI thread stays pinned to its exact account even when another OpenAI account is ready.
+    const lockedOpenAi = resolveComposerProviderSelection({
+      entries: [openAiPersonal],
+      candidateInstanceIds: [openAiPersonal.instanceId],
+      lockedProvider: ProviderDriverKind.make("openai"),
+      lockedInstanceId: openAiWork.instanceId,
+    });
+    expect(lockedOpenAi.selectedProviderEntry).toBeUndefined();
+    expect(lockedOpenAi.unavailableProviderInstanceId).toBe(openAiWork.instanceId);
+
+    // Ready OpenAI model missing from catalog or unauthenticated blocks sending; present model passes.
+    expect(getAntigravitySendBlockReason(openAiPersonal.snapshot, "gpt-6-luna")).toBe(
+      "This model is unavailable on this environment.",
+    );
+    expect(getAntigravitySendBlockReason(openAiPersonal.snapshot, "gpt-6-pro")).toBeNull();
+    expect(
+      getAntigravitySendBlockReason(
+        { ...openAiPersonal.snapshot, auth: { status: "unauthenticated" } },
+        "gpt-6-pro",
+      ),
+    ).toBe("Open provider setup to sign in.");
   });
 
   it("keeps the session's continuation group when another instance was selected", () => {
@@ -1675,5 +1747,162 @@ describe("threadErrorIsServerRuntime", () => {
         runtimeError: "E",
       }),
     ).toBe(false);
+  });
+});
+
+describe("explicit billing picker recovery and send guards", () => {
+  const workId = ProviderInstanceId.make("work");
+  const makeOpenAiEntry = (overrides: Partial<ServerProvider> = {}) =>
+    deriveProviderInstanceEntries([
+      {
+        instanceId: workId,
+        driver: ProviderDriverKind.make("openai"),
+        displayName: "Work OpenAI",
+        enabled: true,
+        installed: true,
+        status: "ready",
+        availability: "available",
+        auth: { status: "authenticated" },
+        version: null,
+        checkedAt: now,
+        models: [
+          { slug: "gpt-6-luna", name: "GPT-6 Luna", isCustom: false, capabilities: {} },
+          { slug: "gpt-6-pro", name: "GPT-6 Pro", isCustom: false, capabilities: {} },
+        ],
+        slashCommands: [],
+        skills: [],
+        ...overrides,
+      },
+    ])[0]!;
+
+  it("rejects the explicit-billing placeholder even if a real catalog entry collides with its ID, and rejects hidden native models", () => {
+    const collidingEntry = makeOpenAiEntry({
+      instanceId: EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID,
+    });
+    expect(
+      getExplicitBillingModelBlockReason({
+        instanceId: EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID,
+        model: "gpt-6-luna",
+        entry: collidingEntry,
+        entries: [collidingEntry],
+        settings: DEFAULT_SERVER_SETTINGS,
+        projectId,
+      }),
+    ).toBe("Choose an account and model");
+
+    const openAiEntry = makeOpenAiEntry();
+    const settingsWithHidden = {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: {
+        [workId]: { driver: ProviderDriverKind.make("openai"), enabled: true, config: {} },
+      },
+      providerModelPreferences: {
+        [workId]: { hiddenModels: ["gpt-6-luna"], modelOrder: [] },
+      },
+    };
+    expect(
+      getExplicitBillingModelBlockReason({
+        instanceId: workId,
+        model: "gpt-6-luna",
+        entry: openAiEntry,
+        entries: [openAiEntry],
+        settings: settingsWithHidden,
+        projectId,
+      }),
+    ).toBe("This model is unavailable on this environment.");
+    expect(
+      getExplicitBillingModelBlockReason({
+        instanceId: workId,
+        model: "gpt-6-pro",
+        entry: openAiEntry,
+        entries: [openAiEntry],
+        settings: settingsWithHidden,
+        projectId,
+      }),
+    ).toBeNull();
+  });
+
+  it("keeps the picker mounted for unlocked drafts needing explicit choice while preserving empty-catalog, loading, and locked states", () => {
+    const readyOpenAi = makeOpenAiEntry();
+    const setupOnlyOpenAi = makeOpenAiEntry({
+      instanceId: ProviderInstanceId.make("openai-setup"),
+      status: "warning",
+      auth: { status: "unauthenticated" },
+      setup: { canAuthenticate: true, canInstall: false },
+      models: [],
+    });
+
+    // Unlocked draft with placeholder and a ready account -> picker stays mounted, never points setup at placeholder.
+    const promptLinkState = deriveComposerExplicitChoiceState({
+      lockedProvider: null,
+      providerCatalogKnown: true,
+      multipleModelSelections: null,
+      selectedTeamLead: undefined,
+      dispatchProviderEntry: undefined,
+      providerInstanceEntries: [readyOpenAi],
+      unavailableProviderInstanceId: EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID,
+      selectedInstanceId: ProviderInstanceId.make("eccode_no_provider"),
+      selectedModel: "",
+      settings: DEFAULT_SERVER_SETTINGS,
+      projectId,
+    });
+    expect(promptLinkState.needsExplicitAccountChoice).toBe(true);
+    expect(promptLinkState.showProviderUnavailable).toBe(false);
+    expect(promptLinkState.providerSetupInstanceId).not.toBe(
+      EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID,
+    );
+
+    // Genuine empty catalog (no ready provider) -> showProviderUnavailable stays true, pointing setup at real account.
+    const emptyCatalogState = deriveComposerExplicitChoiceState({
+      lockedProvider: null,
+      providerCatalogKnown: true,
+      multipleModelSelections: null,
+      selectedTeamLead: undefined,
+      dispatchProviderEntry: undefined,
+      providerInstanceEntries: [setupOnlyOpenAi],
+      unavailableProviderInstanceId: EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID,
+      selectedInstanceId: ProviderInstanceId.make("eccode_no_provider"),
+      selectedModel: "",
+      settings: DEFAULT_SERVER_SETTINGS,
+      projectId,
+    });
+    expect(emptyCatalogState.needsExplicitAccountChoice).toBe(false);
+    expect(emptyCatalogState.showProviderUnavailable).toBe(true);
+    expect(emptyCatalogState.providerSetupInstanceId).toBe(setupOnlyOpenAi.instanceId);
+
+    // Loading state stays pending.
+    const loadingState = deriveComposerExplicitChoiceState({
+      lockedProvider: null,
+      providerCatalogKnown: false,
+      multipleModelSelections: null,
+      selectedTeamLead: undefined,
+      dispatchProviderEntry: undefined,
+      providerInstanceEntries: [readyOpenAi],
+      unavailableProviderInstanceId: undefined,
+      selectedInstanceId: ProviderInstanceId.make("eccode_no_provider"),
+      selectedModel: "",
+      settings: DEFAULT_SERVER_SETTINGS,
+      projectId,
+    });
+    expect(loadingState.providerCatalogPending).toBe(true);
+    expect(loadingState.needsExplicitAccountChoice).toBe(false);
+    expect(loadingState.showProviderUnavailable).toBe(false);
+
+    // Locked started thread does not enter unlocked draft recovery.
+    const lockedState = deriveComposerExplicitChoiceState({
+      lockedProvider: ProviderDriverKind.make("openai"),
+      providerCatalogKnown: true,
+      multipleModelSelections: null,
+      selectedTeamLead: undefined,
+      dispatchProviderEntry: undefined,
+      providerInstanceEntries: [readyOpenAi],
+      unavailableProviderInstanceId: workId,
+      selectedInstanceId: ProviderInstanceId.make("eccode_no_provider"),
+      selectedModel: "",
+      settings: DEFAULT_SERVER_SETTINGS,
+      projectId,
+    });
+    expect(lockedState.needsExplicitAccountChoice).toBe(false);
+    expect(lockedState.showProviderUnavailable).toBe(true);
   });
 });

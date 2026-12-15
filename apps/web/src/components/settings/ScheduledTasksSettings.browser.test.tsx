@@ -59,14 +59,21 @@ const state = vi.hoisted(() => ({
   tasksLoaded: true,
   secondary: false,
   remove: vi.fn(),
+  upsert: vi.fn(),
+  tasks: [] as ScheduledTask[],
+  settings: null as unknown,
 }));
 const secondaryId = EnvironmentId.make("secondary");
 const permissions = new Map<string, Atom.Writable<boolean>>();
+const providersAtom = Atom.make<readonly unknown[] | null>(null);
 
 function setup() {
   state.connected = true;
   state.tasksLoaded = true;
   state.remove.mockReset().mockResolvedValue({ _tag: "Success", value: { id: task.id } });
+  state.upsert.mockReset().mockResolvedValue({ _tag: "Success", value: { id: task.id } });
+  state.tasks = [task];
+  state.settings = DEFAULT_UNIFIED_SETTINGS;
   state.secondary = false;
   permissions.clear();
   permissions.set(environmentId, Atom.make(true));
@@ -122,6 +129,7 @@ vi.mock(import("../../state/server"), async (original) => {
     ...actual,
     serverEnvironment: {
       ...actual.serverEnvironment,
+      providersValueAtom: () => providersAtom as never,
       deleteScheduledTask: {
         ...actual.serverEnvironment.deleteScheduledTask,
         run: state.remove,
@@ -129,6 +137,7 @@ vi.mock(import("../../state/server"), async (original) => {
       upsertScheduledTask: {
         ...actual.serverEnvironment.upsertScheduledTask,
         permissionAtom: (id: string | null) => permissions.get(id ?? "")!,
+        run: state.upsert,
       },
     },
   };
@@ -147,7 +156,7 @@ vi.mock(import("../../state/query"), async (original) => ({
     data:
       request === null || request === threadFamilyRead
         ? request
-        : { tasks: state.tasksLoaded ? [task] : [] },
+        : { tasks: state.tasksLoaded ? state.tasks : [] },
     error: null,
     isPending: false,
     refresh: vi.fn(),
@@ -164,7 +173,7 @@ vi.mock(import("../../state/entities"), async (original) => ({
 }));
 vi.mock(import("../../hooks/useSettings"), async (original) => ({
   ...(await original()),
-  useEnvironmentSettings: (() => DEFAULT_UNIFIED_SETTINGS) as never,
+  useEnvironmentSettings: (() => state.settings ?? DEFAULT_UNIFIED_SETTINGS) as never,
 }));
 
 describe("ScheduledTasksSettings", () => {
@@ -277,5 +286,92 @@ describe("ScheduledTasksSettings", () => {
 
     await expect.element(dialog.getByRole("heading", { name: "New task" })).toBeInTheDocument();
     await expect.element(name).toHaveValue("My draft");
+  });
+
+  it("preserves a removed native OpenAI account during a title-only edit instead of substituting ready alternatives", async () => {
+    setup();
+    const removedOpenAi = ProviderInstanceId.make("openai-work");
+    const readyOpenAi = ProviderInstanceId.make("openai-personal");
+    const codexId = ProviderInstanceId.make("codex");
+    const openAiTask: ScheduledTask = {
+      ...task,
+      id: ScheduledTaskId.make("openai-task"),
+      title: "Nightly audit",
+      threadId: null,
+      modelSelection: { instanceId: removedOpenAi, model: "gpt-6-luna" },
+    };
+    state.tasks = [openAiTask];
+    const registry = AtomRegistry.make();
+    using _registry = { [Symbol.dispose]: () => registry.dispose() };
+    registry.set(providersAtom, [
+      {
+        instanceId: readyOpenAi,
+        driver: "openai",
+        displayName: "OpenAI Personal",
+        enabled: true,
+        installed: true,
+        status: "ready",
+        availability: "available",
+        auth: { status: "authenticated" },
+        models: [
+          {
+            slug: "gpt-6-pro",
+            name: "GPT-6 Pro",
+            isDefault: true,
+            isCustom: false,
+            capabilities: null,
+          },
+        ],
+      },
+      {
+        instanceId: codexId,
+        driver: "codex",
+        displayName: "Codex",
+        enabled: true,
+        installed: true,
+        status: "ready",
+        availability: "available",
+        auth: { status: "authenticated" },
+        models: [
+          {
+            slug: "gpt-5.4",
+            name: "GPT-5.4",
+            isDefault: true,
+            isCustom: false,
+            capabilities: null,
+          },
+        ],
+      },
+    ]);
+    state.settings = {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      providerInstances: {
+        [removedOpenAi]: { driver: "openai", enabled: false, config: {} },
+        [readyOpenAi]: { driver: "openai", enabled: true, config: {} },
+        [codexId]: { driver: "codex", enabled: true, config: {} },
+      },
+    };
+
+    await using _screen = await render(
+      <RegistryContext.Provider value={registry}>
+        <ScheduledTasksSettings taskId={openAiTask.id} />
+      </RegistryContext.Provider>,
+    );
+    const dialog = page.getByRole("dialog");
+    const name = dialog.getByRole("textbox", { name: "Name" });
+    await expect.element(name).toHaveValue("Nightly audit");
+    await userEvent.fill(name, "Nightly audit renamed");
+    await userEvent.click(dialog.getByRole("button", { name: "Save task" }));
+
+    await vi.waitFor(() =>
+      expect(state.upsert).toHaveBeenCalledExactlyOnceWith(expect.anything(), {
+        environmentId,
+        input: expect.objectContaining({
+          id: openAiTask.id,
+          title: "Nightly audit renamed",
+          modelSelection: { instanceId: removedOpenAi, model: "gpt-6-luna" },
+        }),
+      }),
+    );
   });
 });

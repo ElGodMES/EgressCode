@@ -49,6 +49,10 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@egresscode/client-runtime/state/runtime";
+import {
+  canAutomaticallySelectProvider,
+  canAutomaticallySubstituteProvider,
+} from "@egresscode/shared/usageLimits";
 
 import { formatRelativeTime } from "../../timestampFormat";
 import { useEnvironmentSettings } from "../../hooks/useSettings";
@@ -1444,15 +1448,26 @@ function ScheduledTaskEditorForm({
     selectedProject?.id ?? null,
   );
 
-  const firstInstance = instanceEntries[0];
+  const billingSources = { providers: instanceEntries, settings };
   const draftSelection = draft.modelKey ? splitModelKey(draft.modelKey) : null;
-  const activeSelection =
-    draftSelection &&
-    instanceEntries.some((entry) => entry.instanceId === draftSelection.instanceId && entry.enabled)
-      ? draftSelection
-      : scheduledTaskDefaultModel(settings, selectedProject ?? null, instanceEntries);
-  const activeInstanceId =
-    activeSelection?.instanceId ?? firstInstance?.instanceId ?? ("" as ProviderInstanceId);
+  const draftSelectionEnabled =
+    draftSelection !== null &&
+    instanceEntries.some(
+      (entry) => entry.instanceId === draftSelection.instanceId && entry.enabled,
+    );
+  const fallbackSelection = scheduledTaskDefaultModel(
+    settings,
+    selectedProject ?? null,
+    instanceEntries,
+  );
+  const preserveDraftSelection =
+    draftSelection !== null &&
+    (draftSelectionEnabled ||
+      !canAutomaticallySelectProvider(draftSelection, billingSources) ||
+      (fallbackSelection !== null &&
+        !canAutomaticallySubstituteProvider(draftSelection, fallbackSelection, billingSources)));
+  const activeSelection = preserveDraftSelection ? draftSelection : fallbackSelection;
+  const activeInstanceId = activeSelection?.instanceId ?? ("" as ProviderInstanceId);
   const activeModel = activeSelection?.model ?? "";
   const boundThread = useScheduledTaskThread(
     environmentId,

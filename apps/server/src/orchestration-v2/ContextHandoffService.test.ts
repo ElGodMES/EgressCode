@@ -1,3 +1,4 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   ContextTransferId,
@@ -9,15 +10,27 @@ import {
   ThreadId,
   TurnItemId,
   type OrchestrationV2AppThread,
+  type OrchestrationV2ThreadShell,
   type OrchestrationV2TurnItem,
 } from "@egresscode/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 
+import * as ServerConfig from "../config.ts";
+import {
+  mutateTeamScratchpad,
+  readTeamScratchpad,
+  recordAdaptiveStateToScratchpadStore,
+  teamScratchpadScope,
+} from "../teamScratchpadStore.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
+import * as ExecutionTelemetryMonitor from "./ExecutionTelemetryMonitor.ts";
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
 import { ProjectionStoreThreadNotFoundError } from "./ProjectionStore.ts";
+import * as ThreadManagementService from "./ThreadManagementService.ts";
 
 const layerTest = ContextHandoffService.layer.pipe(Layer.provide(IdAllocator.layer));
 
@@ -300,4 +313,125 @@ it.effect("inherited history stops at a missing fork ancestor", () =>
     );
     assert.deepEqual(items, []);
   }),
+);
+
+it.effect(
+  "preserves existing persisted telemetry counters when writing a pre-handoff recovery checkpoint",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "ec-handoff-telemetry-",
+      });
+      const stateDir = path.join(tempDir, "state");
+      yield* fileSystem.makeDirectory(stateDir, { recursive: true });
+
+      const now = DateTime.makeUnsafe("2026-04-01T12:00:00.000Z");
+      const threadId = ThreadId.make("thread:handoff-preserve-telemetry");
+      const fromProvider = ProviderInstanceId.make("opencode");
+      const toProvider = ProviderInstanceId.make("codex");
+      const fromProviderThreadId = ProviderThreadId.make("pt-from-telemetry");
+      const toProviderThreadId = ProviderThreadId.make("pt-to-telemetry");
+      const serverConfigLayer = Layer.mock(ServerConfig.ServerConfig)({
+        stateDir,
+        worktreesDir: path.join(stateDir, "worktrees"),
+      } as ServerConfig.ServerConfig["Service"]);
+
+      yield* Effect.gen(function* () {
+        const scope = yield* teamScratchpadScope(threadId);
+        yield* mutateTeamScratchpad(scope, {
+          action: "append",
+          heading: "Decision",
+          note: "Keep persisted telemetry totals intact across provider switches.",
+          kind: "decision",
+          scope: "team",
+          verified: true,
+        });
+        yield* recordAdaptiveStateToScratchpadStore(scope, {
+          telemetry: {
+            inputTokens: 1200,
+            cachedInputTokens: 300,
+            outputTokens: 250,
+            reasoningTokens: 0,
+            directTokens: 1200,
+            coordinationOverheadTokens: 150,
+            estimatedCostUsd: 0.05,
+            contextInjectionBytes: 512,
+            mcpToolCallCount: 2,
+            agentCommunicationBytes: 0,
+            repeatedFileReadCount: 4,
+            deduplicatedReadCount: 0,
+            durationMs: 1000,
+            verificationPassCount: 1,
+            verificationFailCount: 2,
+            recoveryCount: 0,
+          },
+        });
+      }).pipe(Effect.provide(serverConfigLayer));
+
+      const testLayer = ContextHandoffService.layer.pipe(
+        Layer.provideMerge(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            serverConfigLayer,
+            ExecutionTelemetryMonitor.ExecutionTelemetryMonitorLive,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: (id) =>
+                Effect.succeed({
+                  id,
+                  deletedAt: null,
+                  lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: id },
+                  delegatedFrom: null,
+                } as unknown as OrchestrationV2ThreadShell),
+            }),
+          ),
+        ),
+      );
+
+      const { snap, pad } = yield* Effect.gen(function* () {
+        const handoffService = yield* ContextHandoffService.ContextHandoffServiceV2;
+        const monitor = yield* ExecutionTelemetryMonitor.ExecutionTelemetryMonitor;
+        for (let i = 0; i < 4; i++) {
+          yield* monitor.recordFileRead({ scopeKey: String(threadId), path: "src/shared.ts" });
+        }
+        yield* monitor.recordVerification({ scopeKey: String(threadId), passed: false });
+        yield* monitor.recordVerification({ scopeKey: String(threadId), passed: false });
+
+        yield* handoffService.prepareProviderHandoff({
+          threadId,
+          targetRunId: RunId.make("run:switch-preserve"),
+          transferId: ContextTransferId.make("transfer:switch-preserve"),
+          fromProviderThreadIds: [fromProviderThreadId],
+          toProviderThreadId,
+          fromProviderInstanceId: fromProvider,
+          toProviderInstanceId: toProvider,
+          coveredRunOrdinals: { from: 1, to: 1 },
+          strategy: "full_thread_summary",
+          runs: [],
+          items: [
+            importedItem({ role: "user", id: "preserve-1", text: "Keep totals", ordinal: 1 }),
+          ],
+          createdAt: now,
+        });
+
+        return {
+          snap: yield* monitor.getSnapshot(String(threadId)),
+          pad: yield* readTeamScratchpad(threadId),
+        };
+      }).pipe(Effect.provide(testLayer));
+
+      assert.equal(snap.recoveryCount, 1);
+      assert.isTrue(
+        pad.entries.some(
+          (entry) =>
+            entry.metadata?.kind === "checkpoint" &&
+            entry.metadata.verified === true &&
+            entry.text.includes("Keep persisted telemetry totals intact"),
+        ),
+      );
+      assert.equal(pad.telemetry?.repeatedFileReadCount, 4);
+      assert.equal(pad.telemetry?.verificationFailCount, 2);
+      assert.equal(pad.telemetry?.inputTokens, 1200);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

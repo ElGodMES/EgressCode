@@ -460,4 +460,46 @@ describe("usage pricing", () => {
 
     expect(lookupRate(table, "example-model")).toBeNull();
   });
+
+  it("preserves explicit local category estimates as modelPriced while allowing user price overrides", () => {
+    const emptyTable = parseRateTable({});
+    const openAiRecord = {
+      model: "gpt-6.3-astra",
+      totals: {
+        uncachedInputTokens: 1_000,
+        cachedInputTokens: 4_000,
+        cacheCreationTokens: 7_000,
+        outputTokens: 250,
+        reasoningTokens: 180,
+      },
+      reportedCostUsd: null,
+      estimatedCategoryCostUsd: {
+        input: 0.008,
+        cacheRead: 0.0016,
+        cacheWrite: 0.11,
+        output: 0.01,
+      },
+      estimatedCacheSavingsUsd: 0.0304,
+      speed: "standard" as const,
+    };
+
+    const localPriced = priceUsage(emptyTable, openAiRecord);
+    expect(localPriced.costSource).toBe("modelPriced");
+    expect(localPriced.costUsd).toBeCloseTo(0.1296, 6);
+    expect(localPriced.categoryCostUsd).toEqual(openAiRecord.estimatedCategoryCostUsd);
+    expect(localPriced.cacheSavingsUsd).toBeCloseTo(0.0304, 6);
+
+    const overrides = createOverrideRateTable({
+      "gpt-6.3-astra": {
+        inputCostPerMillionTokens: 10,
+        outputCostPerMillionTokens: 50,
+        cacheReadCostPerMillionTokens: 1,
+        cacheWriteCostPerMillionTokens: 20,
+      },
+    });
+    const overridden = priceUsage(emptyTable, openAiRecord, overrides);
+    expect(overridden.costSource).toBe("modelPriced");
+    // 1000*10e-6 + 4000*1e-6 + 7000*20e-6 + 250*50e-6 = 0.01 + 0.004 + 0.14 + 0.0125 = 0.1665
+    expect(overridden.costUsd).toBeCloseTo(0.1665, 6);
+  });
 });

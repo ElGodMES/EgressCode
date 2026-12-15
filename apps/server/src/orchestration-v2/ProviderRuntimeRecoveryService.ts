@@ -4,11 +4,12 @@ import {
   CommandId,
   isProviderNativeSubagentThread,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2ProviderTurn,
   type ProviderThreadId,
-  type RunAttemptId,
   type OrchestrationV2RestartCancelledBackgroundWork,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
+  type RunId,
   isOrchestrationV2WorkActive,
   ThreadId,
 } from "@egresscode/contracts";
@@ -23,6 +24,7 @@ import { ThreadLaunchService, type ThreadLaunchPreparationInput } from "./Thread
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
+import * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
@@ -30,6 +32,7 @@ import {
   restartContinuationRun,
   restartStopRequested,
 } from "./RestartContinuation.ts";
+import { isNativeMaintenanceCommand } from "./CommandPolicy.ts";
 import { isBufferedProviderNotification } from "./NotificationMailbox.ts";
 import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import {
@@ -205,52 +208,137 @@ const makeRecovery = Effect.fn("ProviderRuntimeRecoveryService.make")(function* 
    */
   const rewindUnacceptedRuns = Effect.fn("ProviderRuntimeRecoveryService.rewindUnacceptedRuns")(
     function* (projection: ProjectionStore.ProjectionRuntimeRecoveryState) {
-      const runIdByAttempt = new Map(
-        projection.runs.flatMap((run) =>
+      const candidateRuns = projection.runs.filter(
+        (run) =>
           (run.status === "running" || (run.status === "starting" && run.startedAt !== null)) &&
-          run.activeAttemptId !== null
-            ? [[run.activeAttemptId, run.id] as const]
-            : [],
-        ),
+          run.activeAttemptId !== null,
       );
-      if (runIdByAttempt.size === 0) return projection;
+      const runIdByAttempt = new Map(
+        candidateRuns.map((run) => [run.activeAttemptId!, run.id] as const),
+      );
+      const refusedSteeringReplacementRunIds = new Set<RunId>();
+      if (runIdByAttempt.size === 0) {
+        return { projection, refusedSteeringReplacementRunIds };
+      }
       const unaccepted = new Set(runIdByAttempt.values());
-      const accept = (turns: ReadonlyArray<{ readonly runAttemptId: RunAttemptId | null }>) => {
+      const accept = (
+        turns: ReadonlyArray<
+          Pick<OrchestrationV2ProviderTurn, "runAttemptId"> & {
+            readonly nativeTurnRef?: OrchestrationV2ProviderTurn["nativeTurnRef"] | undefined;
+            readonly status?: OrchestrationV2ProviderTurn["status"];
+          }
+        >,
+      ) => {
         for (const turn of turns) {
+          if (ProviderAdapter.isPromptUnsent(turn)) continue;
           const runId =
             turn.runAttemptId === null ? undefined : runIdByAttempt.get(turn.runAttemptId);
           if (runId !== undefined) unaccepted.delete(runId);
         }
       };
       accept(projection.providerTurns);
-      if (unaccepted.size === 0) return projection;
+      if (unaccepted.size === 0) {
+        return { projection, refusedSteeringReplacementRunIds };
+      }
       for (const attempt of projection.attempts) {
         if (unaccepted.has(attempt.runId)) runIdByAttempt.set(attempt.id, attempt.runId);
       }
       // The recovery projection omits ended provider turns, such as one a steer replaced.
-      accept(
-        (yield* projections
-          .getThreadRecords(projection.thread.id, ["providerTurns"], {
-            providerTurnAttemptIds: [...runIdByAttempt].flatMap(([attemptId, runId]) =>
-              unaccepted.has(runId) ? [attemptId] : [],
-            ),
-          })
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProviderRuntimeRecoveryError({
-                  operation: "read-projections",
-                  threadId: projection.thread.id,
-                  cause,
-                }),
-            ),
-          )).providerTurns,
-      );
+      const historicalTurns = (yield* projections
+        .getThreadRecords(projection.thread.id, ["providerTurns"], {
+          providerTurnAttemptIds: [...runIdByAttempt].flatMap(([attemptId, runId]) =>
+            unaccepted.has(runId) ? [attemptId] : [],
+          ),
+        })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProviderRuntimeRecoveryError({
+                operation: "read-projections",
+                threadId: projection.thread.id,
+                cause,
+              }),
+          ),
+        )).providerTurns;
+      accept(projection.providerTurns);
+      accept(historicalTurns);
+
+      // Retain attempt-level evidence for mixed runs whose steering replacement was either
+      // durably refused before run finalization or never started before process loss.
+      const allTurns = [...projection.providerTurns, ...historicalTurns];
+      for (const run of candidateRuns) {
+        if (unaccepted.has(run.id) || run.activeAttemptId === null) continue;
+        const activeAttempt = projection.attempts.find(
+          (candidate) => candidate.id === run.activeAttemptId,
+        );
+        if (activeAttempt === undefined || activeAttempt.reason !== "steering_restart") continue;
+        const earlierAttemptIds = new Set(
+          projection.attempts
+            .filter(
+              (candidate) =>
+                candidate.runId === run.id &&
+                candidate.id !== activeAttempt.id &&
+                candidate.attemptOrdinal < activeAttempt.attemptOrdinal,
+            )
+            .map((candidate) => candidate.id),
+        );
+        if (earlierAttemptIds.size === 0) continue;
+        const hasEarlierAcceptedAttempt = allTurns.some(
+          (turn) =>
+            turn.runAttemptId !== null &&
+            earlierAttemptIds.has(turn.runAttemptId) &&
+            !ProviderAdapter.isPromptUnsent(turn),
+        );
+        const hasExplicitUnsentActiveTurn = allTurns.some(
+          (turn) =>
+            turn.runAttemptId === activeAttempt.id &&
+            (turn.status === "failed" || turn.status === "interrupted") &&
+            ProviderAdapter.isPromptUnsent(turn),
+        );
+        const hasAcceptedActiveTurn = allTurns.some(
+          (turn) => turn.runAttemptId === activeAttempt.id && !ProviderAdapter.isPromptUnsent(turn),
+        );
+        const activeRootNode =
+          run.rootNodeId === null
+            ? undefined
+            : projection.nodes.find((candidate) => candidate.id === run.rootNodeId);
+        const hasAnyActiveTurn = allTurns.some(
+          (turn) =>
+            turn.runAttemptId === activeAttempt.id ||
+            (activeRootNode !== undefined && turn.nodeId === activeRootNode.id),
+        );
+        const isUntouchedPendingSteeringReplacement =
+          run.status === "starting" &&
+          activeAttempt.status === "pending" &&
+          activeAttempt.startedAt === null &&
+          activeAttempt.providerTurnId === null &&
+          run.rootNodeId !== null &&
+          activeAttempt.rootNodeId === run.rootNodeId &&
+          activeRootNode !== undefined &&
+          activeRootNode.runId === run.id &&
+          activeRootNode.kind === "root_turn" &&
+          activeRootNode.status === "pending" &&
+          activeRootNode.startedAt === null &&
+          activeRootNode.providerTurnId === null &&
+          !hasAnyActiveTurn &&
+          !projection.runtimeRequests.some((request) => request.nodeId === activeRootNode.id);
+        if (
+          hasEarlierAcceptedAttempt &&
+          !hasAcceptedActiveTurn &&
+          (hasExplicitUnsentActiveTurn || isUntouchedPendingSteeringReplacement)
+        ) {
+          refusedSteeringReplacementRunIds.add(run.id);
+        }
+      }
+
       return {
-        ...projection,
-        runs: projection.runs.map((run) =>
-          unaccepted.has(run.id) ? { ...run, status: "starting" as const, startedAt: null } : run,
-        ),
+        projection: {
+          ...projection,
+          runs: projection.runs.map((run) =>
+            unaccepted.has(run.id) ? { ...run, status: "starting" as const, startedAt: null } : run,
+          ),
+        },
+        refusedSteeringReplacementRunIds,
       };
     },
   );
@@ -262,7 +350,7 @@ const makeRecovery = Effect.fn("ProviderRuntimeRecoveryService.make")(function* 
       continueAfterRestart: boolean,
     ) {
       const now = yield* DateTime.now;
-      const projection = yield* rewindUnacceptedRuns(stored);
+      const { projection, refusedSteeringReplacementRunIds } = yield* rewindUnacceptedRuns(stored);
       let runs = [] as Array<OrchestrationV2ThreadProjection["runs"][number]>;
       const preparations: ThreadLaunchPreparationInput[] = [];
       for (const run of nonterminalRuns(projection)) {
@@ -291,7 +379,7 @@ const makeRecovery = Effect.fn("ProviderRuntimeRecoveryService.make")(function* 
             },
           );
           if (
-            providerTurns.length === 0 &&
+            !providerTurns.some((turn) => !ProviderAdapter.isPromptUnsent(turn)) &&
             !(yield* restartStopRequested(projections.getThreadRecords, projection.thread, run))
           ) {
             preparations.push({
@@ -419,7 +507,10 @@ const makeRecovery = Effect.fn("ProviderRuntimeRecoveryService.make")(function* 
         (run) =>
           run.status === "starting" &&
           neverStarted(run) &&
-          !projection.providerTurns.some((turn) => turn.runAttemptId === run.activeAttemptId) &&
+          !projection.providerTurns.some(
+            (turn) =>
+              turn.runAttemptId === run.activeAttemptId && !ProviderAdapter.isPromptUnsent(turn),
+          ) &&
           !projection.runtimeRequests.some(
             (request) =>
               request.status === "pending" &&
@@ -713,7 +804,60 @@ const makeRecovery = Effect.fn("ProviderRuntimeRecoveryService.make")(function* 
           },
         });
       }
+      const refusedSteeringCandidateRuns = runs.filter((run) =>
+        refusedSteeringReplacementRunIds.has(run.id),
+      );
+      const interruptedRefusedSteeringRunIds = new Set<RunId>();
+      if (refusedSteeringCandidateRuns.length > 0) {
+        const replacementMessages = yield* projections
+          .getMessagesById(
+            projection.thread.id,
+            refusedSteeringCandidateRuns.map((run) => run.userMessageId),
+          )
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProviderRuntimeRecoveryError({
+                  operation: "read-projections",
+                  threadId: projection.thread.id,
+                  cause,
+                }),
+            ),
+          );
+        for (const candidateRun of refusedSteeringCandidateRuns) {
+          const message = replacementMessages.get(candidateRun.userMessageId);
+          if (
+            message === undefined ||
+            message.role !== "user" ||
+            message.createdBy !== "user" ||
+            message.notification !== undefined ||
+            message.delegatedCompletion !== undefined ||
+            message.scheduledTaskId !== undefined ||
+            isNativeMaintenanceCommand(message)
+          ) {
+            continue;
+          }
+          const stopRequested = yield* restartStopRequested(
+            projections.getThreadRecords,
+            projection.thread,
+            candidateRun,
+          ).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProviderRuntimeRecoveryError({
+                  operation: "read-projections",
+                  threadId: projection.thread.id,
+                  cause,
+                }),
+            ),
+          );
+          if (stopRequested) continue;
+          interruptedRefusedSteeringRunIds.add(candidateRun.id);
+        }
+      }
+      const refusedSteeringDetail = `Interrupted because the server ${trigger === "startup" ? "restarted" : "shut down"} before the unsent replacement message could be finalized; your earlier turn was preserved and the unsent message can be resumed or carried into your next turn.`;
       for (const run of runs) {
+        const isInterruptedRefusedSteering = interruptedRefusedSteeringRunIds.has(run.id);
         events.push({
           id: yield* allocateEventId(),
           type: "run.updated",
@@ -721,7 +865,12 @@ const makeRecovery = Effect.fn("ProviderRuntimeRecoveryService.make")(function* 
           runId: run.id,
           providerInstanceId: run.providerInstanceId,
           occurredAt: now,
-          payload: { ...run, status: "cancelled", queuePosition: null, completedAt: now },
+          payload: {
+            ...run,
+            status: isInterruptedRefusedSteering ? "interrupted" : "cancelled",
+            queuePosition: null,
+            completedAt: now,
+          },
         });
         for (const attempt of projection.attempts.filter(
           (candidate) =>
@@ -736,7 +885,14 @@ const makeRecovery = Effect.fn("ProviderRuntimeRecoveryService.make")(function* 
             nodeId: attempt.rootNodeId,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...attempt, status: "cancelled", completedAt: now },
+            payload: {
+              ...attempt,
+              status:
+                isInterruptedRefusedSteering && attempt.id === run.activeAttemptId
+                  ? "interrupted"
+                  : "cancelled",
+              completedAt: now,
+            },
           });
         }
         for (const node of projection.nodes.filter(
@@ -756,7 +912,14 @@ const makeRecovery = Effect.fn("ProviderRuntimeRecoveryService.make")(function* 
             nodeId: node.id,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...node, status: "cancelled", completedAt: now },
+            payload: {
+              ...node,
+              status:
+                isInterruptedRefusedSteering && node.id === run.rootNodeId
+                  ? "interrupted"
+                  : "cancelled",
+              completedAt: now,
+            },
           });
         }
         for (const providerTurn of projection.providerTurns.filter(
@@ -853,7 +1016,7 @@ const makeRecovery = Effect.fn("ProviderRuntimeRecoveryService.make")(function* 
             completedAt: now,
             updatedAt: now,
             type: "system_notice",
-            message: detail,
+            message: isInterruptedRefusedSteering ? refusedSteeringDetail : detail,
           },
         });
       }
@@ -1199,11 +1362,9 @@ const makeRecovery = Effect.fn("ProviderRuntimeRecoveryService.make")(function* 
               .continueThreadsAfterServerUpdate
           )
             return;
-          const run = restartContinuationRun(
-            yield* rewindUnacceptedRuns(projection),
-            yield* DateTime.now,
-          );
-          if (!run) return;
+          const rewound = yield* rewindUnacceptedRuns(projection);
+          const run = restartContinuationRun(rewound.projection, yield* DateTime.now);
+          if (!run || rewound.refusedSteeringReplacementRunIds.has(run.id)) return;
           const commandId = CommandId.make(`command:restart-prepare:${run.id}`);
           yield* eventSink.writeWithEffects({
             commandId,

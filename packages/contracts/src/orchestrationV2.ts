@@ -866,10 +866,19 @@ export function orchestrationV2RunWorkStartedAt(
   return run.workStartedAt ?? run.startedAt ?? run.requestedAt;
 }
 
+export const OrchestrationV2RunAttemptRetryAttachmentPolicy = Schema.Literals([
+  "deferred",
+  "per_item",
+]);
+export type OrchestrationV2RunAttemptRetryAttachmentPolicy =
+  typeof OrchestrationV2RunAttemptRetryAttachmentPolicy.Type;
+
 export const OrchestrationV2RunAttempt = Schema.Struct({
   id: RunAttemptId,
   // Provider-thread rows can be reused after recovery; retain the native input destination.
   nativeThreadId: Schema.optional(Schema.String),
+  // Durable image-retry policy recorded at turn start so detached sessions retain control semantics.
+  retryAttachmentPolicy: Schema.optional(OrchestrationV2RunAttemptRetryAttachmentPolicy),
   runId: RunId,
   attemptOrdinal: PositiveInt,
   rootNodeId: NodeId,
@@ -1896,6 +1905,8 @@ export const OrchestrationV2TurnItem = Schema.Union([
     context: Schema.optional(OrchestrationMessageContext),
     attachments: Schema.Array(ChatAttachment),
     modelSwitch: Schema.optional(OrchestrationV2ModelSwitch),
+    /** Persisted only after a later accepted prompt carries this missed item's attachments. */
+    retryAttachmentsAcceptedByAttemptId: Schema.optional(RunAttemptId),
   }),
   Schema.Struct({
     ...OrchestrationV2TurnItemBaseFields,
@@ -2785,6 +2796,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     context: Schema.optional(OrchestrationMessageContext),
     attachments: Schema.Array(ChatAttachment),
     modelSwitch: Schema.optional(OrchestrationV2ModelSwitch),
+    retryAttachmentsAcceptedByAttemptId: Schema.optional(RunAttemptId),
   }),
   Schema.Struct({
     ...OrchestrationV2TurnItemJsonBaseFields,

@@ -16,6 +16,7 @@ import {
   ServerSettings,
   ServerSettingsError,
   type ServerSettingsPatch,
+  textGeneratorForSelection,
   type ManagedPolicySummary,
   globalIdleCompaction,
   isSecretReference,
@@ -57,6 +58,10 @@ import {
   isModelSelectionProviderEnabled,
   migrateLegacyAgentTeamSettings,
 } from "@egresscode/shared/serverSettings";
+import {
+  canAutomaticallySubstituteProvider,
+  requiresExplicitBillingSelection,
+} from "@egresscode/shared/usageLimits";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import { secretProviderDefinitions } from "./secrets/secretProviderDefinitions.ts";
@@ -521,6 +526,9 @@ function resolveTextGenerationProvider(
   isDriverAllowed: DriverAllowed = anyDriver,
 ): ServerSettings {
   const selection = settings.textGenerationModelSelection;
+  if (requiresExplicitBillingSelection(selection, { settings })) {
+    return settings;
+  }
   return isModelSelectionProviderEnabled(settings, selection) &&
     selectionSupportsTextGeneration(settings, selection) &&
     isDriverAllowed(
@@ -535,14 +543,26 @@ function fallbackTextGenerationProvider(
   settings: ServerSettings,
   isDriverAllowed: DriverAllowed,
 ): ServerSettings {
+  const selection = settings.textGenerationModelSelection;
+  const fromTarget =
+    textGeneratorForSelection(settings, selection.instanceId) !== undefined ? null : selection;
   const fallback = fallbackTextGenerationModelSelection(
     settings.providerInstances,
-    (instanceId, driver) =>
+    (instanceId, driver) => {
+      const actualDriver = settings.providerInstances[instanceId]?.driver ?? driver;
       // A default instance id can be configured with another driver.
-      isDriverAllowed(settings.providerInstances[instanceId]?.driver ?? driver) &&
-      resolveProviderInstanceEnabled(
-        settings.providerInstances[instanceId] ?? { driver, config: {} },
-      ),
+      return (
+        canAutomaticallySubstituteProvider(
+          fromTarget,
+          { instanceId, driver: actualDriver },
+          { settings },
+        ) &&
+        isDriverAllowed(actualDriver) &&
+        resolveProviderInstanceEnabled(
+          settings.providerInstances[instanceId] ?? { driver: actualDriver, config: {} },
+        )
+      );
+    },
     { defaultModelSelection: settings.defaultModelSelection },
   );
   return fallback === null ? settings : { ...settings, textGenerationModelSelection: fallback };

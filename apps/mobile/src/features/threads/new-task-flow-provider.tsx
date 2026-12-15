@@ -1,7 +1,11 @@
 import { ActiveNewTaskContext } from "../../state/active-new-task";
 import { errorDisplayMessage } from "@egresscode/client-runtime/errors";
 import { msg, useMessages } from "gt-react-native";
-import { resolveNewThreadModelSelection } from "@egresscode/shared/usageLimits";
+import {
+  isExplicitBillingAccountRequiredInstanceId,
+  resolveNewThreadModelSelection,
+  type ProviderBillingSourcesLookup,
+} from "@egresscode/shared/usageLimits";
 import { useNowMinuteMs } from "../../lib/clock";
 import { m, type MessageResolver } from "../../i18n/messages";
 import * as Dialog from "../../components/ui/Dialog";
@@ -349,11 +353,25 @@ export function NewTaskFlowProvider(
         null);
 
   const linkedEnvironments = useLinkedEnvironments(selectedProject?.environmentId ?? null);
-  const storedStickyModelSelection = useStickyComposerModelSelection();
   const modelSelectionNow = useNowMinuteMs();
   const projectDefaults = useNewTaskProjectDefaults(selectedProject);
   const isScratchDraft = projectDefaults.isScratch;
   const serverConfigs = useServerConfigs();
+  const billingSourcesForEnvironment: ProviderBillingSourcesLookup = (environmentId) => {
+    const config =
+      environmentId === selectedProject?.environmentId
+        ? (projectDefaults.serverConfig ?? serverConfigs.get(environmentId))
+        : serverConfigs.get(environmentId);
+    if (!config) return undefined;
+    return {
+      providers: config.providers,
+      settings: config.settings,
+    };
+  };
+  const storedStickyModelSelection = useStickyComposerModelSelection(
+    selectedProject?.environmentId ?? null,
+    billingSourcesForEnvironment,
+  );
   const { connectedEnvironments } = useRemoteConnectionStatus();
   const selectedProjectDraftKey = selectedProject ? activeDraftKey : null;
   const activePendingKey =
@@ -500,17 +518,21 @@ export function NewTaskFlowProvider(
       return;
     }
     const option = modelOptions.find((candidate) => candidate.key === key);
-    if (!option) {
+    if (!option || option.isUnavailable) {
       return;
     }
     const selection = withRememberedModelOptions(
       options ? { ...option.selection, options } : option.selection,
     );
     updateComposerDraftSettings(selectedProjectDraftKey, { modelSelection: selection });
-    setStickyComposerModelSelection(selection);
+    setStickyComposerModelSelection(selection, selectedProject?.environmentId ?? null);
   };
   const setSelectedModelOptions = (options: ReadonlyArray<ProviderOptionSelection> | undefined) => {
-    if (!selectedModel || !selectedProjectDraftKey) {
+    if (
+      !selectedModel ||
+      !selectedProjectDraftKey ||
+      isExplicitBillingAccountRequiredInstanceId(selectedModel.instanceId)
+    ) {
       return;
     }
     rememberModelOptions(selectedModel.instanceId, selectedModel.model, options ?? []);
@@ -523,7 +545,7 @@ export function NewTaskFlowProvider(
     updateComposerDraftSettings(selectedProjectDraftKey, {
       modelSelection: nextSelection,
     });
-    setStickyComposerModelSelection(nextSelection);
+    setStickyComposerModelSelection(nextSelection, selectedProject?.environmentId ?? null);
   };
 
   const providerGroups = groupByProvider(modelOptions);
@@ -571,7 +593,10 @@ export function NewTaskFlowProvider(
     const target = { environmentId: project.environmentId, projectId: project.id };
     const current = readFlow().draftKey;
     if (current !== null && isNewTaskDraftKey(current)) {
-      retargetNewTaskDraft(current, target, options);
+      retargetNewTaskDraft(current, target, {
+        ...options,
+        billingSourcesForEnvironment,
+      });
       return current;
     }
     return createNewTaskDraft(target);
@@ -748,7 +773,11 @@ export function NewTaskFlowProvider(
         draft.modelSelection ?? null,
         selectedProject.id,
       ) ?? selectedModel;
-    if ((text.length === 0 && draft.attachments.length === 0) || !draftModelSelection) {
+    if (
+      (text.length === 0 && draft.attachments.length === 0) ||
+      !draftModelSelection ||
+      isExplicitBillingAccountRequiredInstanceId(draftModelSelection.instanceId)
+    ) {
       return null;
     }
     if (

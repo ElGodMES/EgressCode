@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 
+import { AuthProvidersManageScope } from "./auth.ts";
 import { type CommandId, ProjectId } from "./baseSchemas.ts";
 import {
   ProviderDriverKind,
@@ -25,6 +26,7 @@ import {
   normalizeAgentRoles,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
   requiredScopesForProjectMutation,
+  requiredScopesForServerSettingsPatch,
   resolveIdleCompaction,
   resolveProjectProviderInstanceEnabled,
   resolveProviderInstanceEnabled,
@@ -1680,5 +1682,72 @@ describe("server model preferences", () => {
     const input = { favorites: [], providerModelPreferences: {} };
     expect(encodeServerSettings(decodeServerSettings(input))).toMatchObject(input);
     expect(decodeServerSettingsPatch(input)).toEqual(input);
+  });
+});
+
+describe("native OpenAI API opt-in defaults", () => {
+  it("keeps the openai driver disabled by default without changing codex", () => {
+    const openaiDriver = ProviderDriverKind.make("openai");
+    const codexDriver = ProviderDriverKind.make("codex");
+    const openaiId = ProviderInstanceId.make("openai");
+    const codexId = ProviderInstanceId.make("codex");
+
+    expect(resolveProviderInstanceEnabled({ driver: openaiDriver })).toBe(false);
+    expect(resolveProviderInstanceEnabled({ driver: openaiDriver, enabled: true })).toBe(true);
+    expect(resolveProviderInstanceEnabled({ driver: codexDriver })).toBe(true);
+    expect(resolveProjectProviderInstanceEnabled(DEFAULT_SERVER_SETTINGS, null, openaiId)).toBe(
+      false,
+    );
+    expect(resolveProjectProviderInstanceEnabled(DEFAULT_SERVER_SETTINGS, null, codexId)).toBe(
+      true,
+    );
+  });
+
+  it("defaults global openaiApiBudget to a $0 cap with bounded limits and providers:manage guard", () => {
+    expect(DEFAULT_SERVER_SETTINGS.openaiApiBudget).toEqual({
+      monthlySpendLimitMicroUsd: 0,
+      billingPeriodAnchorDay: 1,
+      maxConcurrentRequests: 2,
+      maxOutputTokens: 4_096,
+    });
+
+    const liveTestPatch = decodeServerSettingsPatch({
+      openaiApiBudget: {
+        monthlySpendLimitMicroUsd: 50_000,
+        billingPeriodAnchorDay: 31,
+        maxConcurrentRequests: 1,
+        maxOutputTokens: 64,
+      },
+    });
+    expect(liveTestPatch.openaiApiBudget).toEqual({
+      monthlySpendLimitMicroUsd: 50_000,
+      billingPeriodAnchorDay: 31,
+      maxConcurrentRequests: 1,
+      maxOutputTokens: 64,
+    });
+    expect(requiredScopesForServerSettingsPatch(liveTestPatch)).toEqual([AuthProvidersManageScope]);
+
+    expect(() =>
+      decodeServerSettingsPatch({ openaiApiBudget: { monthlySpendLimitMicroUsd: -1 } }),
+    ).toThrow();
+    expect(() =>
+      decodeServerSettingsPatch({ openaiApiBudget: { monthlySpendLimitMicroUsd: 1.5 } }),
+    ).toThrow();
+    expect(() =>
+      decodeServerSettingsPatch({ openaiApiBudget: { billingPeriodAnchorDay: 0 } }),
+    ).toThrow();
+    expect(() =>
+      decodeServerSettingsPatch({ openaiApiBudget: { billingPeriodAnchorDay: 32 } }),
+    ).toThrow();
+    expect(() =>
+      decodeServerSettingsPatch({ openaiApiBudget: { maxConcurrentRequests: 0 } }),
+    ).toThrow();
+    expect(() =>
+      decodeServerSettingsPatch({ openaiApiBudget: { maxConcurrentRequests: 33 } }),
+    ).toThrow();
+    expect(() => decodeServerSettingsPatch({ openaiApiBudget: { maxOutputTokens: 15 } })).toThrow();
+    expect(() =>
+      decodeServerSettingsPatch({ openaiApiBudget: { maxOutputTokens: 128_001 } }),
+    ).toThrow();
   });
 });

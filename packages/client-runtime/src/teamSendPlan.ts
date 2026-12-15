@@ -31,6 +31,7 @@ import {
   type ServerProvider,
   type ServerProviderModel,
   type ServerProviderState,
+  type ServerSettings,
   type SpecialistAgentRoleId,
   type TaskComplexityTier,
   type TaskRiskLevel,
@@ -56,6 +57,13 @@ import {
   resolveSelectableModel,
   withImplicitFastModeDefault,
 } from "@egresscode/shared/model";
+import {
+  canAutomaticallySelectProvider,
+  canAutomaticallySubstituteProvider,
+  requiresExplicitBillingSelection,
+  resolveProviderBillingDriver,
+  type ProviderBillingMetadataSources,
+} from "@egresscode/shared/usageLimits";
 
 import { resolveEffectiveNextTurnModelSelection } from "./handoff.ts";
 import { resolveProviderInstanceDisplayName } from "./state/providerInstanceDisplay.ts";
@@ -278,9 +286,18 @@ const FLASH_INSPECTOR_CANDIDATES: ReadonlyArray<{
 
 export function resolveDefaultInspectorSelection(
   providerInstanceEntries: ReadonlyArray<TeamSendProviderEntry>,
+  providerInstances?: ServerSettings["providerInstances"],
 ): ModelSelection | null {
+  const billingSources: ProviderBillingMetadataSources = {
+    providers: providerInstanceEntries,
+    providerInstances,
+  };
   const readyEntries = providerInstanceEntries.filter(
-    (entry) => entry.enabled && entry.isAvailable && entry.status === "ready",
+    (entry) =>
+      entry.enabled &&
+      entry.isAvailable &&
+      entry.status === "ready" &&
+      canAutomaticallySelectProvider(entry, billingSources),
   );
   for (const candidate of FLASH_INSPECTOR_CANDIDATES) {
     for (const entry of readyEntries) {
@@ -430,6 +447,7 @@ export function resolveRouteTeamPendingHandoffSelection(input: {
   readonly roleAssignments: AgentRoleAssignments | undefined;
   readonly agentTeams?: ReadonlyArray<AgentTeam> | undefined;
   readonly providerInstanceEntries: ReadonlyArray<TeamSendProviderEntry>;
+  readonly providerInstances?: ServerSettings["providerInstances"] | undefined;
 }): ModelSelection | null {
   const override = readTeamSendOverride(
     input.overridesByRouteKey,
@@ -463,22 +481,37 @@ export function resolveRouteTeamPendingHandoffSelection(input: {
         (entry) => entry.instanceId === orchestratorSelection.instanceId,
       )
     : undefined;
+  const billingSources: ProviderBillingMetadataSources = {
+    providers: input.providerInstanceEntries,
+    providerInstances: input.providerInstances,
+  };
   const orchestratorAvailable =
     orchestratorSelection !== undefined &&
     providerCanLead(orchestratorProviderEntry, orchestratorSelection.model);
+  const keepUnavailableOrchestrator =
+    !orchestratorAvailable &&
+    orchestratorSelection !== undefined &&
+    (requiresExplicitBillingSelection(orchestratorSelection, billingSources) ||
+      (input.selectedModelSelection != null &&
+        !canAutomaticallySubstituteProvider(
+          orchestratorSelection,
+          input.selectedModelSelection,
+          billingSources,
+        )));
   return resolveEffectiveNextTurnModelSelection({
     selectedModelSelection: input.selectedModelSelection,
     isExistingTeam: input.isExistingTeam,
     sendToTeam: canOptInTeamSend,
     sendWithoutTeam: override.sendWithoutTeam,
     roleAssignments: assignments,
-    orchestratorAvailable,
+    orchestratorAvailable: orchestratorAvailable || keepUnavailableOrchestrator,
   });
 }
 
 export function buildAgentTeamSendPlan(input: {
   readonly selections: ReadonlyArray<ModelSelection>;
   readonly providerInstanceEntries: ReadonlyArray<TeamSendProviderEntry>;
+  readonly providerInstances?: ServerSettings["providerInstances"] | undefined;
   readonly messageText: string;
   readonly roleAssignments?: ReadonlyMap<string, ModelSelection> | undefined;
   readonly roles?:
@@ -510,20 +543,29 @@ export function buildAgentTeamSendPlan(input: {
         : optionDescriptors.map((option) => option.id);
     return sanitizeModelSelectionOptions(selection, supportedOptionIds);
   };
+  const billingSources: ProviderBillingMetadataSources = {
+    providers: input.providerInstanceEntries,
+    providerInstances: input.providerInstances,
+  };
   const effectiveRoleAssignments = new Map(input.roleAssignments);
   if (
     !input.strictRoster &&
     !effectiveRoleAssignments.has("inspector") &&
     normalizedRoles.some((role) => role.id === "inspector")
   ) {
-    const defaultInspector = resolveDefaultInspectorSelection(input.providerInstanceEntries);
+    const defaultInspector = resolveDefaultInspectorSelection(
+      input.providerInstanceEntries,
+      input.providerInstances,
+    );
     if (defaultInspector) effectiveRoleAssignments.set("inspector", defaultInspector);
   }
   const assignedLead = sanitizeSelection(orchestratorAssignment);
   const picked = input.composerSelection ?? null;
   const leadBase = providerCanLead(providerFor(assignedLead.instanceId), assignedLead.model)
     ? assignedLead
-    : picked !== null && providerCanLead(providerFor(picked.instanceId), picked.model)
+    : picked !== null &&
+        canAutomaticallySubstituteProvider(assignedLead, picked, billingSources) &&
+        providerCanLead(providerFor(picked.instanceId), picked.model)
       ? sanitizeSelection(picked)
       : null;
   if (leadBase === null) return null;
@@ -645,10 +687,15 @@ export function resolveAgentTeamSend(
       | ReadonlyArray<{ readonly id: string; readonly label: string; readonly prompt?: string }>
       | undefined;
     readonly providerInstanceEntries: ReadonlyArray<TeamSendProviderEntry>;
+    readonly providerInstances?: ServerSettings["providerInstances"] | undefined;
     readonly messageText: string;
     readonly composerSelection?: ModelSelection | null | undefined;
   },
 ): AgentTeamSendResolution {
+  const billingSources: ProviderBillingMetadataSources = {
+    providers: input.providerInstanceEntries,
+    providerInstances: input.providerInstances,
+  };
   const routeOverride =
     input.routeKey !== undefined
       ? readTeamSendOverride(input.overridesByRouteKey, input.routeKey)
@@ -670,6 +717,7 @@ export function resolveAgentTeamSend(
       : buildAgentTeamSendPlan({
           selections: teamSelections,
           providerInstanceEntries: input.providerInstanceEntries,
+          providerInstances: input.providerInstances,
           messageText: input.messageText,
           roleAssignments:
             input.roleAssignments && Object.keys(input.roleAssignments).length > 0
@@ -682,6 +730,11 @@ export function resolveAgentTeamSend(
   if (plan !== null && teamSelections !== null) {
     return { kind: "team", plan, selections: teamSelections };
   }
+  const leadSubstitutionBlocked = isTeamLeadSubstitutionBlocked({
+    orchestrator: input.roleAssignments?.orchestrator,
+    composerSelection: input.composerSelection,
+    billingSources,
+  });
   if (optedIn && !sendWithoutTeam) {
     const reason =
       agentTeamSendBlockReason({
@@ -689,13 +742,31 @@ export function resolveAgentTeamSend(
         roleAssignments: input.roleAssignments,
         providerInstanceEntries: input.providerInstanceEntries,
       }) ?? "orchestrator-unavailable";
-    // A usage-limited or offline lead must not swallow the click. The selected model can still send.
-    if (reason === "orchestrator-unavailable") {
+    // A usage-limited or offline non-OpenAI lead must not swallow the click; OpenAI billing targets block explicitly.
+    if (reason === "orchestrator-unavailable" && !leadSubstitutionBlocked) {
       return { kind: "none" };
     }
     return { kind: "blocked", reason };
   }
+  if (input.isExistingTeam && !sendWithoutTeam && leadSubstitutionBlocked) {
+    return { kind: "blocked", reason: "orchestrator-unavailable" };
+  }
   return { kind: "none" };
+}
+
+function isTeamLeadSubstitutionBlocked(input: {
+  readonly orchestrator: ModelSelection | undefined;
+  readonly composerSelection?: ModelSelection | null | undefined;
+  readonly billingSources: ProviderBillingMetadataSources;
+}): boolean {
+  const { orchestrator, composerSelection, billingSources } = input;
+  if (orchestrator === undefined) return false;
+  return (
+    requiresExplicitBillingSelection(orchestrator, billingSources) ||
+    resolveProviderBillingDriver(orchestrator, billingSources) === null ||
+    (composerSelection != null &&
+      !canAutomaticallySubstituteProvider(orchestrator, composerSelection, billingSources))
+  );
 }
 
 export type ExecutionModeCode = "Mode A" | "Mode B" | "Mode C" | "Mode D";
@@ -1157,6 +1228,7 @@ export interface AdaptiveSendPlanInput {
   readonly agentTeams?: ReadonlyArray<AgentTeam> | undefined;
   readonly roles?: ReadonlyArray<AgentRole> | undefined;
   readonly providerInstanceEntries: ReadonlyArray<TeamSendProviderEntry>;
+  readonly providerInstances?: ServerSettings["providerInstances"] | undefined;
   readonly composerSelection?: ModelSelection | null | undefined;
   readonly signals?: Partial<TaskSignalProfile> | undefined;
 }
@@ -1234,6 +1306,10 @@ export function resolveAdaptiveExecutionSendPlan(
     input.teamSlot != null || roleSelections.length > 0
       ? roleSelections
       : (input.multipleModelSelections ?? []);
+  const billingSources: ProviderBillingMetadataSources = {
+    providers: input.providerInstanceEntries,
+    providerInstances: input.providerInstances,
+  };
   const teamBlockReason = agentTeamSendBlockReason({
     selections: candidateTeamSelections,
     strictRoster: input.teamSlot != null,
@@ -1241,20 +1317,31 @@ export function resolveAdaptiveExecutionSendPlan(
     providerInstanceEntries: input.providerInstanceEntries,
   });
   const teamReady = teamBlockReason === null;
+  const autoTeamBillingSafe = candidateTeamSelections.every((selection) =>
+    input.composerSelection != null
+      ? selection.instanceId === input.composerSelection.instanceId ||
+        canAutomaticallySubstituteProvider(input.composerSelection, selection, billingSources)
+      : canAutomaticallySelectProvider(selection, billingSources),
+  );
 
-  const requestedMode: ExecutionMode =
-    input.teamSlot === null || input.sendWithoutTeam
+  const isExplicitSolo = input.teamSlot === null || input.sendWithoutTeam === true;
+  const requestedMode: ExecutionMode = isExplicitSolo
+    ? effectiveSettings.executionMode === "native"
       ? "native"
-      : input.teamSlot != null || (input.sendToTeam && !input.isExistingTeam)
-        ? "team"
-        : effectiveSettings.executionMode;
+      : effectiveSettings.executionMode === "team" || effectiveSettings.executionMode === "hybrid"
+        ? "auto"
+        : effectiveSettings.executionMode
+    : input.teamSlot != null || (input.sendToTeam && !input.isExistingTeam)
+      ? "team"
+      : effectiveSettings.executionMode;
 
   const scratchpadEnabled = capabilities.scratchpadPolicy === "enabled";
   const checklistEnabled = capabilities.checklistPolicy === "enabled";
   const scratchpadDisabled = capabilities.scratchpadPolicy === "disabled";
   const checklistDisabled = capabilities.checklistPolicy === "disabled";
-  const teamDisabled = input.teamSlot === undefined && capabilities.teamPolicy === "disabled";
-  const teamForced = capabilities.teamPolicy === "enabled";
+  const teamDisabled =
+    isExplicitSolo || (input.teamSlot === undefined && capabilities.teamPolicy === "disabled");
+  const teamForced = !isExplicitSolo && capabilities.teamPolicy === "enabled";
 
   const reasonCodes: string[] = [];
   let resolvedMode: ResolvedExecutionMode;
@@ -1326,10 +1413,11 @@ export function resolveAdaptiveExecutionSendPlan(
           (signals.complexityScore >= 0.3 ||
             signals.estimatedStepCount >= 3 ||
             signals.estimatedFileCount >= 3 ||
+            signals.requiresIndependentVerification ||
             usageSaverProfile.requireIndependentVerification));
 
       if (warrantsTeam) {
-        if (teamReady) {
+        if (teamReady && autoTeamBillingSafe) {
           resolvedMode =
             orchestrationPolicy.allowDynamicEscalation &&
             signals.uncertaintyScore >= 0.5 &&
@@ -1346,7 +1434,7 @@ export function resolveAdaptiveExecutionSendPlan(
           reasonCodes.push("team_unavailable_downgraded");
         }
       } else if (warrantsHybrid) {
-        if (teamReady) {
+        if (teamReady && autoTeamBillingSafe) {
           resolvedMode = "hybrid";
           reasonCodes.push("auto_hybrid_dynamic_escalation");
         } else {
@@ -1354,7 +1442,10 @@ export function resolveAdaptiveExecutionSendPlan(
           reasonCodes.push("team_unavailable_downgraded");
         }
       } else if (warrantsAugmented) {
-        resolvedMode = scratchpadDisabled && checklistDisabled ? "native" : "augmented";
+        resolvedMode =
+          scratchpadDisabled && checklistDisabled && !signals.requiresIndependentVerification
+            ? "native"
+            : "augmented";
         reasonCodes.push(
           resolvedMode === "augmented"
             ? "auto_augmented_structured_task"
@@ -1372,8 +1463,18 @@ export function resolveAdaptiveExecutionSendPlan(
   }
 
   const activatedCapabilities: AdaptiveCapability[] = [];
-  const enableScratchpad = scratchpadEnabled || (!scratchpadDisabled && resolvedMode !== "native");
-  const enableChecklist = checklistEnabled || (!checklistDisabled && resolvedMode !== "native");
+  const pureNative = requestedMode === "native";
+  const manualMode = requestedMode === "manual";
+  const enableScratchpad =
+    !pureNative &&
+    (manualMode
+      ? scratchpadEnabled
+      : scratchpadEnabled || (!scratchpadDisabled && resolvedMode !== "native"));
+  const enableChecklist =
+    !pureNative &&
+    (manualMode
+      ? checklistEnabled
+      : checklistEnabled || (!checklistDisabled && resolvedMode !== "native"));
   const enableTeam = !teamDisabled && (resolvedMode === "team" || resolvedMode === "hybrid");
 
   if (enableScratchpad) activatedCapabilities.push("scratchpad");
@@ -1383,8 +1484,12 @@ export function resolveAdaptiveExecutionSendPlan(
     activatedCapabilities.push("reservations");
   }
   if (
-    (enableTeam && usageSaverProfile.maxReviewRounds > 0) ||
-    usageSaverProfile.requireIndependentVerification
+    !pureNative &&
+    (manualMode
+      ? enableTeam && usageSaverProfile.maxReviewRounds > 0
+      : (enableTeam && usageSaverProfile.maxReviewRounds > 0) ||
+        usageSaverProfile.requireIndependentVerification ||
+        (resolvedMode === "augmented" && signals.requiresIndependentVerification))
   ) {
     activatedCapabilities.push("review");
   }
@@ -1397,6 +1502,7 @@ export function resolveAdaptiveExecutionSendPlan(
       ? buildAgentTeamSendPlan({
           selections: candidateTeamSelections,
           providerInstanceEntries: input.providerInstanceEntries,
+          providerInstances: input.providerInstances,
           messageText: input.messageText,
           roleAssignments:
             roleAssignments && Object.keys(roleAssignments).length > 0
@@ -1410,12 +1516,14 @@ export function resolveAdaptiveExecutionSendPlan(
       : null;
 
   const meta = RESOLVED_EXECUTION_MODE_META[resolvedMode];
-  const recommendedRoles = deriveRecommendedSpecialistRoles(
-    signals,
-    resolvedMode,
-    roleAssignments,
-    usageSaverProfile.requireIndependentVerification,
-  );
+  const recommendedRoles = isExplicitSolo
+    ? []
+    : deriveRecommendedSpecialistRoles(
+        signals,
+        resolvedMode,
+        roleAssignments,
+        usageSaverProfile.requireIndependentVerification,
+      );
 
   const rationaleSummary = buildRationaleSummary({
     requestedMode,
@@ -1444,7 +1552,7 @@ export function resolveAdaptiveExecutionSendPlan(
     reasonCodes,
     activatedCapabilities,
     recommendedRoles,
-    maxParallelAgents: usageSaverProfile.maxParallelAgents,
+    maxParallelAgents: isExplicitSolo ? 1 : usageSaverProfile.maxParallelAgents,
     maxReviewRounds: usageSaverProfile.maxReviewRounds,
     reservationConflictMode: orchestrationPolicy.reservationConflictMode,
     usageSaverProfile,
@@ -1474,15 +1582,36 @@ export function resolveComposerTeamSendPlan(input: AdaptiveSendPlanInput): Adapt
   if (disabled) return { ...preview, teamPlan: null, teamBlockReason: null };
   const legacy = resolveAgentTeamSend({
     ...input,
-    sendToTeam: input.sendToTeam ?? preview.requestedMode === "team",
+    sendToTeam: Boolean(
+      input.sendToTeam || (preview.requestedMode === "team" && !input.sendWithoutTeam),
+    ),
     sendWithoutTeam: input.sendWithoutTeam ?? false,
     roleAssignments: input.roleAssignments,
     multipleModelSelections: input.multipleModelSelections ?? null,
   });
+  const leadBillingBlocked =
+    legacy.kind === "none" &&
+    (preview.resolvedMode === "team" || preview.resolvedMode === "hybrid") &&
+    preview.teamPlan === null &&
+    preview.teamBlockReason === "orchestrator-unavailable" &&
+    !input.sendWithoutTeam &&
+    isTeamLeadSubstitutionBlocked({
+      orchestrator: input.roleAssignments?.orchestrator,
+      composerSelection: input.composerSelection,
+      billingSources: {
+        providers: input.providerInstanceEntries,
+        providerInstances: input.providerInstances,
+      },
+    });
   return {
     ...preview,
     teamPlan: legacy.kind === "team" ? legacy.plan : preview.teamPlan,
-    teamBlockReason: legacy.kind === "blocked" ? legacy.reason : null,
+    teamBlockReason:
+      legacy.kind === "blocked"
+        ? legacy.reason
+        : leadBillingBlocked
+          ? "orchestrator-unavailable"
+          : null,
   };
 }
 

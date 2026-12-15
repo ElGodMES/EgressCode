@@ -39,7 +39,9 @@ import {
   ProviderDriverKind,
   type ProviderInstanceId,
   type ProviderThreadId,
+  resolveProjectProviderInstanceEnabled,
   type ServerProvider,
+  type ServerSettings,
   type ScopedProjectRef,
   type ScopedThreadRef,
   type ThreadContextRecord,
@@ -105,10 +107,21 @@ import type { PreviewMiniPlayerSource } from "../previewMiniPlayerStore";
 import type { DesktopPreviewOverlay } from "../previewStateStore";
 import type { RightPanelSurface } from "../rightPanelStore";
 import {
+  isProviderInstancePickerReady,
   NO_PROVIDER_MODEL_SELECTION,
   resolveSelectableProviderInstanceEntry,
   type ProviderInstanceEntry,
 } from "../providerInstances";
+import { hasProviderSetup } from "./chat/ProviderStatusBanner";
+import {
+  canAutomaticallySelectProvider,
+  canAutomaticallySubstituteProvider,
+  isExplicitBillingAccountRequiredInstanceId,
+  isExplicitBillingProviderDriver,
+  requiresExplicitBillingSelection,
+  resolveProviderBillingDriver,
+  type ProviderBillingMetadataSources,
+} from "@egresscode/shared/usageLimits";
 
 type ThreadProjection = EnvironmentThread["projection"];
 type ThreadStructureRow = ThreadStructure["visibleTurnItems"][number];
@@ -497,43 +510,76 @@ export function resolveComposerProviderSelection(input: {
   candidateInstanceIds: ReadonlyArray<ProviderInstanceId | null | undefined>;
   lockedProvider: ProviderDriverKind | null;
   lockedInstanceId: ProviderInstanceId | null | undefined;
+  providerInstances?: ProviderBillingMetadataSources["providerInstances"] | undefined;
 }) {
+  const billingSources: ProviderBillingMetadataSources = {
+    providers: input.entries,
+    providerInstances: input.providerInstances,
+  };
   const requestedInstanceId = input.candidateInstanceIds.find(
     (candidate) => candidate != null && candidate !== NO_PROVIDER_MODEL_SELECTION.instanceId,
   );
   const requestedDriverKind =
     input.lockedProvider ??
     input.entries.find((entry) => entry.instanceId === requestedInstanceId)?.driverKind ??
-    input.entries[0]?.driverKind ??
-    ProviderDriverKind.make("unconfigured");
+    (requestedInstanceId !== undefined
+      ? (resolveProviderBillingDriver(requestedInstanceId, billingSources) ??
+        ProviderDriverKind.make("unconfigured"))
+      : (input.entries.find((entry) => canAutomaticallySelectProvider(entry, billingSources))
+          ?.driverKind ?? ProviderDriverKind.make("unconfigured")));
   const lockedContinuationGroupKey = input.lockedProvider
     ? (input.entries.find((entry) => entry.instanceId === input.lockedInstanceId)
         ?.continuationGroupKey ?? null)
     : null;
-  // Missing metadata must not move Antigravity history into another Google profile.
+  // Missing metadata must not move Antigravity history into another Google profile,
+  // and native OpenAI threads stay bound to their exact billing account.
   const requiresExactInstance =
-    input.lockedProvider === "antigravity" &&
     input.lockedInstanceId != null &&
-    lockedContinuationGroupKey === null;
+    ((input.lockedProvider === "antigravity" && lockedContinuationGroupKey === null) ||
+      isExplicitBillingProviderDriver(input.lockedProvider));
   const compatibleEntries = input.entries.filter(
     (entry) =>
       (!input.lockedProvider || entry.driverKind === input.lockedProvider) &&
       (!lockedContinuationGroupKey || entry.continuationGroupKey === lockedContinuationGroupKey) &&
       (!requiresExactInstance || entry.instanceId === input.lockedInstanceId),
   );
+  const requestedEntry =
+    requestedInstanceId !== undefined
+      ? compatibleEntries.find(
+          (entry) => entry.instanceId === requestedInstanceId && entry.enabled && entry.isAvailable,
+        )
+      : undefined;
+  const blocksFallback =
+    requestedInstanceId !== undefined &&
+    requestedEntry === undefined &&
+    !canAutomaticallySelectProvider(requestedInstanceId, billingSources);
+  const fallbackCompatibleEntries =
+    requestedInstanceId !== undefined
+      ? compatibleEntries.filter((entry) =>
+          canAutomaticallySubstituteProvider(requestedInstanceId, entry, billingSources),
+        )
+      : compatibleEntries.filter((entry) => canAutomaticallySelectProvider(entry, billingSources));
   const selectedProviderEntry =
-    input.candidateInstanceIds
-      .map((candidate) =>
-        compatibleEntries.find(
-          (entry) => entry.instanceId === candidate && entry.enabled && entry.isAvailable,
-        ),
-      )
-      .find((entry) => entry !== undefined) ??
-    resolveSelectableProviderInstanceEntry(
-      compatibleEntries.filter((entry) => entry.driverKind === requestedDriverKind),
-      undefined,
-    ) ??
-    resolveSelectableProviderInstanceEntry(compatibleEntries, undefined);
+    requestedEntry ??
+    (blocksFallback
+      ? undefined
+      : (input.candidateInstanceIds
+          .map((candidate) =>
+            fallbackCompatibleEntries.find(
+              (entry) => entry.instanceId === candidate && entry.enabled && entry.isAvailable,
+            ),
+          )
+          .find((entry) => entry !== undefined) ??
+        resolveSelectableProviderInstanceEntry(
+          fallbackCompatibleEntries.filter((entry) => entry.driverKind === requestedDriverKind),
+          undefined,
+          billingSources,
+        ) ??
+        resolveSelectableProviderInstanceEntry(
+          fallbackCompatibleEntries,
+          undefined,
+          billingSources,
+        )));
   const unavailableProviderInstanceId = selectedProviderEntry
     ? undefined
     : input.lockedProvider
@@ -548,6 +594,189 @@ export function resolveComposerProviderSelection(input: {
   };
 }
 
+export function getExplicitBillingModelBlockReason(input: {
+  readonly instanceId: ProviderInstanceId | null | undefined;
+  readonly model: string;
+  readonly entry?:
+    | Pick<
+        ProviderInstanceEntry,
+        | "instanceId"
+        | "driverKind"
+        | "enabled"
+        | "installed"
+        | "status"
+        | "isAvailable"
+        | "snapshot"
+        | "models"
+      >
+    | undefined;
+  readonly entries?: ReadonlyArray<ProviderInstanceEntry> | undefined;
+  readonly settings?:
+    | Pick<
+        ServerSettings,
+        "providerInstances" | "providerModelPreferences" | "projectSettingsOverrides"
+      >
+    | undefined;
+  readonly projectId?: ProjectId | null | undefined;
+  readonly resolve?: MessageResolver;
+}): string | null {
+  const resolve = input.resolve ?? m;
+  const instanceId = input.instanceId;
+  if (isExplicitBillingAccountRequiredInstanceId(instanceId)) {
+    return resolve(msg("Choose an account and model"));
+  }
+  if (!instanceId || instanceId === NO_PROVIDER_MODEL_SELECTION.instanceId) {
+    return resolve(msg("Choose an account and model"));
+  }
+  const entry =
+    input.entry ?? input.entries?.find((candidate) => candidate.instanceId === instanceId);
+  const billingSources: ProviderBillingMetadataSources = {
+    ...(input.entries !== undefined
+      ? { providers: input.entries }
+      : entry !== undefined
+        ? { providers: [entry] }
+        : {}),
+    ...(input.settings !== undefined ? { settings: input.settings } : {}),
+  };
+  const target = entry ?? instanceId;
+  const requiresExplicit =
+    requiresExplicitBillingSelection(target, billingSources) ||
+    !canAutomaticallySelectProvider(target, billingSources);
+  if (!requiresExplicit) {
+    return null;
+  }
+  if (!entry) {
+    return resolve(msg("Choose an account and model"));
+  }
+  if (
+    !entry.enabled ||
+    (input.settings !== undefined &&
+      input.projectId !== undefined &&
+      !resolveProjectProviderInstanceEnabled(input.settings, input.projectId, entry.instanceId))
+  ) {
+    return resolve(msg("This provider is not available on this environment."));
+  }
+  if (
+    !entry.installed ||
+    !entry.isAvailable ||
+    entry.status === "error" ||
+    entry.status === "disabled"
+  ) {
+    return resolve(msg("This provider is not available on this environment."));
+  }
+  if (entry.snapshot.auth.status === "unauthenticated") {
+    return resolve(msg("Open provider setup to sign in."));
+  }
+  const slug = input.model.trim();
+  if (slug.length === 0) {
+    return resolve(msg("Choose a model"));
+  }
+  const matchedModel = entry.models.find(
+    (candidate) => candidate.slug === slug || candidate.aliases?.includes(slug),
+  );
+  const hiddenModels =
+    input.settings?.providerModelPreferences?.[entry.instanceId]?.hiddenModels ?? [];
+  if (matchedModel && !matchedModel.isCustom && hiddenModels.includes(matchedModel.slug)) {
+    return resolve(msg("This model is unavailable on this environment."));
+  }
+  if (entry.snapshot.auth.status === "unknown") {
+    if (entry.status === "ready" && !matchedModel) {
+      return resolve(msg("This model is unavailable on this environment."));
+    }
+    return null;
+  }
+  if (entry.models.length === 0) {
+    return resolve(msg("No models are available for this provider."));
+  }
+  if (!matchedModel) {
+    return resolve(msg("This model is unavailable on this environment."));
+  }
+  return null;
+}
+
+export function deriveComposerExplicitChoiceState(input: {
+  readonly lockedProvider: ProviderDriverKind | null;
+  readonly providerCatalogKnown: boolean;
+  readonly multipleModelSelections: ReadonlyArray<ModelSelection> | null;
+  readonly selectedTeamLead: ModelSelection | undefined;
+  readonly dispatchProviderEntry: ProviderInstanceEntry | undefined;
+  readonly providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry>;
+  readonly unavailableProviderInstanceId: ProviderInstanceId | undefined;
+  readonly selectedInstanceId: ProviderInstanceId;
+  readonly selectedModel: string;
+  readonly settings: Pick<
+    ServerSettings,
+    "providerInstances" | "providerModelPreferences" | "projectSettingsOverrides"
+  >;
+  readonly projectId: ProjectId | null;
+  readonly resolve?: MessageResolver;
+}) {
+  const resolve = input.resolve ?? m;
+  const noProviderAvailable =
+    input.dispatchProviderEntry === undefined && input.multipleModelSelections === null;
+  const providerCatalogPending = noProviderAvailable && !input.providerCatalogKnown;
+  const hasRecoverablePickerEntry = input.providerInstanceEntries.some(
+    (entry) =>
+      !isExplicitBillingAccountRequiredInstanceId(entry.instanceId) &&
+      (isProviderInstancePickerReady(entry) ||
+        (entry.enabled &&
+          entry.isAvailable &&
+          entry.status !== "disabled" &&
+          entry.status !== "error" &&
+          entry.snapshot.auth.status !== "unauthenticated" &&
+          entry.models.length > 0)),
+  );
+  const effectiveTargetInstanceId = input.selectedTeamLead?.instanceId ?? input.selectedInstanceId;
+  const effectiveTargetModel = input.selectedTeamLead?.model ?? input.selectedModel;
+  const explicitBillingBlockReason =
+    input.multipleModelSelections !== null
+      ? null
+      : getExplicitBillingModelBlockReason({
+          instanceId: effectiveTargetInstanceId,
+          model: effectiveTargetModel,
+          entry: input.dispatchProviderEntry,
+          entries: input.providerInstanceEntries,
+          settings: input.settings,
+          projectId: input.projectId,
+          resolve,
+        });
+  const needsExplicitAccountChoice =
+    !providerCatalogPending &&
+    input.multipleModelSelections === null &&
+    input.selectedTeamLead === undefined &&
+    input.lockedProvider === null &&
+    hasRecoverablePickerEntry &&
+    (input.dispatchProviderEntry === undefined || explicitBillingBlockReason !== null);
+  const showProviderUnavailable =
+    noProviderAvailable && !providerCatalogPending && !needsExplicitAccountChoice;
+  const setupCandidateId =
+    input.unavailableProviderInstanceId !== undefined &&
+    !isExplicitBillingAccountRequiredInstanceId(input.unavailableProviderInstanceId) &&
+    input.providerInstanceEntries.some(
+      (entry) => entry.instanceId === input.unavailableProviderInstanceId,
+    )
+      ? input.unavailableProviderInstanceId
+      : undefined;
+  const providerSetupInstanceId = noProviderAvailable
+    ? (setupCandidateId ??
+      (input.lockedProvider === null
+        ? input.providerInstanceEntries.find(
+            (entry) =>
+              !isExplicitBillingAccountRequiredInstanceId(entry.instanceId) &&
+              hasProviderSetup(entry.snapshot),
+          )?.instanceId
+        : undefined))
+    : undefined;
+  return {
+    noProviderAvailable,
+    providerCatalogPending,
+    needsExplicitAccountChoice,
+    showProviderUnavailable,
+    providerSetupInstanceId,
+    explicitBillingBlockReason,
+  };
+}
+
 export function getAntigravitySendBlockReason(
   provider:
     | Pick<ServerProvider, "driver" | "installed" | "auth" | "models" | "status">
@@ -555,7 +784,51 @@ export function getAntigravitySendBlockReason(
     | undefined,
   model: string,
   resolve: MessageResolver = m,
+  options?: {
+    readonly instanceId?: ProviderInstanceId | null | undefined;
+    readonly settings?:
+      | Pick<
+          ServerSettings,
+          "providerInstances" | "providerModelPreferences" | "projectSettingsOverrides"
+        >
+      | undefined;
+    readonly projectId?: ProjectId | null | undefined;
+  },
 ): string | null {
+  if (isExplicitBillingAccountRequiredInstanceId(options?.instanceId)) {
+    return resolve(msg("Choose an account and model"));
+  }
+  if (isExplicitBillingProviderDriver(provider?.driver)) {
+    if (!provider?.installed || provider.status === "error") {
+      return resolve(msg("This provider is not available on this environment."));
+    }
+    if (provider.auth.status === "unauthenticated") {
+      return resolve(msg("Open provider setup to sign in."));
+    }
+    const slug = model.trim();
+    if (slug.length === 0) return resolve(msg("Choose a model"));
+    const matchedModel = provider.models.find(
+      (entry) => entry.slug === slug || entry.aliases?.includes(slug),
+    );
+    if (
+      matchedModel &&
+      !matchedModel.isCustom &&
+      options?.instanceId &&
+      (
+        options.settings?.providerModelPreferences?.[options.instanceId]?.hiddenModels ?? []
+      ).includes(matchedModel.slug)
+    ) {
+      return resolve(msg("This model is unavailable on this environment."));
+    }
+    if (provider.auth.status === "unknown") return null;
+    if (provider.models.length === 0) {
+      return resolve(msg("No models are available for this provider."));
+    }
+    if (provider.status === "ready" && !matchedModel) {
+      return resolve(msg("This model is unavailable on this environment."));
+    }
+    return null;
+  }
   if (provider?.driver !== "antigravity") return null;
   if (!provider.installed) {
     return resolve(msg("Install Antigravity in provider settings before sending."));

@@ -17,7 +17,10 @@ import { useProjectPin } from "~/hooks/useProjectGroupUpdate";
 import { useScratchProject } from "~/hooks/useScratchProject";
 import { isTriagePrompt } from "@egresscode/shared/triagePrompt";
 import { useClientSettings } from "~/hooks/useSettings";
-import { seedDraftModelSelection } from "~/lib/seedDraftModelSelection";
+import {
+  readBillingSourcesForEnvironment,
+  seedDraftModelSelection,
+} from "~/lib/seedDraftModelSelection";
 import {
   deriveLogicalProjectKeyFromSettings,
   pickableProjectGroups,
@@ -183,8 +186,12 @@ export function DraftHeroHeadline({
       void openProjectDraft(projectRef);
       return;
     }
-    setLogicalProjectDraftThreadId(logicalProjectKey, projectRef, draftId);
-    seedDraftModelSelection(draftId, projectRef);
+    setLogicalProjectDraftThreadId(logicalProjectKey, projectRef, draftId, {
+      billingSourcesForEnvironment: readBillingSourcesForEnvironment,
+    });
+    seedDraftModelSelection(draftId, projectRef, {
+      billingSourcesForEnvironment: readBillingSourcesForEnvironment,
+    });
   };
   const startScratch = async (): Promise<boolean> => {
     if (scratchTargetEnvironmentId === null || isScratchDraft) {

@@ -5,6 +5,7 @@ import {
 } from "@egresscode/client-runtime/environment";
 import {
   DEFAULT_SERVER_SETTINGS,
+  type EnvironmentId,
   type ScopedProjectRef,
   type ThreadId,
 } from "@egresscode/contracts";
@@ -12,6 +13,7 @@ import { type AnyRouter, useRouter } from "@tanstack/react-router";
 import {
   composerDraftHasUserContent,
   markPromotedDraftThreadByRef,
+  resolveEligibleStickyState,
   type DraftId,
   type DraftThreadEnvMode,
   type DraftThreadState,
@@ -58,7 +60,11 @@ import { defaultProjectFallbackReadyAtom } from "../state/projects";
 import { useThreadRouteTarget } from "./useThreadRouteTarget";
 import { readUnloadedThreadCount } from "../state/olderSettledShelf";
 import { resolveProjectDefaultProviderModelSelection } from "../providerInstances";
-import { resolveNewThreadModelSelection } from "@egresscode/shared/usageLimits";
+import {
+  canCarryProviderSelectionToEnvironment,
+  resolveNewThreadModelSelection,
+  type ProviderBillingSourcesLookup,
+} from "@egresscode/shared/usageLimits";
 
 export const LAST_USED_PROJECT_STORAGE_KEY = "eccode:last-used-project:v1";
 export const lastUsedProjectKeySchema = Schema.NullOr(Schema.String);
@@ -117,6 +123,14 @@ export function createNewThreadHandler(router: AnyRouter) {
     const environmentServerConfigs = appAtomRegistry.get(environmentServerConfigsAtom);
     const targetServerSettings =
       environmentServerConfigs.get(projectRef.environmentId)?.settings ?? DEFAULT_SERVER_SETTINGS;
+    const billingSourcesForEnvironment: ProviderBillingSourcesLookup = (environmentId) => {
+      const config = environmentServerConfigs.get(environmentId);
+      if (!config) return undefined;
+      return {
+        ...(config.providers !== undefined ? { providers: config.providers } : {}),
+        ...(config.settings !== undefined ? { settings: config.settings } : {}),
+      };
+    };
     const {
       getComposerDraft,
       getDraftSessionByLogicalProjectKey,
@@ -157,7 +171,22 @@ export function createNewThreadHandler(router: AnyRouter) {
     const composerModelSelection = composerActiveProvider
       ? (carrySourceComposer?.modelSelectionByProvider[composerActiveProvider] ?? null)
       : null;
-    const carryModelSelection = composerModelSelection ?? carrySourceShell?.modelSelection ?? null;
+    const carrySourceEnvironmentId: EnvironmentId | null =
+      currentRouteTarget?.kind === "server"
+        ? currentRouteTarget.threadRef.environmentId
+        : (carrySourceDraft?.environmentId ?? null);
+    const rawCarryModelSelection =
+      composerModelSelection ?? carrySourceShell?.modelSelection ?? null;
+    const carryModelSelection =
+      rawCarryModelSelection !== null &&
+      canCarryProviderSelectionToEnvironment({
+        selection: rawCarryModelSelection,
+        sourceEnvironmentId: carrySourceEnvironmentId,
+        destinationEnvironmentId: projectRef.environmentId,
+        billingSourcesForEnvironment,
+      })
+        ? rawCarryModelSelection
+        : null;
     const carryInteractionMode =
       carrySourceComposer?.interactionMode ??
       carrySourceShell?.interactionMode ??
@@ -176,10 +205,16 @@ export function createNewThreadHandler(router: AnyRouter) {
       project,
     );
     const configuredDefaultModelSelection = projectSettings.settings.defaultModelSelection ?? null;
+    const currentStoreState = useComposerDraftStore.getState();
+    const hasEligibleStickySelection =
+      currentStoreState.stickyModelSelectionByProvider !== undefined &&
+      resolveEligibleStickyState(currentStoreState, projectRef.environmentId, {
+        billingSourcesForEnvironment,
+      }).activeProvider !== null;
     const fallbackResolution = resolveNewThreadModelSelection({
       defaultSelection:
         configuredDefaultModelSelection ??
-        (carryModelSelection || useComposerDraftStore.getState().stickyActiveProvider !== null
+        (carryModelSelection || hasEligibleStickySelection
           ? null
           : resolveProjectDefaultProviderModelSelection(
               environmentServerConfigs.get(projectRef.environmentId)?.providers ?? [],
@@ -331,20 +366,7 @@ export function createNewThreadHandler(router: AnyRouter) {
             ...(carryInteractionMode ? { interactionMode: carryInteractionMode } : {}),
           });
         }
-        const storedDraft = getComposerDraft(emptyStoredDraftThread.draftId);
-        const storedDraftHasExplicitModelPick = hasExplicitComposerModelSelection(storedDraft);
-        if (!storedDraftHasExplicitModelPick) {
-          applyStickyState(emptyStoredDraftThread.draftId);
-          const modelSelectionOverride = resolveModelSelectionOverride(
-            emptyStoredDraftThread.draftId,
-          );
-          if (modelSelectionOverride) {
-            setModelSelection(emptyStoredDraftThread.draftId, modelSelectionOverride, {
-              replaceOptions: true,
-            });
-          }
-        }
-        // Remapping physical projects clears workspace context; preserve the branch and worktree.
+        // Remap before seeding so cross-server moves scrub incompatible selections and sticky checks see destination identity.
         setLogicalProjectDraftThreadId(
           logicalProjectKey,
           projectRef,
@@ -354,8 +376,25 @@ export function createNewThreadHandler(router: AnyRouter) {
             ...workspaceContext,
             ...(!isDraftAlreadyOpen ? { runtimeMode: defaultRuntimeMode } : {}),
             ...(carryInteractionMode ? { interactionMode: carryInteractionMode } : {}),
+            billingSourcesForEnvironment,
           },
         );
+        const storedDraft = getComposerDraft(emptyStoredDraftThread.draftId);
+        const storedDraftHasExplicitModelPick = hasExplicitComposerModelSelection(storedDraft);
+        if (!storedDraftHasExplicitModelPick) {
+          applyStickyState(emptyStoredDraftThread.draftId, {
+            targetEnvironmentId: projectRef.environmentId,
+            billingSourcesForEnvironment,
+          });
+          const modelSelectionOverride = resolveModelSelectionOverride(
+            emptyStoredDraftThread.draftId,
+          );
+          if (modelSelectionOverride) {
+            setModelSelection(emptyStoredDraftThread.draftId, modelSelectionOverride, {
+              replaceOptions: true,
+            });
+          }
+        }
         const opened = {
           draftId: emptyStoredDraftThread.draftId,
           threadId: emptyStoredDraftThread.threadId,
@@ -450,8 +489,12 @@ export function createNewThreadHandler(router: AnyRouter) {
           }),
         runtimeMode: defaultRuntimeMode,
         ...(carryInteractionMode ? { interactionMode: carryInteractionMode } : {}),
+        billingSourcesForEnvironment,
       });
-      applyStickyState(draftId);
+      applyStickyState(draftId, {
+        targetEnvironmentId: projectRef.environmentId,
+        billingSourcesForEnvironment,
+      });
       const modelSelectionOverride = resolveModelSelectionOverride(draftId);
       if (modelSelectionOverride) {
         setModelSelection(draftId, modelSelectionOverride, { replaceOptions: true });

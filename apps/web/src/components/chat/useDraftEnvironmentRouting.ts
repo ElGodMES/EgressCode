@@ -7,11 +7,18 @@ import { useScratchProject } from "../../hooks/useScratchProject";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import {
   type EnvironmentId,
+  type ModelSelection,
   type ProviderDriverKind,
   ProviderInstanceId,
   resolveProjectProviderInstanceEnabled,
   type ThreadContextRecord,
 } from "@egresscode/contracts";
+import {
+  canAutomaticallySelectProvider,
+  canCarryProviderSelectionToEnvironment,
+  createExplicitBillingAccountRequiredSelection,
+  isExplicitBillingProviderDriver,
+} from "@egresscode/shared/usageLimits";
 import {
   scopedThreadKey,
   scopeProjectRef,
@@ -62,17 +69,26 @@ interface DraftEnvironmentRoutingInput {
   readonly sendInFlightRef: { readonly current: boolean };
 }
 
-// Multiple-model selections are kept per route, so a draft moving machine takes them along.
+// Multiple-model selections are kept per route, so a draft moving machine takes them along,
+// except explicit-billing selections, which must be re-selected for the destination machine.
 function carryFanoutSelections(
   draft: Pick<DraftSessionState, "environmentId" | "threadId">,
   environmentId: EnvironmentId,
+  requiresDestinationChoice: (selection: ModelSelection) => boolean,
 ) {
   if (draft.environmentId === environmentId) return;
   const selectionsOn = (id: EnvironmentId) =>
     draftFanoutSelectionsAtom(scopedThreadKey(scopeThreadRef(id, draft.threadId)));
+  const sourceSelections = appAtomRegistry.get(selectionsOn(draft.environmentId));
   appAtomRegistry.set(
     selectionsOn(environmentId),
-    appAtomRegistry.get(selectionsOn(draft.environmentId)),
+    sourceSelections === null
+      ? null
+      : sourceSelections.map((selection) =>
+          requiresDestinationChoice(selection)
+            ? createExplicitBillingAccountRequiredSelection(selection.model)
+            : selection,
+        ),
   );
 }
 
@@ -112,11 +128,64 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
   );
   const allProjects = useProjects();
   const { openScratchProject } = useScratchProject();
+  const billingSourcesForEnvironment = (environmentId: EnvironmentId) => {
+    const providers = providersByEnvironment.get(environmentId);
+    const settings = environmentById.get(environmentId)?.serverConfig?.settings;
+    if (providers === undefined && settings === undefined) return undefined;
+    return {
+      ...(providers !== undefined ? { providers } : {}),
+      ...(settings !== undefined ? { settings } : {}),
+    };
+  };
+  const requiresDestinationBillingChoice = (
+    selection: ModelSelection | ProviderInstanceId | null | undefined,
+    sourceEnvironmentId: EnvironmentId,
+    targetEnvironmentId: EnvironmentId,
+  ): boolean => {
+    if (!selection || sourceEnvironmentId === targetEnvironmentId) return false;
+    return !canCarryProviderSelectionToEnvironment({
+      selection,
+      sourceEnvironmentId,
+      destinationEnvironmentId: targetEnvironmentId,
+      billingSourcesForEnvironment,
+    });
+  };
+  const requiresDestinationBillingChoiceStable = useStableCallback(
+    requiresDestinationBillingChoice,
+  );
+  const currentDraftEnvironmentId = draftThread?.environmentId ?? null;
+  const currentFanoutSelections = draftThread
+    ? appAtomRegistry.get(
+        draftFanoutSelectionsAtom(
+          scopedThreadKey(scopeThreadRef(draftThread.environmentId, draftThread.threadId)),
+        ),
+      )
+    : null;
+  const currentEnvBillingSources =
+    currentDraftEnvironmentId !== null
+      ? billingSourcesForEnvironment(currentDraftEnvironmentId)
+      : undefined;
+  const draftRequiresCurrentEnvironment =
+    isExplicitBillingProviderDriver(selectedProvider) ||
+    (activeProviderInstanceId !== null &&
+      !canAutomaticallySelectProvider(activeProviderInstanceId, currentEnvBillingSources)) ||
+    (currentFanoutSelections?.some(
+      (selection) => !canAutomaticallySelectProvider(selection, currentEnvBillingSources),
+    ) ??
+      false);
   const needsLoadBalancing = automaticEnvironment && !draftThread?.loadBalancedEnvironmentId;
   const loadBalancingCandidates = automaticEnvironment
     ? logicalProjectEnvironments
         .filter((candidate) => {
+          if (
+            draftRequiresCurrentEnvironment &&
+            currentDraftEnvironmentId !== null &&
+            candidate.environmentId !== currentDraftEnvironmentId
+          ) {
+            return false;
+          }
           const environment = environmentById.get(candidate.environmentId);
+          const candidateBillingSources = billingSourcesForEnvironment(candidate.environmentId);
           return (
             environment?.connection.phase === "connected" &&
             (loadBalancingSettings.loadBalancingWeights[candidate.environmentId] ?? 50) > 0 &&
@@ -130,6 +199,8 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
                   (activeProviderInstanceId === null ||
                     provider.instanceId === activeProviderInstanceId) &&
                   provider.driver === selectedProvider &&
+                  (candidate.environmentId === currentDraftEnvironmentId ||
+                    canAutomaticallySelectProvider(provider, candidateBillingSources)) &&
                   (environment.serverConfig?.settings
                     ? resolveProjectProviderInstanceEnabled(
                         environment.serverConfig.settings,
@@ -193,7 +264,15 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
         return false;
       }
       const projectRef = scopeProjectRef(target.environmentId, target.projectId);
-      if (originalDraft) carryFanoutSelections(originalDraft, target.environmentId);
+      if (originalDraft) {
+        carryFanoutSelections(originalDraft, target.environmentId, (selection) =>
+          requiresDestinationBillingChoice(
+            selection,
+            originalDraft.environmentId,
+            target.environmentId,
+          ),
+        );
+      }
       // The send must read the target project's composer and provider context after retargeting.
       flushSync(() =>
         setDraftThreadContext(draftId, {
@@ -214,7 +293,15 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
     );
     if (!target?.projectId) return;
     const draft = getDraftSession(draftId);
-    if (draft) carryFanoutSelections(draft, target.environmentId);
+    if (draft) {
+      carryFanoutSelections(draft, target.environmentId, (selection) =>
+        requiresDestinationBillingChoiceStable(
+          selection,
+          draft.environmentId,
+          target.environmentId,
+        ),
+      );
+    }
     setDraftThreadContext(draftId, {
       projectRef: scopeProjectRef(target.environmentId, target.projectId),
       environmentSelection: "auto",
@@ -229,6 +316,7 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
     sendInFlightRef,
     getDraftSession,
     setDraftThreadContext,
+    requiresDestinationBillingChoiceStable,
   ]);
   const onAutoEnvironment = () => {
     if (envLocked || !draftId || sendInFlightRef.current) return;
@@ -329,23 +417,58 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
         const nextPrompt = replaceTriagePlaybookLink(prompt, triagePrompt);
         if (nextPrompt !== prompt) setPrompt(draftId, nextPrompt);
       }
-      carryFanoutSelections(currentDraft, target.environmentId);
+      carryFanoutSelections(currentDraft, target.environmentId, (selection) =>
+        requiresDestinationBillingChoice(
+          selection,
+          currentDraft.environmentId,
+          target.environmentId,
+        ),
+      );
+      if (currentDraft.environmentId !== target.environmentId) {
+        const composerDraft = getComposerDraft(draftId);
+        const draftActiveInstanceId = composerDraft?.activeProvider ?? activeProviderInstanceId;
+        const draftActiveSelection =
+          draftActiveInstanceId != null
+            ? composerDraft?.modelSelectionByProvider[draftActiveInstanceId]
+            : undefined;
+        const needsDestinationChoice =
+          isExplicitBillingProviderDriver(selectedProvider) ||
+          requiresDestinationBillingChoice(
+            draftActiveSelection ?? draftActiveInstanceId,
+            currentDraft.environmentId,
+            target.environmentId,
+          );
+        if (needsDestinationChoice) {
+          useComposerDraftStore
+            .getState()
+            .setModelSelection(
+              draftId,
+              createExplicitBillingAccountRequiredSelection(draftActiveSelection?.model),
+              { explicit: true, replaceOptions: true },
+            );
+        }
+      }
       const projectRef = scopeProjectRef(target.environmentId, project.id);
       if (activeProjectIsScratch) {
         setLogicalProjectDraftThreadId(
           deriveLogicalProjectKeyFromSettings(project, projectGroupingSettings),
           projectRef,
           draftId,
-          { environmentSelection: "manual", loadBalancedEnvironmentId: null },
+          {
+            environmentSelection: "manual",
+            loadBalancedEnvironmentId: null,
+            billingSourcesForEnvironment,
+          },
         );
       } else {
         setDraftThreadContext(draftId, {
           projectRef,
           environmentSelection: "manual",
           loadBalancedEnvironmentId: null,
+          billingSourcesForEnvironment,
         });
       }
-      seedDraftModelSelection(draftId, projectRef);
+      seedDraftModelSelection(draftId, projectRef, { billingSourcesForEnvironment });
     };
     const finish = () => {
       if (environmentChangeRef.current === request) environmentChangeRef.current = null;

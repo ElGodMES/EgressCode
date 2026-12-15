@@ -1230,6 +1230,7 @@ export const make = Effect.gen(function* () {
       for (const files of filesByDir) {
         for (const file of files) {
           for (const record of file.records) {
+            if (record.estimatedCategoryCostUsd !== undefined) continue;
             const alias = modelAliases.get(record.model);
             const model = alias ?? record.model;
             if (priceOverrides.has(model.trim())) continue;

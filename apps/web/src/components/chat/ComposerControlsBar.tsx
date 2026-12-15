@@ -69,6 +69,11 @@ export function ComposerControlsBar(props: {
   restingHiddenBlockCount: number;
   iconOnlyBlockCount: number;
   showProviderUnavailable: boolean;
+  needsExplicitAccountChoice?: boolean;
+  explicitChoiceLabel?: string | undefined;
+  explicitChoiceTooltip?: string | undefined;
+  presentationInstanceId?: ProviderInstanceId | undefined;
+  presentationModel?: string | undefined;
   providerSetupInstanceId: ProviderInstanceId | undefined;
   onOpenProviderSetup: ChatComposerProps["onOpenProviderSetup"];
   providerCatalogPending: boolean;
@@ -122,6 +127,11 @@ export function ComposerControlsBar(props: {
     restingHiddenBlockCount: measuredHiddenBlockCount,
     iconOnlyBlockCount,
     showProviderUnavailable,
+    needsExplicitAccountChoice = false,
+    explicitChoiceLabel,
+    explicitChoiceTooltip,
+    presentationInstanceId,
+    presentationModel,
     providerSetupInstanceId,
     onOpenProviderSetup,
     providerCatalogPending,
@@ -239,9 +249,16 @@ export function ComposerControlsBar(props: {
       ]
     : [];
   // Its own element, so typing (which rebuilds the controls around it) leaves it cached.
+  const suppressSingleSelectionControls = needsExplicitAccountChoice && !sendToTeam;
   const triggerAriaLabel = sendToTeam
     ? (teamSendHeader?.sendToTeamLabel ?? teamTriggerLabel)
-    : undefined;
+    : suppressSingleSelectionControls
+      ? explicitChoiceLabel
+      : undefined;
+  const effectiveTriggerLabel =
+    teamTriggerLabel ?? (suppressSingleSelectionControls ? explicitChoiceLabel : undefined);
+  const effectiveTriggerTooltip =
+    teamTriggerTooltip ?? (suppressSingleSelectionControls ? explicitChoiceTooltip : undefined);
   const composerModelPicker = (
     <ComposerModelPicker
       environmentId={environmentId}
@@ -251,35 +268,43 @@ export function ComposerControlsBar(props: {
       // The trigger grows away from this edge when its model or effort label changes.
       popupAlign={composerControlsCollapsed ? "start" : "end"}
       disabled={providerCatalogPending || isSendBusy}
-      multipleModelsEnabled={multipleModelsEnabled}
+      multipleModelsEnabled={multipleModelsEnabled && !suppressSingleSelectionControls}
       roleBadges={roleBadges}
       multipleModelSelections={multipleModelSelections}
-      onSetSelectedModels={(selections) => {
-        if (selections.length > 1) {
-          onMultipleModelSelectionsChange(
-            selections.map((s) => createModelSelection(s.instanceId, s.model)),
-          );
-        } else if (selections.length === 1) {
-          const only = selections[0];
-          if (!only) return;
-          onMultipleModelSelectionsChange(null);
-          onProviderModelSelect(only.instanceId, only.model, { focusComposer: false });
-        } else {
-          onMultipleModelSelectionsChange([]);
-        }
-      }}
+      {...(!suppressSingleSelectionControls
+        ? {
+            onSetSelectedModels: (selections) => {
+              if (selections.length > 1) {
+                onMultipleModelSelectionsChange(
+                  selections.map((s) => createModelSelection(s.instanceId, s.model)),
+                );
+              } else if (selections.length === 1) {
+                const only = selections[0];
+                if (!only) return;
+                onMultipleModelSelectionsChange(null);
+                onProviderModelSelect(only.instanceId, only.model, { focusComposer: false });
+              } else {
+                onMultipleModelSelectionsChange([]);
+              }
+            },
+          }
+        : {})}
       onMultipleModelSelectionsChange={onMultipleModelSelectionsChange}
       selectedModelSelection={selectedModelSelection}
       onProviderModelSelect={onProviderModelSelect}
       activeInstanceId={
         providerCatalogPending
           ? (activeThreadModelSelection?.instanceId ?? selectedInstanceId)
-          : selectedInstanceId
+          : suppressSingleSelectionControls && presentationInstanceId !== undefined
+            ? presentationInstanceId
+            : selectedInstanceId
       }
       model={
         providerCatalogPending
           ? (activeThreadModelSelection?.model ?? selectedModelForPickerWithCustomFallback)
-          : selectedModelForPickerWithCustomFallback
+          : suppressSingleSelectionControls && presentationModel !== undefined
+            ? presentationModel
+            : selectedModelForPickerWithCustomFallback
       }
       lockedProvider={lockedProvider}
       lockedContinuationGroupKey={lockedContinuationGroupKey}
@@ -292,12 +317,24 @@ export function ComposerControlsBar(props: {
         MODEL_TRIGGER_STATES,
         composerControlsCollapsed ? "min-w-13 shrink text-xs!" : "min-w-13",
       )}
-      triggerSuffix={effort.suffix}
-      triggerDetail={effort.detail}
+      {...(suppressSingleSelectionControls
+        ? {}
+        : {
+            triggerSuffix: effort.suffix,
+            triggerDetail: effort.detail,
+          })}
       triggerShortcuts={
         pickerOwnsModeShortcut ? "composer.effort composer.mode" : "composer.effort"
       }
-      effortColumn={<ComposerEffortColumn traits={effortColumnTraits} />}
+      effortColumn={
+        suppressSingleSelectionControls ? (
+          <div className="flex flex-1 items-center justify-center px-3 text-center text-xs text-muted-foreground">
+            {explicitChoiceLabel}
+          </div>
+        ) : (
+          <ComposerEffortColumn traits={effortColumnTraits} />
+        )
+      }
       onViewedInstanceChange={setPickerViewedInstanceId}
       footer={
         <ComposerPickerFooter
@@ -321,8 +358,8 @@ export function ComposerControlsBar(props: {
       getModelDisabledReason={getModelDisabledReason}
       onOpenProviderSetup={onOpenProviderSetup}
       {...(teamSendHeader ? { teamSendHeader } : {})}
-      {...(teamTriggerLabel ? { triggerLabel: teamTriggerLabel } : {})}
-      {...(teamTriggerTooltip ? { triggerTooltip: teamTriggerTooltip } : {})}
+      {...(effectiveTriggerLabel ? { triggerLabel: effectiveTriggerLabel } : {})}
+      {...(effectiveTriggerTooltip ? { triggerTooltip: effectiveTriggerTooltip } : {})}
       {...(teamTriggerTooltipContent !== undefined
         ? { triggerTooltipContent: teamTriggerTooltipContent }
         : {})}

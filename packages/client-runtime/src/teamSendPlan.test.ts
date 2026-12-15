@@ -680,4 +680,591 @@ describe("resolveAdaptiveExecutionSendPlan", () => {
     expect(idleOff).toBe("off");
     expect(resolveAdaptiveTurnIdleCompaction(idleOff)).toBeUndefined();
   });
+
+  it("routes explicit teamSlot:null Single Agent through enabled local capabilities without team delegation and honors native/disabled opt-outs", () => {
+    const substantialPrompt =
+      "1. Audit OAuth token validation in apps/server/src/auth.ts\n2. Update login state in apps/web/src/auth.tsx\n3. Add regression tests in apps/server/src/auth.test.ts";
+
+    const soloSubstantial = resolveAdaptiveExecutionSendPlan({
+      teamSlot: null,
+      adaptiveSettings: { executionMode: "auto" },
+      messageText: substantialPrompt,
+      isExistingTeam: false,
+      roleAssignments: baseAssignments,
+      providerInstanceEntries: readyEntries,
+    });
+    expect(soloSubstantial.resolvedMode).toBe("augmented");
+    expect(soloSubstantial.teamPlan).toBeNull();
+    expect(soloSubstantial.teamBlockReason).toBeNull();
+    expect(soloSubstantial.activatedCapabilities).toContain("scratchpad");
+    expect(soloSubstantial.activatedCapabilities).toContain("checklist");
+    expect(soloSubstantial.activatedCapabilities).toContain("review");
+    expect(soloSubstantial.activatedCapabilities).not.toContain("team");
+    expect(soloSubstantial.activatedCapabilities).not.toContain("reservations");
+    expect(soloSubstantial.recommendedRoles).toEqual([]);
+    expect(soloSubstantial.maxParallelAgents).toBe(1);
+
+    const soloLight = resolveAdaptiveExecutionSendPlan({
+      teamSlot: null,
+      adaptiveSettings: { executionMode: "auto" },
+      messageText: "Fix typo in README",
+      isExistingTeam: false,
+      roleAssignments: baseAssignments,
+      providerInstanceEntries: readyEntries,
+    });
+    expect(soloLight.resolvedMode).toBe("native");
+    expect(soloLight.teamPlan).toBeNull();
+
+    const soloDisabledPolicies = resolveAdaptiveExecutionSendPlan({
+      teamSlot: null,
+      adaptiveSettings: {
+        executionMode: "auto",
+        capabilities: {
+          scratchpadPolicy: "disabled",
+          checklistPolicy: "disabled",
+          teamPolicy: "enabled",
+        },
+      },
+      messageText: "Update parser in src/parser.ts and src/lexer.ts with 3 steps",
+      signals: {
+        complexityScore: 0.5,
+        riskScore: 0.1,
+        requiresIndependentVerification: false,
+        hasSecuritySensitiveScope: false,
+        estimatedFileCount: 3,
+        estimatedStepCount: 3,
+      },
+      isExistingTeam: false,
+      roleAssignments: baseAssignments,
+      providerInstanceEntries: readyEntries,
+    });
+    expect(soloDisabledPolicies.resolvedMode).toBe("native");
+    expect(soloDisabledPolicies.activatedCapabilities).not.toContain("scratchpad");
+    expect(soloDisabledPolicies.activatedCapabilities).not.toContain("checklist");
+    expect(soloDisabledPolicies.activatedCapabilities).not.toContain("team");
+    expect(soloDisabledPolicies.teamPlan).toBeNull();
+
+    const soloExplicitNative = resolveAdaptiveExecutionSendPlan({
+      teamSlot: null,
+      adaptiveSettings: { executionMode: "native" },
+      messageText: substantialPrompt,
+      isExistingTeam: false,
+      roleAssignments: baseAssignments,
+      providerInstanceEntries: readyEntries,
+    });
+    expect(soloExplicitNative.resolvedMode).toBe("native");
+    expect(soloExplicitNative.activatedCapabilities).not.toContain("scratchpad");
+    expect(soloExplicitNative.activatedCapabilities).not.toContain("checklist");
+    expect(soloExplicitNative.activatedCapabilities).not.toContain("review");
+    expect(soloExplicitNative.teamPlan).toBeNull();
+
+    const namedTeamOverDisabledPolicy = resolveAdaptiveExecutionSendPlan({
+      teamSlot: "team1",
+      adaptiveSettings: {
+        executionMode: "auto",
+        capabilities: {
+          scratchpadPolicy: "auto",
+          checklistPolicy: "auto",
+          teamPolicy: "disabled",
+        },
+      },
+      messageText: substantialPrompt,
+      isExistingTeam: false,
+      roleAssignments: baseAssignments,
+      providerInstanceEntries: readyEntries,
+    });
+    expect(namedTeamOverDisabledPolicy.resolvedMode).toBe("team");
+    expect(namedTeamOverDisabledPolicy.teamPlan).not.toBeNull();
+  });
+
+  it("enforces explicit-only Manual Single Agent capabilities across the full 162-case matrix while preserving named teams and idle compaction", () => {
+    const policies = ["auto", "enabled", "disabled"] as const;
+    const savers = ["efficiency-first", "balanced", "maximum-verification"] as const;
+    const prompts = [
+      "Fix typo in README",
+      "1. Audit OAuth authentication and token validation in apps/server/src/auth.ts\n2. Harden permission checks in apps/server/src/guard.ts\n3. Add security regression tests in apps/server/src/auth.test.ts",
+    ] as const;
+
+    let checked = 0;
+    for (const scratchpadPolicy of policies) {
+      for (const checklistPolicy of policies) {
+        for (const teamPolicy of policies) {
+          for (const saver of savers) {
+            for (const messageText of prompts) {
+              checked += 1;
+              const preview = resolveAdaptiveExecutionSendPlan({
+                teamSlot: null,
+                adaptiveSettings: {
+                  executionMode: "manual",
+                  capabilities: {
+                    scratchpadPolicy,
+                    checklistPolicy,
+                    teamPolicy,
+                  },
+                  usageSaver: { mode: saver, preserveVerificationQuality: true },
+                },
+                messageText,
+                isExistingTeam: false,
+                roleAssignments: baseAssignments,
+                providerInstanceEntries: readyEntries,
+              });
+              const expectedLocalCaps = [
+                ...(scratchpadPolicy === "enabled" ? (["scratchpad"] as const) : []),
+                ...(checklistPolicy === "enabled" ? (["checklist"] as const) : []),
+              ];
+              expect(preview.resolvedMode).toBe(
+                expectedLocalCaps.length > 0 ? "augmented" : "native",
+              );
+              expect(preview.activatedCapabilities.filter((cap) => cap !== "compaction")).toEqual(
+                expectedLocalCaps,
+              );
+              expect(preview.activatedCapabilities).toContain("compaction");
+              expect(preview.teamPlan).toBeNull();
+              expect(preview.recommendedRoles).toEqual([]);
+              expect(preview.maxParallelAgents).toBe(1);
+            }
+          }
+        }
+      }
+    }
+    expect(checked).toBe(162);
+
+    const idleOff = resolveAdaptiveExecutionSendPlan({
+      teamSlot: null,
+      adaptiveSettings: {
+        executionMode: "manual",
+        capabilities: {
+          scratchpadPolicy: "auto",
+          checklistPolicy: "enabled",
+          teamPolicy: "enabled",
+        },
+      },
+      configuredIdleCompaction: "off",
+      messageText: prompts[1],
+      isExistingTeam: false,
+      roleAssignments: baseAssignments,
+      providerInstanceEntries: readyEntries,
+    });
+    expect(idleOff.activatedCapabilities).toEqual(["checklist"]);
+    expect(idleOff.idleCompactionMode).toBe("off");
+
+    const namedTeamManual = resolveAdaptiveExecutionSendPlan({
+      teamSlot: "team1",
+      adaptiveSettings: {
+        executionMode: "manual",
+        capabilities: {
+          scratchpadPolicy: "auto",
+          checklistPolicy: "enabled",
+          teamPolicy: "disabled",
+        },
+      },
+      messageText: prompts[1],
+      isExistingTeam: false,
+      roleAssignments: baseAssignments,
+      providerInstanceEntries: readyEntries,
+    });
+    expect(namedTeamManual.resolvedMode).toBe("team");
+    expect(namedTeamManual.teamPlan).not.toBeNull();
+    expect(namedTeamManual.activatedCapabilities).toContain("team");
+  });
+});
+
+describe("teamSendPlan OpenAI billing isolation", () => {
+  const openAiAId = ProviderInstanceId.make("openai-team-a");
+  const openAiBId = ProviderInstanceId.make("openai-team-b");
+  const openAiDriver = ProviderDriverKind.make("openai");
+  const openAiASel = { instanceId: openAiAId, model: "gpt-6.2-sol" };
+  const openAiBSel = { instanceId: openAiBId, model: "gpt-6.2-mini" };
+  const openAiEntryA: TeamSendProviderEntry = {
+    instanceId: openAiAId,
+    driverKind: openAiDriver,
+    displayName: "OpenAI Team A",
+    enabled: true,
+    isAvailable: true,
+    status: "ready",
+    models: [
+      {
+        slug: "gpt-6.2-sol",
+        name: "GPT-6.2 Sol",
+        isCustom: false,
+        isDefault: true,
+        capabilities: null,
+      },
+      {
+        slug: "gpt-5-mini",
+        name: "GPT-5 Mini",
+        isCustom: false,
+        isDefault: false,
+        capabilities: null,
+      },
+    ],
+  };
+  const openAiEntryB: TeamSendProviderEntry = {
+    instanceId: openAiBId,
+    driverKind: openAiDriver,
+    displayName: "OpenAI Team B",
+    enabled: true,
+    isAvailable: true,
+    status: "ready",
+    models: [
+      {
+        slug: "gpt-6.2-mini",
+        name: "GPT-6.2 Mini",
+        isCustom: false,
+        isDefault: true,
+        capabilities: null,
+      },
+    ],
+  };
+  const complexPrompt =
+    "1. Audit authentication across apps/server/src/auth.ts and apps/web/src/auth.ts\n2. Refactor token validation in packages/contracts/src/auth.ts\n3. Verify with integration tests";
+
+  it("never auto-selects a native OpenAI instance as the default Inspector while preserving explicit OpenAI Inspector rosters", () => {
+    expect(resolveDefaultInspectorSelection([openAiEntryA])).toBeNull();
+    expect(resolveDefaultInspectorSelection([openAiEntryA, ...readyEntries])?.instanceId).toBe(
+      geminiId,
+    );
+
+    const explicitPlan = buildAgentTeamSendPlan({
+      selections: [openAiASel, coderSel],
+      providerInstanceEntries: [openAiEntryA, ...readyEntries],
+      messageText: "Inspect auth flow",
+      roleAssignments: new Map([
+        ["orchestrator", openAiASel],
+        ["coder", coderSel],
+        ["inspector", { instanceId: openAiAId, model: "gpt-5-mini" }],
+      ]),
+    });
+    expect(explicitPlan?.selection.instanceId).toBe(openAiAId);
+    expect(explicitPlan?.leadPrompt).toContain("Inspector (OpenAI Team A)");
+  });
+
+  it("never falls back team lead out of, into, or between native OpenAI accounts while preserving non-OpenAI lead fallback", () => {
+    const entriesWithOfflineOpenAiA = [
+      { ...openAiEntryA, isAvailable: false },
+      openAiEntryB,
+      ...readyEntries,
+    ];
+    expect(
+      buildAgentTeamSendPlan({
+        selections: [openAiASel, coderSel],
+        providerInstanceEntries: entriesWithOfflineOpenAiA,
+        messageText: "Run team",
+        roleAssignments: new Map([
+          ["orchestrator", openAiASel],
+          ["coder", coderSel],
+        ]),
+        composerSelection: coderSel,
+      }),
+    ).toBeNull();
+
+    expect(
+      buildAgentTeamSendPlan({
+        selections: [openAiASel, coderSel],
+        providerInstanceEntries: entriesWithOfflineOpenAiA,
+        messageText: "Run team",
+        roleAssignments: new Map([
+          ["orchestrator", openAiASel],
+          ["coder", coderSel],
+        ]),
+        composerSelection: openAiBSel,
+      }),
+    ).toBeNull();
+
+    const entriesWithOfflineCodex = [
+      openAiEntryA,
+      ...readyEntries.map((entry) =>
+        entry.instanceId === codexId ? { ...entry, isAvailable: false } : entry,
+      ),
+    ];
+    expect(
+      buildAgentTeamSendPlan({
+        selections: [coderSel, orchestratorSel],
+        providerInstanceEntries: entriesWithOfflineCodex,
+        messageText: "Run team",
+        roleAssignments: new Map([
+          ["orchestrator", coderSel],
+          ["reviewer", orchestratorSel],
+        ]),
+        composerSelection: openAiASel,
+      }),
+    ).toBeNull();
+
+    const nonOpenAiFallback = buildAgentTeamSendPlan({
+      selections: [coderSel, orchestratorSel],
+      providerInstanceEntries: entriesWithOfflineCodex,
+      messageText: "Run team",
+      roleAssignments: new Map([
+        ["orchestrator", coderSel],
+        ["reviewer", orchestratorSel],
+      ]),
+      composerSelection: orchestratorSel,
+    });
+    expect(nonOpenAiFallback?.selection.instanceId).toBe(claudeId);
+  });
+
+  it("keeps preview and dispatch consistent when blocking auto-escalation and unavailable OpenAI leads", () => {
+    const entriesWithOpenAi = [openAiEntryA, ...readyEntries];
+    const openAiTeamAssignments = {
+      orchestrator: openAiASel,
+      coder: coderSel,
+    };
+
+    // Automatic mode on Codex must NOT auto-escalate into a team that bills OpenAI.
+    const autoIntoOpenAiPreview = resolveAdaptiveExecutionSendPlan({
+      adaptiveSettings: { executionMode: "auto" },
+      messageText: complexPrompt,
+      isExistingTeam: false,
+      roleAssignments: openAiTeamAssignments,
+      providerInstanceEntries: entriesWithOpenAi,
+      composerSelection: coderSel,
+    });
+    const autoIntoOpenAiSend = resolveComposerTeamSendPlan({
+      adaptiveSettings: { executionMode: "auto" },
+      messageText: complexPrompt,
+      isExistingTeam: false,
+      roleAssignments: openAiTeamAssignments,
+      providerInstanceEntries: entriesWithOpenAi,
+      composerSelection: coderSel,
+    });
+    expect(autoIntoOpenAiPreview.teamPlan).toBeNull();
+    expect(autoIntoOpenAiSend.teamPlan).toBeNull();
+    expect(autoIntoOpenAiPreview.resolvedMode).not.toBe("team");
+
+    // Automatic mode on OpenAI must NOT auto-escalate out of OpenAI into a Codex/Claude team.
+    const autoOutOfOpenAiPreview = resolveAdaptiveExecutionSendPlan({
+      adaptiveSettings: { executionMode: "auto" },
+      messageText: complexPrompt,
+      isExistingTeam: false,
+      roleAssignments: baseAssignments,
+      providerInstanceEntries: entriesWithOpenAi,
+      composerSelection: openAiASel,
+    });
+    expect(autoOutOfOpenAiPreview.teamPlan).toBeNull();
+    expect(autoOutOfOpenAiPreview.resolvedMode).not.toBe("team");
+
+    // Explicit team opt-in with unavailable OpenAI lead must block identically in preview and dispatch.
+    const offlineOpenAiEntries = [{ ...openAiEntryA, enabled: false }, ...readyEntries];
+    const blockedPreview = resolveAdaptiveExecutionSendPlan({
+      sendToTeam: true,
+      messageText: "Run explicit OpenAI team",
+      isExistingTeam: false,
+      roleAssignments: openAiTeamAssignments,
+      providerInstanceEntries: offlineOpenAiEntries,
+      composerSelection: coderSel,
+    });
+    const blockedDispatch = resolveComposerTeamSendPlan({
+      sendToTeam: true,
+      messageText: "Run explicit OpenAI team",
+      isExistingTeam: false,
+      roleAssignments: openAiTeamAssignments,
+      providerInstanceEntries: offlineOpenAiEntries,
+      composerSelection: coderSel,
+    });
+    expect(blockedPreview.teamPlan).toBeNull();
+    expect(blockedPreview.teamBlockReason).toBe("orchestrator-unavailable");
+    expect(blockedDispatch.teamPlan).toBeNull();
+    expect(blockedDispatch.teamBlockReason).toBe("orchestrator-unavailable");
+
+    // Explicit team opt-in with ready OpenAI lead works in both preview and dispatch.
+    const explicitOpenAiSend = resolveComposerTeamSendPlan({
+      sendToTeam: true,
+      messageText: "Run explicit OpenAI team",
+      isExistingTeam: false,
+      roleAssignments: openAiTeamAssignments,
+      providerInstanceEntries: entriesWithOpenAi,
+      composerSelection: coderSel,
+    });
+    expect(explicitOpenAiSend.teamPlan?.selection.instanceId).toBe(openAiAId);
+    expect(explicitOpenAiSend.teamBlockReason).toBeNull();
+
+    // Pending handoff preview does not silently switch an unavailable OpenAI lead to Codex.
+    const pendingHandoff = resolveRouteTeamPendingHandoffSelection({
+      overridesByRouteKey: { "thread-openai": { sendToTeam: true, sendWithoutTeam: false } },
+      routeKey: "thread-openai",
+      selectedModelSelection: coderSel,
+      isExistingTeam: false,
+      multipleModelSelections: null,
+      roleAssignments: openAiTeamAssignments,
+      providerInstanceEntries: offlineOpenAiEntries,
+    });
+    expect(pendingHandoff).toEqual(openAiASel);
+  });
+
+  it("preserves hybrid solo sends when non-OpenAI team roster is absent while blocking OpenAI lead substitution", () => {
+    const codexOnlyEntries: ReadonlyArray<TeamSendProviderEntry> = [readyEntries[0]!];
+
+    // Ordinary Codex-only hybrid with no orchestrator: preview reports no-orchestrator, actual send stays solo.
+    const hybridNoOrchPreview = resolveAdaptiveExecutionSendPlan({
+      adaptiveSettings: { executionMode: "hybrid" },
+      messageText: "Investigate the retry path",
+      isExistingTeam: false,
+      roleAssignments: undefined,
+      providerInstanceEntries: codexOnlyEntries,
+      composerSelection: coderSel,
+    });
+    const hybridNoOrchSend = resolveComposerTeamSendPlan({
+      adaptiveSettings: { executionMode: "hybrid" },
+      messageText: "Investigate the retry path",
+      isExistingTeam: false,
+      roleAssignments: undefined,
+      providerInstanceEntries: codexOnlyEntries,
+      composerSelection: coderSel,
+    });
+    expect(hybridNoOrchPreview.resolvedMode).toBe("hybrid");
+    expect(hybridNoOrchPreview.teamPlan).toBeNull();
+    expect(hybridNoOrchPreview.teamBlockReason).toBe("no-orchestrator");
+    expect(hybridNoOrchSend.teamPlan).toBeNull();
+    expect(hybridNoOrchSend.teamBlockReason).toBeNull();
+
+    // Ordinary Codex-only hybrid with fewer than 2 models also sends solo.
+    const hybridTooFewSend = resolveComposerTeamSendPlan({
+      adaptiveSettings: { executionMode: "hybrid" },
+      messageText: "Investigate the retry path",
+      isExistingTeam: false,
+      roleAssignments: { orchestrator: coderSel },
+      providerInstanceEntries: codexOnlyEntries,
+      composerSelection: coderSel,
+    });
+    expect(hybridTooFewSend.teamPlan).toBeNull();
+    expect(hybridTooFewSend.teamBlockReason).toBeNull();
+
+    // Explicit team mode with no orchestrator still blocks.
+    const explicitTeamNoOrch = resolveComposerTeamSendPlan({
+      adaptiveSettings: { executionMode: "team" },
+      messageText: "Run as team",
+      isExistingTeam: false,
+      roleAssignments: undefined,
+      providerInstanceEntries: codexOnlyEntries,
+      composerSelection: coderSel,
+    });
+    expect(explicitTeamNoOrch.teamPlan).toBeNull();
+    expect(explicitTeamNoOrch.teamBlockReason).toBe("no-orchestrator");
+
+    // Hybrid mode with unavailable OpenAI lead blocks instead of silently falling back to Codex solo.
+    const offlineOpenAiEntries = [{ ...openAiEntryA, enabled: false }, ...readyEntries];
+    const openAiTeamAssignments = {
+      orchestrator: openAiASel,
+      coder: coderSel,
+    };
+    const hybridOpenAiBlockedPreview = resolveAdaptiveExecutionSendPlan({
+      adaptiveSettings: { executionMode: "hybrid" },
+      messageText: "Investigate on OpenAI hybrid team",
+      isExistingTeam: false,
+      roleAssignments: openAiTeamAssignments,
+      providerInstanceEntries: offlineOpenAiEntries,
+      composerSelection: coderSel,
+    });
+    const hybridOpenAiBlockedSend = resolveComposerTeamSendPlan({
+      adaptiveSettings: { executionMode: "hybrid" },
+      messageText: "Investigate on OpenAI hybrid team",
+      isExistingTeam: false,
+      roleAssignments: openAiTeamAssignments,
+      providerInstanceEntries: offlineOpenAiEntries,
+      composerSelection: coderSel,
+    });
+    expect(hybridOpenAiBlockedPreview.teamPlan).toBeNull();
+    expect(hybridOpenAiBlockedPreview.teamBlockReason).toBe("orchestrator-unavailable");
+    expect(hybridOpenAiBlockedSend.teamPlan).toBeNull();
+    expect(hybridOpenAiBlockedSend.teamBlockReason).toBe("orchestrator-unavailable");
+
+    // Hybrid mode with unavailable Codex lead must not silently fall back into an OpenAI composer selection.
+    const offlineCodexEntries = [
+      openAiEntryA,
+      { ...readyEntries[0]!, enabled: false },
+      { ...readyEntries[1]!, enabled: false },
+    ];
+    const hybridIntoOpenAiBlockedSend = resolveComposerTeamSendPlan({
+      adaptiveSettings: { executionMode: "hybrid" },
+      messageText: "Investigate on Codex hybrid team",
+      isExistingTeam: false,
+      roleAssignments: baseAssignments,
+      providerInstanceEntries: offlineCodexEntries,
+      composerSelection: openAiASel,
+    });
+    expect(hybridIntoOpenAiBlockedSend.teamPlan).toBeNull();
+    expect(hybridIntoOpenAiBlockedSend.teamBlockReason).toBe("orchestrator-unavailable");
+
+    // Ready OpenAI lead in hybrid mode builds the team plan in both preview and send.
+    const hybridOpenAiReadySend = resolveComposerTeamSendPlan({
+      adaptiveSettings: { executionMode: "hybrid" },
+      messageText: "Investigate on ready OpenAI hybrid team",
+      isExistingTeam: false,
+      roleAssignments: openAiTeamAssignments,
+      providerInstanceEntries: [openAiEntryA, ...readyEntries],
+      composerSelection: coderSel,
+    });
+    expect(hybridOpenAiReadySend.teamPlan?.selection.instanceId).toBe(openAiAId);
+    expect(hybridOpenAiReadySend.teamBlockReason).toBeNull();
+
+    // Explicit sendWithoutTeam bypasses the unavailable OpenAI lead block.
+    const hybridExplicitSolo = resolveComposerTeamSendPlan({
+      adaptiveSettings: { executionMode: "hybrid" },
+      sendWithoutTeam: true,
+      messageText: "Send solo anyway",
+      isExistingTeam: false,
+      roleAssignments: openAiTeamAssignments,
+      providerInstanceEntries: offlineOpenAiEntries,
+      composerSelection: coderSel,
+    });
+    expect(hybridExplicitSolo.teamPlan).toBeNull();
+    expect(hybridExplicitSolo.teamBlockReason).toBeNull();
+
+    // Team mode with sendToTeam=false, sendWithoutTeam=false, no slot (web server-thread default)
+    // must match preview and block in both directions plus absent remapped built-in codex->openai.
+    const teamModeNoOptInInput = {
+      adaptiveSettings: { executionMode: "team" as const },
+      sendToTeam: false,
+      sendWithoutTeam: false,
+      isExistingTeam: false,
+      messageText: "Ship feature on team mode",
+      roleAssignments: openAiTeamAssignments,
+      providerInstanceEntries: offlineOpenAiEntries,
+      composerSelection: coderSel,
+    };
+    const teamModePreview = resolveAdaptiveExecutionSendPlan(teamModeNoOptInInput);
+    const teamModeSend = resolveComposerTeamSendPlan(teamModeNoOptInInput);
+    expect(teamModePreview.teamBlockReason).toBe("orchestrator-unavailable");
+    expect(teamModeSend.teamPlan).toBeNull();
+    expect(teamModeSend.teamBlockReason).toBe("orchestrator-unavailable");
+
+    const teamModeReverseSend = resolveComposerTeamSendPlan({
+      adaptiveSettings: { executionMode: "team" },
+      sendToTeam: false,
+      sendWithoutTeam: false,
+      isExistingTeam: false,
+      messageText: "Ship feature on team mode",
+      roleAssignments: baseAssignments,
+      providerInstanceEntries: offlineCodexEntries,
+      composerSelection: openAiASel,
+    });
+    expect(teamModeReverseSend.teamPlan).toBeNull();
+    expect(teamModeReverseSend.teamBlockReason).toBe("orchestrator-unavailable");
+
+    const remappedCodexTeamSend = resolveComposerTeamSendPlan({
+      adaptiveSettings: { executionMode: "team" },
+      sendToTeam: false,
+      sendWithoutTeam: false,
+      isExistingTeam: false,
+      messageText: "Ship feature with absent remapped codex lead",
+      roleAssignments: {
+        orchestrator: createModelSelection(codexId, "gpt-6-luna"),
+        coder: createModelSelection(claudeId, "claude-sonnet-4-6"),
+      },
+      providerInstanceEntries: [readyEntries[0]!],
+      providerInstances: {
+        [codexId]: { driver: ProviderDriverKind.make("openai"), enabled: false, config: {} },
+      },
+      composerSelection: createModelSelection(claudeId, "claude-sonnet-4-6"),
+    });
+    expect(remappedCodexTeamSend.teamPlan).toBeNull();
+    expect(remappedCodexTeamSend.teamBlockReason).toBe("orchestrator-unavailable");
+
+    const teamModeExplicitSolo = resolveComposerTeamSendPlan({
+      ...teamModeNoOptInInput,
+      sendWithoutTeam: true,
+    });
+    expect(teamModeExplicitSolo.teamPlan).toBeNull();
+    expect(teamModeExplicitSolo.teamBlockReason).toBeNull();
+  });
 });

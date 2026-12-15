@@ -4,7 +4,6 @@ import {
   MessageId,
   resolveIdleCompaction,
   resolveProjectProviderInstanceEnabled,
-  type ExecutionTelemetrySnapshot,
   type OrchestrationV2ScratchpadEntry,
   type OrchestrationV2ThreadScratchpad,
   type OrchestrationV2ThreadScratchpadItem,
@@ -218,9 +217,8 @@ export const make = Effect.gen(function* () {
       teamThreadId = scratchpad.teamThreadId;
     }
 
-    let telemetrySnapshot: ExecutionTelemetrySnapshot | undefined;
     if (telemetryMonitor !== undefined) {
-      telemetrySnapshot = yield* telemetryMonitor.recordRecovery({
+      yield* telemetryMonitor.recordRecovery({
         scopeKey: String(teamThreadId),
         reason: "idle_compaction",
       });
@@ -245,6 +243,7 @@ export const make = Effect.gen(function* () {
       checklist: scratchpad.checklist,
       entries: scratchpad.entries ?? [],
     });
+    // Omit raw monitor telemetry here; accepted adaptive commits own persisted counter totals.
     yield* recordAdaptiveStateToScratchpadStore(scope, {
       checkpoint: {
         note,
@@ -254,7 +253,6 @@ export const make = Effect.gen(function* () {
         tags: ["checkpoint", "pre-compaction", "idle-compact"],
         idempotencyKey: `idle-compact:${input.threadId}:${input.runId}`,
       },
-      ...(telemetrySnapshot !== undefined ? { telemetry: telemetrySnapshot } : {}),
     }).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),

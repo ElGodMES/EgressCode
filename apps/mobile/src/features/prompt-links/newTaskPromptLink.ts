@@ -10,6 +10,7 @@ import { availableScratchWorkspaceRoot } from "@egresscode/client-runtime/operat
 import {
   findPromptLinkProjects,
   findPromptLinkPullRequestThread,
+  promptLinkRequiresExplicitSelection,
   resolvePromptLinkModelSelection,
 } from "@egresscode/client-runtime/prompt-links";
 import {
@@ -26,6 +27,7 @@ import type {
   PromptLinkRepository,
 } from "@egresscode/shared/promptLinks";
 import { parseNewThreadLink } from "@egresscode/shared/promptLinksCopy";
+import { createExplicitBillingAccountRequiredSelection } from "@egresscode/shared/usageLimits";
 import { Atom, type AsyncResult } from "effect/reactivity";
 import { msg } from "gt-react-native";
 
@@ -151,13 +153,19 @@ function runQuery<A, E>(atom: Atom.Atom<AsyncResult.AsyncResult<A, E>>) {
   });
 }
 
-function writeDraft(
+export function writeDraft(
   draftKey: string,
   environmentId: EnvironmentId,
   request: LinkedDraftRequest,
 ): boolean {
   if (request.prompt) setComposerDraftText(draftKey, request.prompt.text);
   if (request.provider === null) return false;
+  if (promptLinkRequiresExplicitSelection(request.provider)) {
+    updateComposerDraftSettings(draftKey, {
+      modelSelection: createExplicitBillingAccountRequiredSelection(request.model),
+    });
+    return true;
+  }
   const resolved = resolvePromptLinkModelSelection(
     appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId)?.providers ?? [],
     { provider: request.provider, model: request.model },

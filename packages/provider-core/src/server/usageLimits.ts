@@ -83,6 +83,7 @@ export function applyUsageLimitsUpdate(input: {
     previous === undefined ? { reason: "probeFailed" as const } : previous.unavailable;
   return {
     ...makeUsageLimits({ checkedAt: input.checkedAt, windows: merged.values() }),
+    ...(previous?.localBudget !== undefined ? { localBudget: previous.localBudget } : {}),
     ...(previous?.resetCredits !== undefined ? { resetCredits: previous.resetCredits } : {}),
     ...(previous?.zeroSpendCap ? { zeroSpendCap: true } : {}),
     ...(unavailable !== undefined ? { unavailable } : {}),
@@ -125,6 +126,16 @@ export function resolveUsageLimitsAfterProbe(input: {
     !probed.unavailable &&
     Date.parse(published.checkedAt) > Date.parse(probed.checkedAt)
   ) {
+    if (published.localBudget !== undefined) {
+      const { zeroSpendCap: _probedZeroSpendCap, ...probedRest } = probed;
+      return {
+        ...probedRest,
+        checkedAt: published.checkedAt,
+        windows: published.windows,
+        localBudget: published.localBudget,
+        ...(published.zeroSpendCap ? { zeroSpendCap: true } : {}),
+      };
+    }
     return { ...probed, checkedAt: published.checkedAt, windows: published.windows };
   }
   return probed;

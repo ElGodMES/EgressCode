@@ -1027,7 +1027,7 @@ describe("deriveExecutionTelemetryViewModel", () => {
     const vm = deriveExecutionTelemetryViewModel(snapshot);
     expect(vm.hasActivity).toBe(true);
     expect(vm.attributedTokens).toBe(100_000);
-    expect(vm.totalTokens).toBe(125_000);
+    expect(vm.totalTokens).toBe(120_000);
     expect(vm.directRatio).toBeCloseTo(0.8);
     expect(vm.overheadRatio).toBeCloseTo(0.2);
     expect(vm.directPercent).toBe(80);
@@ -1041,6 +1041,50 @@ describe("deriveExecutionTelemetryViewModel", () => {
     expect(vm.verificationPassPercent).toBe(75);
     expect(vm.formattedCostUsd).toBe("$0.42");
     expect(vm.formattedDuration).toBe("2m 15s");
+  });
+
+  it("does not double-count reasoning tokens already included in outputTokens while keeping cached input in totals", () => {
+    const withIncludedReasoning = deriveExecutionTelemetryViewModel({
+      inputTokens: 100,
+      cachedInputTokens: 30,
+      outputTokens: 20,
+      reasoningTokens: 8,
+      contextInjectionBytes: 0,
+      mcpToolCallCount: 0,
+      agentCommunicationBytes: 0,
+      repeatedFileReadCount: 0,
+      deduplicatedReadCount: 0,
+      durationMs: 0,
+      verificationPassCount: 0,
+      verificationFailCount: 0,
+      recoveryCount: 0,
+      estimatedCostUsd: 0,
+      directTokens: 0,
+      coordinationOverheadTokens: 0,
+    });
+    expect(withIncludedReasoning.totalTokens).toBe(120);
+    expect(withIncludedReasoning.cachedInputTokens).toBe(30);
+    expect(withIncludedReasoning.cacheHitPercent).toBe(30);
+
+    const reasoningOnlyOutput = deriveExecutionTelemetryViewModel({
+      inputTokens: 100,
+      cachedInputTokens: 30,
+      outputTokens: 0,
+      reasoningTokens: 8,
+      contextInjectionBytes: 0,
+      mcpToolCallCount: 0,
+      agentCommunicationBytes: 0,
+      repeatedFileReadCount: 0,
+      deduplicatedReadCount: 0,
+      durationMs: 0,
+      verificationPassCount: 0,
+      verificationFailCount: 0,
+      recoveryCount: 0,
+      estimatedCostUsd: 0,
+      directTokens: 0,
+      coordinationOverheadTokens: 0,
+    });
+    expect(reasoningOnlyOutput.totalTokens).toBe(108);
   });
 
   it("handles empty or null telemetry safely without NaN or division by zero", () => {

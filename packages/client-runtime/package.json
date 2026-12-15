@@ -682,6 +682,7 @@
     "@egresscode/provider-grok": "workspace:*",
     "@egresscode/provider-kiro": "workspace:*",
     "@egresscode/provider-muse": "workspace:*",
+    "@egresscode/provider-openai": "workspace:*",
     "@egresscode/provider-opencode": "workspace:*",
     "@egresscode/provider-pi": "workspace:*",
     "@egresscode/secret-provider-definitions": "workspace:*",

@@ -614,7 +614,23 @@ interface TurnHighWaterMark {
   readonly costUsd: number;
 }
 
+export interface AdaptiveCounterObservation {
+  readonly scopeKey: string;
+  readonly generation: number | null;
+  readonly snapshot: ExecutionTelemetrySnapshot;
+  readonly capturedVerificationFailCount: number;
+  readonly capturedRepeatedFileReadCount: number;
+  readonly verificationFailDelta: number;
+  readonly repeatedFileReadDelta: number;
+  readonly readPendingDeltas: () => Effect.Effect<{
+    readonly verificationFailCount: number;
+    readonly repeatedFileReadCount: number;
+  }>;
+  readonly acknowledge: () => Effect.Effect<void>;
+}
+
 interface MutableScopeState {
+  readonly generation: number;
   snapshot: ExecutionTelemetrySnapshot;
   readonly agents: Map<string, ExecutionTelemetrySnapshot>;
   readonly seenFileReads: Set<string>;
@@ -622,15 +638,22 @@ interface MutableScopeState {
   activeStartedAtMs: number | null;
   mode?: ResolvedExecutionMode;
   usageSaver?: UsageSaverSettings;
+  consumedVerificationFailCount: number;
+  consumedRepeatedFileReadCount: number;
 }
+
+let nextScopeGeneration = 1;
 
 function createScopeState(): MutableScopeState {
   return {
+    generation: nextScopeGeneration++,
     snapshot: { ...EMPTY_EXECUTION_TELEMETRY_SNAPSHOT },
     agents: new Map(),
     seenFileReads: new Set(),
     turnWatermarks: new Map(),
     activeStartedAtMs: null,
+    consumedVerificationFailCount: 0,
+    consumedRepeatedFileReadCount: 0,
   };
 }
 
@@ -753,6 +776,9 @@ export class ExecutionTelemetryMonitor extends Context.Service<
       input: RecordRunOutcomeTelemetryInput,
     ) => Effect.Effect<ExecutionTelemetrySnapshot>;
     readonly getSnapshot: (scopeKey: string) => Effect.Effect<ExecutionTelemetrySnapshot>;
+    readonly observeAdaptiveCounters: (
+      scopeKey: string,
+    ) => Effect.Effect<AdaptiveCounterObservation>;
     readonly getAgentSnapshot: (
       scopeKey: string,
       agentId: string,
@@ -1123,6 +1149,73 @@ export const makeExecutionTelemetryMonitor = Effect.fn("ExecutionTelemetryMonito
       });
     });
 
+    const observeAdaptiveCounters = Effect.fn("ExecutionTelemetryMonitor.observeAdaptiveCounters")(
+      function* (scopeKey: string): Effect.fn.Return<AdaptiveCounterObservation> {
+        const nowMs = yield* Clock.currentTimeMillis;
+        const scopes = yield* Ref.get(scopesRef);
+        const observedScope = scopes.get(scopeKey);
+        if (observedScope === undefined) {
+          return {
+            scopeKey,
+            generation: null,
+            snapshot: { ...EMPTY_EXECUTION_TELEMETRY_SNAPSHOT },
+            capturedVerificationFailCount: 0,
+            capturedRepeatedFileReadCount: 0,
+            verificationFailDelta: 0,
+            repeatedFileReadDelta: 0,
+            readPendingDeltas: () =>
+              Effect.succeed({ verificationFailCount: 0, repeatedFileReadCount: 0 }),
+            acknowledge: () => Effect.void,
+          };
+        }
+        const snapshot = materializeSnapshot(observedScope, nowMs);
+        const capturedVerificationFailCount = snapshot.verificationFailCount;
+        const capturedRepeatedFileReadCount = snapshot.repeatedFileReadCount;
+        const verificationFailDelta = Math.max(
+          0,
+          capturedVerificationFailCount - observedScope.consumedVerificationFailCount,
+        );
+        const repeatedFileReadDelta = Math.max(
+          0,
+          capturedRepeatedFileReadCount - observedScope.consumedRepeatedFileReadCount,
+        );
+        return {
+          scopeKey,
+          generation: observedScope.generation,
+          snapshot,
+          capturedVerificationFailCount,
+          capturedRepeatedFileReadCount,
+          verificationFailDelta,
+          repeatedFileReadDelta,
+          readPendingDeltas: () =>
+            Ref.get(scopesRef).pipe(
+              Effect.map(() => ({
+                verificationFailCount: Math.max(
+                  0,
+                  capturedVerificationFailCount - observedScope.consumedVerificationFailCount,
+                ),
+                repeatedFileReadCount: Math.max(
+                  0,
+                  capturedRepeatedFileReadCount - observedScope.consumedRepeatedFileReadCount,
+                ),
+              })),
+            ),
+          acknowledge: () =>
+            Ref.update(scopesRef, (currentScopes) => {
+              observedScope.consumedVerificationFailCount = Math.max(
+                observedScope.consumedVerificationFailCount,
+                capturedVerificationFailCount,
+              );
+              observedScope.consumedRepeatedFileReadCount = Math.max(
+                observedScope.consumedRepeatedFileReadCount,
+                capturedRepeatedFileReadCount,
+              );
+              return currentScopes;
+            }),
+        };
+      },
+    );
+
     const resetScope = Effect.fn("ExecutionTelemetryMonitor.resetScope")(function* (
       scopeKey: string,
     ) {
@@ -1147,6 +1240,7 @@ export const makeExecutionTelemetryMonitor = Effect.fn("ExecutionTelemetryMonito
       recordRecovery,
       recordRunOutcome,
       getSnapshot,
+      observeAdaptiveCounters,
       getAgentSnapshot,
       getAgentSnapshots,
       evaluateBudget,
@@ -1158,6 +1252,21 @@ export const makeExecutionTelemetryMonitor = Effect.fn("ExecutionTelemetryMonito
 export const makeNoopExecutionTelemetryMonitor = (): ExecutionTelemetryMonitor["Service"] => {
   const noopVoid = () => Effect.void;
   const noopSnapshot = () => Effect.succeed({ ...EMPTY_EXECUTION_TELEMETRY_SNAPSHOT });
+  const noopObserveAdaptiveCounters = (
+    scopeKey: string,
+  ): Effect.Effect<AdaptiveCounterObservation> =>
+    Effect.succeed({
+      scopeKey,
+      generation: null,
+      snapshot: { ...EMPTY_EXECUTION_TELEMETRY_SNAPSHOT },
+      capturedVerificationFailCount: 0,
+      capturedRepeatedFileReadCount: 0,
+      verificationFailDelta: 0,
+      repeatedFileReadDelta: 0,
+      readPendingDeltas: () =>
+        Effect.succeed({ verificationFailCount: 0, repeatedFileReadCount: 0 }),
+      acknowledge: () => Effect.void,
+    });
   const noopAgentSnapshots = () =>
     Effect.succeed<Readonly<Record<string, ExecutionTelemetrySnapshot>>>({});
   const noopEvaluateBudget = (input: {
@@ -1190,6 +1299,7 @@ export const makeNoopExecutionTelemetryMonitor = (): ExecutionTelemetryMonitor["
     recordRecovery: noopSnapshot,
     recordRunOutcome: noopSnapshot,
     getSnapshot: noopSnapshot,
+    observeAdaptiveCounters: noopObserveAdaptiveCounters,
     getAgentSnapshot: noopSnapshot,
     getAgentSnapshots: noopAgentSnapshots,
     evaluateBudget: noopEvaluateBudget,

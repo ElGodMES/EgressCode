@@ -1,12 +1,15 @@
 import { assert, it } from "@effect/vitest";
 import {
   ComposerContextId,
+  DEFAULT_SERVER_SETTINGS,
   EventId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   type OrchestrationMessageContext,
   ThreadId,
 } from "@egresscode/contracts";
+import { EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID } from "@egresscode/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -20,6 +23,7 @@ import * as EventStore from "../EventStore.ts";
 import * as LegacyV1ThreadImporter from "./LegacyV1ThreadImporter.ts";
 import * as ProjectionReplay from "../testkit/ProjectionReplay.ts";
 import * as ProjectionStore from "../ProjectionStore.ts";
+import * as ServerSettings from "../../serverSettings.ts";
 
 import { layerReaderDatabase, traceSqlRouting } from "../../persistence/testkit/SqliteRouting.ts";
 
@@ -836,5 +840,71 @@ it.layer(layerTest)("LegacyV1ThreadImporter", (it) => {
       `;
       assert.deepStrictEqual(eventsAfterRestart, eventsBeforeRetry);
     }),
+  );
+
+  it.effect(
+    "does not seed remapped native OpenAI codex for malformed legacy model_selection_json",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const remappedSettings = Layer.mock(ServerSettings.ServerSettingsService)({
+          start: Effect.void,
+          getSettings: Effect.succeed({
+            ...DEFAULT_SERVER_SETTINGS,
+            providerInstances: {
+              [ProviderInstanceId.make("codex")]: {
+                driver: ProviderDriverKind.make("openai"),
+                enabled: true,
+                config: {},
+              },
+            },
+          }),
+        });
+        yield* sql`
+          INSERT INTO projection_projects (
+            project_id, title, workspace_root, scripts_json, created_at, updated_at
+          ) VALUES (
+            'project:remapped-legacy', 'Remapped legacy', '/tmp/remapped-legacy', '[]',
+            '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
+          )
+        `;
+        yield* sql`
+          INSERT INTO projection_threads (
+            thread_id, project_id, title, model_selection_json, runtime_mode,
+            interaction_mode, created_at, updated_at
+          ) VALUES (
+            'thread:malformed-remapped', 'project:remapped-legacy', 'Malformed legacy',
+            '{not-json', 'full-access', 'default',
+            '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
+          )
+        `;
+        yield* sql`
+          INSERT INTO projection_threads (
+            thread_id, project_id, title, model_selection_json, runtime_mode,
+            interaction_mode, created_at, updated_at
+          ) VALUES (
+            'thread:explicit-remapped', 'project:remapped-legacy', 'Explicit legacy',
+            '{"instanceId":"codex","model":"gpt-6-luna"}', 'full-access', 'default',
+            '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
+          )
+        `;
+
+        const importer = yield* LegacyV1ThreadImporter.LegacyV1ThreadImporter;
+        yield* importer.reconcileShells.pipe(Effect.provide(remappedSettings));
+
+        const malformed = yield* projections.getThread(ThreadId.make("thread:malformed-remapped"));
+        assert.isNotNull(malformed);
+        assert.equal(
+          malformed?.modelSelection.instanceId,
+          EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID,
+        );
+        assert.equal(malformed?.providerInstanceId, EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID);
+
+        const explicit = yield* projections.getThread(ThreadId.make("thread:explicit-remapped"));
+        assert.isNotNull(explicit);
+        assert.equal(explicit?.modelSelection.instanceId, ProviderInstanceId.make("codex"));
+        assert.equal(explicit?.modelSelection.model, "gpt-6-luna");
+      }),
   );
 });

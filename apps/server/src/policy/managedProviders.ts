@@ -21,6 +21,7 @@ import { fxClient } from "@egresscode/provider-fx/client";
 import { grokClient } from "@egresscode/provider-grok/client";
 import { kiroClient } from "@egresscode/provider-kiro/client";
 import { museClient } from "@egresscode/provider-muse/client";
+import { openaiClient } from "@egresscode/provider-openai/client";
 import { openCodeClient } from "@egresscode/provider-opencode/client";
 import { piClient } from "@egresscode/provider-pi/client";
 import type { ProviderClientDefinition } from "@egresscode/provider-core/client";
@@ -48,6 +49,7 @@ const PACKAGED_CLIENTS: ReadonlyArray<ProviderClientDefinition> = [
   fxClient,
   kiroClient,
   museClient,
+  openaiClient,
   openCodeClient,
   piClient,
   acpRegistryClient,

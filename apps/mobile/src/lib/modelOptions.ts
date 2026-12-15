@@ -24,6 +24,12 @@ import {
 } from "@egresscode/shared/model";
 import { resolveModelShortName } from "@egresscode/client-runtime/provider-clients";
 import { resolveProvidersForCwd } from "@egresscode/client-runtime/providerSkills";
+import {
+  canAutomaticallySelectProvider,
+  isExplicitBillingAccountRequiredInstanceId,
+  isExplicitBillingProviderDriver,
+  resolveProviderBillingDriver,
+} from "@egresscode/shared/usageLimits";
 
 /** The contracts `disallowedProviderMessage` English, as translatable sentences. */
 function disallowedProviderText(organization: string | undefined, label: string): string {
@@ -81,6 +87,7 @@ function providerDisplayLabel(provider: {
   if (provider.displayName) return provider.displayName;
   if (provider.driver === "codex") return "Codex";
   if (provider.driver === "claudeAgent") return "Claude";
+  if (provider.driver === "openai") return "OpenAI";
   if (provider.driver === "pi") return "Pi";
   return provider.instanceId;
 }
@@ -109,7 +116,7 @@ function isProjectDisabledOverride(
     return false;
   }
   return (
-    config.settings.projectSettingsOverrides[projectId]?.providerInstances?.[instanceId]
+    config.settings.projectSettingsOverrides?.[projectId]?.providerInstances?.[instanceId]
       ?.enabled === false
   );
 }
@@ -134,7 +141,7 @@ function selectionDriver(
 ): string | undefined {
   return (
     config?.providers.find((candidate) => candidate.instanceId === instanceId)?.driver ??
-    config?.settings?.providerInstances[instanceId]?.driver
+    config?.settings?.providerInstances?.[instanceId]?.driver
   );
 }
 
@@ -182,6 +189,16 @@ export function serverConfigForCwd<C extends EcServerConfig | null | undefined>(
   return providers === config.providers ? config : { ...config, providers };
 }
 
+function requiresExplicitSelectionRetention(
+  config: EcServerConfig,
+  selection: ModelSelection,
+): boolean {
+  return !canAutomaticallySelectProvider(selection, {
+    providers: config.providers,
+    settings: config.settings,
+  });
+}
+
 /** Require explicit projectId or null so omissions cannot bypass project provider disablement. */
 export function isModelSelectionUnavailable(
   config: EcServerConfig | null | undefined,
@@ -191,6 +208,9 @@ export function isModelSelectionUnavailable(
   if (!config || !selection) {
     return false;
   }
+  if (isExplicitBillingAccountRequiredInstanceId(selection.instanceId)) {
+    return true;
+  }
   const provider = config.providers.find(
     (candidate) => candidate.instanceId === selection.instanceId,
   );
@@ -198,18 +218,45 @@ export function isModelSelectionUnavailable(
     return true;
   }
   const driver =
-    provider?.driver ?? config.settings?.providerInstances[selection.instanceId]?.driver;
+    provider?.driver ?? config.settings?.providerInstances?.[selection.instanceId]?.driver;
   if (isDriverDisallowed(config, driver)) {
     return true;
   }
-  return (
-    driver === "antigravity" &&
-    (!provider ||
+  if (driver === "antigravity") {
+    return (
+      !provider ||
       !provider.installed ||
       provider.auth.status === "unauthenticated" ||
       provider.availability === "unavailable" ||
-      !provider.models.some((model) => model.slug === selection.model))
-  );
+      !provider.models.some((model) => model.slug === selection.model)
+    );
+  }
+  if (requiresExplicitSelectionRetention(config, selection)) {
+    if (
+      !provider ||
+      !isProviderEnabledForProject(config, provider, projectId) ||
+      !provider.installed ||
+      provider.status === "error" ||
+      provider.auth.status === "unauthenticated" ||
+      provider.availability === "unavailable"
+    ) {
+      return true;
+    }
+    const slug = selection.model.trim();
+    if (slug.length === 0) {
+      return true;
+    }
+    const matchedModel = provider.models.find(
+      (model) => model.slug === slug || model.aliases?.includes(slug),
+    );
+    if (!matchedModel) {
+      return true;
+    }
+    const hiddenModels =
+      config.settings?.providerModelPreferences?.[selection.instanceId]?.hiddenModels ?? [];
+    return !matchedModel.isCustom && hiddenModels.includes(matchedModel.slug);
+  }
+  return false;
 }
 
 export function describeUnavailableModelSelection(
@@ -226,7 +273,7 @@ export function describeUnavailableModelSelection(
       driver: driver ?? selection.instanceId,
       displayName:
         provider?.displayName ??
-        config?.settings?.providerInstances[selection.instanceId]?.displayName,
+        config?.settings?.providerInstances?.[selection.instanceId]?.displayName,
       instanceId: selection.instanceId,
     });
     return {
@@ -238,19 +285,38 @@ export function describeUnavailableModelSelection(
       ),
     };
   }
-  return isDisabledForProject(config, provider, selection.instanceId, projectId)
-    ? {
-        title: m(msg("Model turned off for this project")),
-        detail: m(msg("Turn it back on from web or desktop, or choose another model.")),
-      }
-    : {
-        title: m(msg("{provider} model unavailable", { provider: "Antigravity" })),
-        detail: m(
-          msg("Set up {provider} on web or desktop, or choose another model.", {
-            provider: "Antigravity",
-          }),
-        ),
-      };
+  if (isDisabledForProject(config, provider, selection.instanceId, projectId)) {
+    return {
+      title: m(msg("Model turned off for this project")),
+      detail: m(msg("Turn it back on from web or desktop, or choose another model.")),
+    };
+  }
+  const billingDriver = config
+    ? resolveProviderBillingDriver(selection, {
+        providers: config.providers,
+        settings: config.settings,
+      })
+    : null;
+  const providerLabel =
+    driver === "antigravity"
+      ? "Antigravity"
+      : isExplicitBillingAccountRequiredInstanceId(selection.instanceId)
+        ? "OpenAI"
+        : providerDisplayLabel({
+            driver: driver ?? billingDriver ?? selection.instanceId,
+            displayName:
+              provider?.displayName ??
+              config?.settings?.providerInstances?.[selection.instanceId]?.displayName,
+            instanceId: selection.instanceId,
+          });
+  return {
+    title: m(msg("{provider} model unavailable", { provider: providerLabel })),
+    detail: m(
+      msg("Set up {provider} on web or desktop, or choose another model.", {
+        provider: providerLabel,
+      }),
+    ),
+  };
 }
 
 export function resolveSelectableModelSelection(
@@ -265,9 +331,12 @@ export function resolveSelectableModelSelection(
     (candidate) => candidate.instanceId === selection.instanceId,
   );
   const driver =
-    provider?.driver ?? config.settings?.providerInstances[selection.instanceId]?.driver;
+    provider?.driver ?? config.settings?.providerInstances?.[selection.instanceId]?.driver;
   if (driver === "antigravity") {
     return isProjectDisabledOverride(config, selection.instanceId, projectId) ? null : selection;
+  }
+  if (requiresExplicitSelectionRetention(config, selection)) {
+    return selection;
   }
   return provider &&
     isProviderEnabledForProject(config, provider, projectId) &&
@@ -286,6 +355,9 @@ export function resolveDefaultableModelSelection(
   if (!usable || !config) {
     return usable;
   }
+  if (requiresExplicitSelectionRetention(config, usable)) {
+    return usable;
+  }
   const provider = config.providers.find((candidate) => candidate.instanceId === usable.instanceId);
   const model = provider?.models.find((candidate) => candidate.slug === usable.model);
   return provider?.driver !== "antigravity" && model?.isLegacy === true ? null : usable;
@@ -297,12 +369,15 @@ export function resolveNewTaskModelSelection(input: {
   readonly stickySelection: ModelSelection | null;
   readonly modelOptions: ReadonlyArray<ModelOption>;
 }): ModelSelection | null {
+  const automaticOptions = input.modelOptions.filter(
+    (option) => !option.isUnavailable && !isExplicitBillingProviderDriver(option.providerDriver),
+  );
   return (
     input.draftSelection ??
     input.projectDefaultSelection ??
     input.stickySelection ??
-    input.modelOptions.find((option) => option.isDefault && !option.isUnavailable)?.selection ??
-    input.modelOptions.find((option) => !option.isUnavailable)?.selection ??
+    automaticOptions.find((option) => option.isDefault)?.selection ??
+    automaticOptions[0]?.selection ??
     null
   );
 }
@@ -337,12 +412,13 @@ export function buildModelOptions(
   const matchesLockedProvider = (provider: EcServerConfig["providers"][number]) => {
     if (providerInstanceId === undefined || provider.instanceId === providerInstanceId) return true;
     if (!lockedProvider || provider.driver !== lockedProvider.driver) return false;
+    if (isExplicitBillingProviderDriver(provider.driver)) return false;
     const groupKey = lockedProvider.continuation?.groupKey;
     if (groupKey) return provider.continuation?.groupKey === groupKey;
     return provider.driver !== "antigravity";
   };
   const registryAgentId = (instanceId: ModelSelection["instanceId"]) => {
-    const configValue = config?.settings?.providerInstances[instanceId]?.config;
+    const configValue = config?.settings?.providerInstances?.[instanceId]?.config;
     if (configValue === null || typeof configValue !== "object") return undefined;
     const agentId = "agentId" in configValue ? configValue.agentId : undefined;
     return "source" in configValue && configValue.source === "local"
@@ -358,7 +434,7 @@ export function buildModelOptions(
   }));
   const providerBadgeFor = (instanceId: ModelSelection["instanceId"]) => {
     const snapshot = config?.providers.find((provider) => provider.instanceId === instanceId);
-    const instance = config?.settings?.providerInstances[instanceId];
+    const instance = config?.settings?.providerInstances?.[instanceId];
     const driver = snapshot?.driver ?? instance?.driver;
     if (!driver) return undefined;
     const accentColor = normalizeProviderAccentColor(
@@ -445,9 +521,10 @@ export function buildModelOptions(
     fallbackModelSelection &&
     (providerInstanceId === undefined ||
       fallbackModelSelection.instanceId === providerInstanceId) &&
-    (!config?.settings?.providerModelPreferences?.[
-      fallbackModelSelection.instanceId
-    ]?.hiddenModels.includes(fallbackModelSelection.model) ||
+    ((config != null && requiresExplicitSelectionRetention(config, fallbackModelSelection)) ||
+      !config?.settings?.providerModelPreferences?.[
+        fallbackModelSelection.instanceId
+      ]?.hiddenModels.includes(fallbackModelSelection.model) ||
       config?.providers
         .find((provider) => provider.instanceId === fallbackModelSelection.instanceId)
         ?.models.find((model) => model.slug === fallbackModelSelection.model)?.isCustom)
@@ -466,12 +543,17 @@ export function buildModelOptions(
       const provider = config?.providers.find(
         (candidate) => candidate.instanceId === fallbackModelSelection.instanceId,
       );
-      const instanceConfig = config?.settings?.providerInstances[fallbackModelSelection.instanceId];
+      const instanceConfig =
+        config?.settings?.providerInstances?.[fallbackModelSelection.instanceId];
       const model = provider?.models.find(
         (candidate) => candidate.slug === fallbackModelSelection.model,
       );
       const providerDriver =
-        provider?.driver ?? instanceConfig?.driver ?? fallbackModelSelection.instanceId;
+        provider?.driver ??
+        instanceConfig?.driver ??
+        (isExplicitBillingAccountRequiredInstanceId(fallbackModelSelection.instanceId)
+          ? "openai"
+          : fallbackModelSelection.instanceId);
       const providerLabel = providerDisplayLabel({
         driver: providerDriver,
         displayName: provider?.displayName ?? instanceConfig?.displayName,
@@ -482,7 +564,11 @@ export function buildModelOptions(
         : undefined;
       options.set(key, {
         key,
-        label: model?.name ?? fallbackModelSelection.model,
+        label:
+          isExplicitBillingAccountRequiredInstanceId(fallbackModelSelection.instanceId) &&
+          fallbackModelSelection.model === "select-model"
+            ? m(msg("Choose an account and model"))
+            : (model?.name ?? fallbackModelSelection.model),
         ...(shortName ? { shortName } : {}),
         subtitle: model?.subProvider ?? "",
         providerKey: fallbackModelSelection.instanceId,

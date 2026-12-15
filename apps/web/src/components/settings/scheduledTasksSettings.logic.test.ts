@@ -405,16 +405,137 @@ describe("scheduled task model defaults", () => {
       resolve({ ...config, settings: { ...config.settings, defaultModelSelection: null } }, null),
     ).toEqual({ instanceId, model: "catalog-default" });
   });
-  it("falls back to the environment default when the project provider is unavailable", () => {
+  it("falls back to the environment default when a known non-native project provider is disabled, but not for unknown or native OpenAI accounts", () => {
+    const claudeDisabledConfig = {
+      ...config,
+      providers: [
+        ...config.providers,
+        {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          driver: "claudeAgent",
+          displayName: "Claude",
+          enabled: false,
+          installed: true,
+          status: "disabled",
+          auth: { status: "authenticated" },
+          models: [
+            { slug: "claude-sonnet-4-6", name: "Sonnet", isCustom: false, capabilities: null },
+          ],
+        },
+      ],
+    } as unknown as ServerConfig;
+    expect(
+      resolve(claudeDisabledConfig, {
+        id: projectId,
+        defaultModelSelection: {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-sonnet-4-6",
+        },
+      }),
+    ).toEqual(environmentSelection);
+
+    // Removed unknown custom account must fail closed rather than substituting Codex.
     expect(
       resolve(config, {
         id: projectId,
         defaultModelSelection: {
-          instanceId: ProviderInstanceId.make("unavailable"),
-          model: "missing",
+          instanceId: ProviderInstanceId.make("saved-work"),
+          model: "gpt-6-luna",
         },
       }),
-    ).toEqual(environmentSelection);
+    ).toBeNull();
+  });
+
+  it("never auto-selects a native OpenAI model for native-only catalogs or missing/hidden native defaults", () => {
+    const openAiA = ProviderInstanceId.make("openai-work");
+    const openAiB = ProviderInstanceId.make("openai-personal");
+    const openAiCatalog = {
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        defaultModelSelection: null,
+        providerInstances: {
+          [openAiA]: { driver: "openai", enabled: false, config: {} },
+          [openAiB]: { driver: "openai", enabled: true, config: {} },
+        },
+      },
+      providers: [
+        {
+          instanceId: openAiB,
+          driver: "openai",
+          displayName: "OpenAI Personal",
+          enabled: true,
+          installed: true,
+          status: "ready",
+          auth: { status: "authenticated" },
+          models: [
+            {
+              slug: "gpt-6-luna",
+              name: "GPT-6 Luna",
+              isDefault: true,
+              isCustom: false,
+              capabilities: null,
+            },
+            { slug: "gpt-6-pro", name: "GPT-6 Pro", isCustom: false, capabilities: null },
+          ],
+        },
+      ],
+    } as unknown as ServerConfig;
+
+    // Native-only catalog with no default must return null.
+    expect(resolve(openAiCatalog, null)).toBeNull();
+    // Removed/disabled account A with account B ready must not substitute B.
+    expect(
+      resolve(openAiCatalog, {
+        id: projectId,
+        defaultModelSelection: { instanceId: openAiA, model: "gpt-6-luna" },
+      }),
+    ).toBeNull();
+    // Explicit ready OpenAI project default is preserved.
+    expect(
+      resolve(openAiCatalog, {
+        id: projectId,
+        defaultModelSelection: { instanceId: openAiB, model: "gpt-6-luna" },
+      }),
+    ).toEqual({ instanceId: openAiB, model: "gpt-6-luna" });
+    // Hidden native OpenAI model must not substitute a higher-priced visible model.
+    const hiddenLunaConfig = {
+      ...openAiCatalog,
+      settings: {
+        ...openAiCatalog.settings,
+        providerModelPreferences: { [openAiB]: { hiddenModels: ["gpt-6-luna"] } },
+      },
+    } as unknown as ServerConfig;
+    expect(
+      resolve(hiddenLunaConfig, {
+        id: projectId,
+        defaultModelSelection: { instanceId: openAiB, model: "gpt-6-luna" },
+      }),
+    ).toBeNull();
+
+    // Server-wide explicit OpenAI default is inherited by projects without an override.
+    const serverOpenAiDefaultConfig = {
+      ...openAiCatalog,
+      settings: {
+        ...openAiCatalog.settings,
+        defaultModelSelection: { instanceId: openAiB, model: "gpt-6-luna" },
+      },
+    } as unknown as ServerConfig;
+    expect(resolve(serverOpenAiDefaultConfig, { id: projectId })).toEqual({
+      instanceId: openAiB,
+      model: "gpt-6-luna",
+    });
+
+    // A project that explicitly clears its default to null must NOT re-inherit a server-wide OpenAI default.
+    const explicitlyClearedConfig = {
+      ...serverOpenAiDefaultConfig,
+      settings: {
+        ...serverOpenAiDefaultConfig.settings,
+        projectSettingsOverrides: {
+          [projectId]: { defaultModelSelection: null },
+        },
+      },
+    } as unknown as ServerConfig;
+    expect(resolve(explicitlyClearedConfig, { id: projectId })).toBeNull();
   });
 });
 

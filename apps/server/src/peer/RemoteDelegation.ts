@@ -24,6 +24,10 @@ import {
   ThreadId,
 } from "@egresscode/contracts";
 import * as KeyedLock from "@egresscode/shared/KeyedLock";
+import {
+  isExplicitBillingProviderDriver,
+  resolveProviderBillingDriver,
+} from "@egresscode/shared/usageLimits";
 import { derive } from "@egresscode/provider-core/server/IdAllocator";
 import * as KeyValueStore from "effect/persistence/KeyValueStore";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -62,6 +66,8 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinks from "./PeerLinks.ts";
@@ -247,6 +253,8 @@ const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const projects = yield* ProjectService.ProjectService;
   const repositoryIdentities = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
+  const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+  const providerRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
   const digest = yield* Digest.Digest;
   const requestFingerprint = (scope: ThreadScope, input: OrchestratorMcpDelegateTaskInput) =>
     digest
@@ -329,14 +337,15 @@ const make = Effect.gen(function* () {
     });
   });
 
-  /** The instance there of the driver the caller named, preferring the one this thread runs on, as a task here does. */
+  /** The instance there for this request, enforcing explicit OpenAI account selection from destination capabilities. */
   const resolveRemoteInstance = Effect.fn("RemoteDelegation.resolveRemoteInstance")(function* (
     scope: ThreadScope,
     environmentId: EnvironmentId,
     requested: {
-      readonly driverKind: ProviderDriverKind;
+      readonly driverKind: ProviderDriverKind | undefined;
       readonly providerInstanceId: ProviderInstanceId | undefined;
       readonly inheritedInstanceId: ProviderInstanceId;
+      readonly inheritedDriver: ProviderDriverKind | null;
     },
   ) {
     const { providers } = yield* forwarding.call(scope, RemoteCapabilitiesTool, environmentId, {});
@@ -344,28 +353,85 @@ const make = Effect.gen(function* () {
       const named = providers.find(
         (provider) => provider.providerInstanceId === requested.providerInstanceId,
       );
-      if (named !== undefined && named.driverKind !== requested.driverKind) {
+      if (
+        requested.driverKind !== undefined &&
+        named !== undefined &&
+        named.driverKind !== requested.driverKind
+      ) {
         return yield* new OrchestratorMcpFailure({
           code: "invalid_request",
           message: `Provider instance ${named.providerInstanceId} there uses driver ${named.driverKind}, not ${requested.driverKind}.`,
         });
       }
-      return requested.providerInstanceId;
+      const remoteDriver = resolveProviderBillingDriver(
+        {
+          providerInstanceId: requested.providerInstanceId,
+          driverKind: requested.driverKind,
+        },
+        { providers },
+      );
+      if (
+        isExplicitBillingProviderDriver(remoteDriver) &&
+        (named === undefined || !named.canRunChildTask)
+      ) {
+        return yield* new OrchestratorMcpFailure({
+          code: "provider_unavailable",
+          message: `OpenAI provider instance ${requested.providerInstanceId} is unavailable on the linked environment.`,
+        });
+      }
+      return {
+        instanceId: requested.providerInstanceId,
+        driverKind: named?.driverKind ?? requested.driverKind,
+      };
     }
-    const candidates = providers.filter(
-      (provider) => provider.driverKind === requested.driverKind && provider.canRunChildTask,
+    if (requested.driverKind !== undefined) {
+      if (isExplicitBillingProviderDriver(requested.driverKind)) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message:
+            "Explicitly pass target.providerInstanceId for driver openai on the linked environment; driver-only selection cannot choose a billed OpenAI account.",
+        });
+      }
+      const candidates = providers.filter(
+        (provider) => provider.driverKind === requested.driverKind && provider.canRunChildTask,
+      );
+      const chosen =
+        candidates.find(
+          (provider) => provider.providerInstanceId === requested.inheritedInstanceId,
+        ) ?? candidates[0];
+      if (chosen === undefined) {
+        return yield* new OrchestratorMcpFailure({
+          code: "provider_unavailable",
+          message: `No instance of driver ${requested.driverKind} there can run a child task. orchestrator_capabilities with this environmentId lists its providers.`,
+        });
+      }
+      return { instanceId: chosen.providerInstanceId, driverKind: chosen.driverKind };
+    }
+    const inheritedRemote = providers.find(
+      (provider) => provider.providerInstanceId === requested.inheritedInstanceId,
     );
-    const chosen =
-      candidates.find(
-        (provider) => provider.providerInstanceId === requested.inheritedInstanceId,
-      ) ?? candidates[0];
-    if (chosen === undefined) {
+    const remoteInheritedDriver = resolveProviderBillingDriver(requested.inheritedInstanceId, {
+      providers,
+    });
+    if (
+      isExplicitBillingProviderDriver(remoteInheritedDriver) ||
+      isExplicitBillingProviderDriver(requested.inheritedDriver)
+    ) {
       return yield* new OrchestratorMcpFailure({
-        code: "provider_unavailable",
-        message: `No instance of driver ${requested.driverKind} there can run a child task. orchestrator_capabilities with this environmentId lists its providers.`,
+        code: "invalid_request",
+        message: `Implicit remote delegation cannot inherit billed OpenAI provider instance ${requested.inheritedInstanceId}; pass target.providerInstanceId explicitly.`,
       });
     }
-    return chosen.providerInstanceId;
+    if (remoteInheritedDriver === null && requested.inheritedDriver === null) {
+      return yield* new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: `Implicit remote delegation cannot verify billing driver for provider instance ${requested.inheritedInstanceId}; pass target.providerInstanceId explicitly.`,
+      });
+    }
+    return {
+      instanceId: requested.inheritedInstanceId,
+      driverKind: inheritedRemote?.driverKind,
+    };
   });
 
   const admissionMismatch = () =>
@@ -777,15 +843,17 @@ const make = Effect.gen(function* () {
           code: "orchestration_error",
           message: "Unable to find the recorded linked task.",
         });
-      const parent = yield* threads.getThreadRecords(scope.thread.threadId, ["runs"]).pipe(
-        Effect.mapError(
-          () =>
-            new OrchestratorMcpFailure({
-              code: "thread_not_found",
-              message: "The calling thread was not found.",
-            }),
-        ),
-      );
+      const parent = yield* threads
+        .getThreadRecords(scope.thread.threadId, ["runs", "providerThreads"])
+        .pipe(
+          Effect.mapError(
+            () =>
+              new OrchestratorMcpFailure({
+                code: "thread_not_found",
+                message: "The calling thread was not found.",
+              }),
+          ),
+        );
       const parentRun = parent.runs
         .filter(ThreadManagement.isActiveRun)
         .toSorted((left, right) => right.ordinal - left.ordinal)[0];
@@ -819,16 +887,34 @@ const make = Effect.gen(function* () {
       // The provider and model inherit as they do for a task here. Another
       // provider there has no model to inherit, so the caller names one.
       const inherited = parent.thread.modelSelection;
-      const instanceId =
-        target.driverKind === undefined
-          ? (target.providerInstanceId ?? inherited.instanceId)
-          : yield* resolveRemoteInstance(scope, target.environmentId, {
-              driverKind: target.driverKind,
-              providerInstanceId: target.providerInstanceId,
-              inheritedInstanceId: inherited.instanceId,
-            });
-      const model =
-        target.model ?? (instanceId === inherited.instanceId ? inherited.model : undefined);
+      const localSettings = Option.isSome(serverSettings)
+        ? yield* serverSettings.value.getSettings.pipe(Effect.orElseSucceed(() => undefined))
+        : undefined;
+      const localProviders = Option.isSome(providerRegistry)
+        ? yield* providerRegistry.value.getProviders.pipe(Effect.orElseSucceed(() => undefined))
+        : undefined;
+      const threadDriver = parent.providerThreads.findLast(
+        (thread) => thread.providerInstanceId === inherited.instanceId,
+      )?.driver;
+      const inheritedDriver = resolveProviderBillingDriver(
+        { instanceId: inherited.instanceId, driver: threadDriver },
+        { providers: localProviders, settings: localSettings },
+      );
+      const { instanceId, driverKind: resolvedDriverKind } = yield* resolveRemoteInstance(
+        scope,
+        target.environmentId,
+        {
+          driverKind: target.driverKind,
+          providerInstanceId: target.providerInstanceId,
+          inheritedInstanceId: inherited.instanceId,
+          inheritedDriver,
+        },
+      );
+      const canInheritModel =
+        instanceId === inherited.instanceId &&
+        (!isExplicitBillingProviderDriver(resolvedDriverKind) ||
+          isExplicitBillingProviderDriver(inheritedDriver));
+      const model = target.model ?? (canInheritModel ? inherited.model : undefined);
       if (model === undefined) {
         return yield* new OrchestratorMcpFailure({
           code: "target_required",

@@ -18,9 +18,25 @@ Use **Agent mode** in the composer to select **Single agent**, **Team 1**, or
 **Team 2**. Configure each team's orchestrator and teammates in the **Agent team** settings.
 An explicit choice takes priority over the execution mode for that message. A queued message keeps the choice you made when you sent it.
 
+**Single agent** runs directly with one worker instead of delegating to a team.
+Simple questions and quick edits stay direct with no extra tracking. Substantial
+tasks can use enabled local tools such as checklists, scratchpad notes, diff
+self-review, and verification while respecting disabled policies, explicit
+**Single agent (native)** settings, and **Plan** mode. Self-review checks your
+own diff and tests and does not count as an independent review.
+
+On a fresh session, **Single agent** can reuse parsed workspace documents (such
+as workspace rules, skill metadata, and accepted lessons) across sessions while
+the server stays running, within one shared context budget and without repeating
+blocks already sent. A server restart rebuilds that in-memory cache from disk,
+while saved thread progress (such as checklists and scratchpad notes) can
+persist across restarts. You can switch between **Single agent** and a named
+team on follow-up turns.
+
 When you steer a running turn with a different team, the current lead continues
 the turn. The selected roster applies to new delegations after the provider
-accepts the steer.
+accepts the steer. Steering a turn to **Single agent** keeps follow-up work on
+one worker once the provider accepts the steer.
 
 ## Formatting
 

@@ -8,6 +8,7 @@ import {
   findPromptLinkProjects,
   findPromptLinkPullRequestThread,
   pickPromptLinkPullRequestThread,
+  promptLinkRequiresExplicitSelection,
   resolvePromptLinkModelSelection,
 } from "@egresscode/client-runtime/prompt-links";
 import {
@@ -18,6 +19,7 @@ import type { EnvironmentProject } from "@egresscode/client-runtime/state/shell"
 import { DEFAULT_SERVER_SETTINGS, type EnvironmentId, type ProjectId } from "@egresscode/contracts";
 import { normalizeProjectPathForComparison } from "@egresscode/shared/path";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
+import { createExplicitBillingAccountRequiredSelection } from "@egresscode/shared/usageLimits";
 import {
   type NewThreadLink,
   type PromptLinkRepository,
@@ -28,6 +30,8 @@ import { useLocation, useNavigate } from "@tanstack/react-router";
 import { Atom } from "effect/reactivity";
 import { type ReactNode, useEffect, useEffectEvent, useRef, useState } from "react";
 
+import { msg } from "gt-react";
+import { m } from "~/i18n/messages";
 import { useComposerDraftStore } from "~/composerDraftStore";
 import { isElectron } from "~/env";
 import { useNewThreadHandler } from "~/hooks/useHandleNewThread";
@@ -177,26 +181,53 @@ export function NewThreadLinkView({ link }: { readonly link: NewThreadLink }) {
     setState({ status: "opened" });
     const notes: Array<string> = [];
     if (link.kind === "new" && link.provider !== null) {
-      const providers =
-        appAtomRegistry
-          .get(environmentPresentations.providersByEnvironmentAtom)
-          .get(project.environmentId) ?? [];
-      const resolved = resolvePromptLinkModelSelection(providers, {
-        provider: link.provider,
-        model: link.model,
-      });
-      if (resolved !== null) {
-        useComposerDraftStore.getState().setModelSelection(opened.draftId, resolved.selection, {
-          explicit: true,
-          replaceOptions: true,
-        });
-      }
-      if (resolved === null || !resolved.exact) {
+      if (promptLinkRequiresExplicitSelection(link.provider)) {
+        useComposerDraftStore
+          .getState()
+          .setModelSelection(
+            opened.draftId,
+            createExplicitBillingAccountRequiredSelection(link.model),
+            {
+              explicit: true,
+              replaceOptions: true,
+            },
+          );
         notes.push(
-          resolved === null
-            ? `The link asked for ${link.provider}, which is not set up here, so your default model is used.`
-            : `The link asked for ${link.model}, which ${link.provider} does not offer here, so its default model is used.`,
+          link.model !== null
+            ? m(
+                msg(
+                  "The link asked for {provider} ({model}). Choose an account and model before sending.",
+                  { provider: link.provider, model: link.model },
+                ),
+              )
+            : m(
+                msg("The link asked for {provider}. Choose an account and model before sending.", {
+                  provider: link.provider,
+                }),
+              ),
         );
+      } else {
+        const providers =
+          appAtomRegistry
+            .get(environmentPresentations.providersByEnvironmentAtom)
+            .get(project.environmentId) ?? [];
+        const resolved = resolvePromptLinkModelSelection(providers, {
+          provider: link.provider,
+          model: link.model,
+        });
+        if (resolved !== null) {
+          useComposerDraftStore.getState().setModelSelection(opened.draftId, resolved.selection, {
+            explicit: true,
+            replaceOptions: true,
+          });
+        }
+        if (resolved === null || !resolved.exact) {
+          notes.push(
+            resolved === null
+              ? `The link asked for ${link.provider}, which is not set up here, so your default model is used.`
+              : `The link asked for ${link.model}, which ${link.provider} does not offer here, so its default model is used.`,
+          );
+        }
       }
     }
     const text = [link.prompt?.text, extraPrompt].filter(Boolean).join("\n\n");

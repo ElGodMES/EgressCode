@@ -58,17 +58,30 @@ export function useComposerProviderModel(
     settings,
     activeProjectId,
   );
+  const applicableDraftModelState = draftModelSelectionApplies(draftModelState, threadStarted)
+    ? draftModelState
+    : null;
   const selection = resolveComposerProviderSelection({
     entries: providerInstanceEntries,
     candidateInstanceIds: [
-      draftModelSelectionApplies(draftModelState, threadStarted)
-        ? draftModelState.activeProvider
-        : null,
+      applicableDraftModelState?.activeProvider ?? null,
       ...candidateInstanceIds,
     ],
     lockedProvider,
     lockedInstanceId,
+    providerInstances: settings.providerInstances,
   });
+  const requestedModel =
+    selection.requestedInstanceId != null
+      ? (applicableDraftModelState?.modelSelectionByProvider[selection.requestedInstanceId]
+          ?.model ??
+        (threadModelSelection?.instanceId === selection.requestedInstanceId
+          ? threadModelSelection.model
+          : null) ??
+        (projectModelSelection?.instanceId === selection.requestedInstanceId
+          ? projectModelSelection.model
+          : null))
+      : null;
   const selectedInstanceId =
     selection.selectedProviderEntry?.instanceId ?? NO_PROVIDER_MODEL_SELECTION.instanceId;
   const selectedProvider: ProviderDriverKind =
@@ -85,9 +98,11 @@ export function useComposerProviderModel(
     settings,
   });
   const selectedProviderModels = selection.selectedProviderEntry?.models ?? NO_PROVIDER_MODELS;
+  const selectedModel =
+    selection.selectedProviderEntry === undefined ? "" : modelState.selectedModel;
   const composerProviderState = getComposerProviderState({
     provider: selectedProvider,
-    model: modelState.selectedModel,
+    model: selectedModel,
     models: selectedProviderModels,
     promptInjectionState,
     modelOptions: modelState.modelOptions?.[selectedInstanceId],
@@ -95,11 +110,12 @@ export function useComposerProviderModel(
   return {
     providerInstanceEntries,
     ...selection,
+    requestedModel,
     selectedInstanceId,
     selectedProvider,
     selectedProviderModels,
     composerModelOptions: modelState.modelOptions,
-    selectedModel: modelState.selectedModel,
+    selectedModel,
     composerProviderState,
   };
 }

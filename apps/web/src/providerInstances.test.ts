@@ -448,7 +448,7 @@ describe("resolveDefaultProviderModelSelection", () => {
     expect(resolveDefaultProviderModelSelection(providers, stored)).toBe(stored);
   });
 
-  it("replaces a stale stored instance with the first ready instance and its model", () => {
+  it("fails closed for an unknown removed named account while replacing a known unavailable built-in driver", () => {
     const providers = [
       provider({
         provider: ProviderDriverKind.make("codex"),
@@ -465,10 +465,66 @@ describe("resolveDefaultProviderModelSelection", () => {
 
     expect(
       resolveDefaultProviderModelSelection(providers, {
-        instanceId: ProviderInstanceId.make("removed-provider"),
-        model: "stale-model",
+        instanceId: ProviderInstanceId.make("saved-work"),
+        model: "gpt-6-luna",
+      }),
+    ).toBeNull();
+
+    // Known non-native built-in driver missing from providers still falls back to ready non-native.
+    expect(
+      resolveDefaultProviderModelSelection(providers, {
+        instanceId: ProviderInstanceId.make("cursor"),
+        model: "composer-2",
       }),
     ).toEqual({ instanceId: "claudeAgent", model: "claude-opus-4-8" });
+  });
+
+  it("never auto-selects or falls back into/out of native OpenAI accounts", () => {
+    const codex = provider({
+      provider: ProviderDriverKind.make("codex"),
+      instanceId: "codex",
+      models: [model("gpt-5.4", false, true)],
+    });
+    const openAiWork = provider({
+      provider: ProviderDriverKind.make("openai"),
+      instanceId: "openai-work",
+      models: [model("gpt-6-luna", false, true)],
+    });
+    const openAiPersonal = provider({
+      provider: ProviderDriverKind.make("openai"),
+      instanceId: "openai-personal",
+      models: [model("gpt-6-pro", false, true)],
+    });
+
+    // Missing saved-work with only ready Codex must not return Codex gpt-5.4.
+    expect(
+      resolveDefaultProviderModelSelection([codex], {
+        instanceId: ProviderInstanceId.make("saved-work"),
+        model: "gpt-6-luna",
+      }),
+    ).toBeNull();
+    // Native-only catalog with null selection must not auto-select OpenAI.
+    expect(resolveDefaultProviderModelSelection([openAiWork, openAiPersonal], null)).toBeNull();
+    expect(resolveDefaultProviderModelSelection([openAiPersonal, openAiWork], null)).toBeNull();
+    // Disabled codex with only ready OpenAI must not fall back into OpenAI.
+    expect(
+      resolveDefaultProviderModelSelection([{ ...codex, enabled: false }, openAiWork], {
+        instanceId: codex.instanceId,
+        model: "gpt-5.4",
+      }),
+    ).toBeNull();
+    // Disabled OpenAI account A with ready OpenAI account B must not substitute B.
+    expect(
+      resolveDefaultProviderModelSelection([{ ...openAiWork, enabled: false }, openAiPersonal], {
+        instanceId: openAiWork.instanceId,
+        model: "gpt-6-luna",
+      }),
+    ).toBeNull();
+    // Explicit ready OpenAI account is preserved.
+    const explicitOpenAi = { instanceId: openAiWork.instanceId, model: "gpt-6-luna" };
+    expect(resolveDefaultProviderModelSelection([openAiWork, openAiPersonal], explicitOpenAi)).toBe(
+      explicitOpenAi,
+    );
   });
 
   // regression: #4117 users without Codex got a broken default provider

@@ -56,6 +56,10 @@ import {
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { threadContextsOutsideEnvironment } from "@egresscode/shared/composerContextReferences";
+import {
+  createExplicitBillingAccountRequiredSelection,
+  isExplicitBillingAccountRequiredInstanceId,
+} from "@egresscode/shared/usageLimits";
 
 import { makeTurnCommandMetadata } from "../../lib/commandMetadata";
 
@@ -624,12 +628,13 @@ export function NewTaskDraftScreen(props: {
     }
     if (
       draft.teamSlot == null &&
-      environmentConnected &&
-      isModelSelectionUnavailable(
-        selectedEnvironmentServerConfig,
-        modelSelection,
-        selectedProject.id,
-      )
+      (isExplicitBillingAccountRequiredInstanceId(modelSelection.instanceId) ||
+        (environmentConnected &&
+          isModelSelectionUnavailable(
+            selectedEnvironmentServerConfig,
+            modelSelection,
+            selectedProject.id,
+          )))
     ) {
       const { title, detail } = describeUnavailableModelSelection(
         selectedEnvironmentServerConfig,
@@ -728,15 +733,26 @@ export function NewTaskDraftScreen(props: {
   // an empty loading surface here flashes between two already-cached threads.
   if (!selectedProject) return null;
 
+  const needsExplicitModelChoice = flow.selectedModel === null && flow.modelOptions.length > 0;
+  const effectiveThreadModelSelection =
+    flow.selectedModel ??
+    (needsExplicitModelChoice ? createExplicitBillingAccountRequiredSelection() : null);
   const setupBlockReason =
     isIncomingShareReady && !isImportingShare
       ? cloneBlocksStart
         ? gt("Wait for the project clone to finish.")
         : flow.submitting
           ? gt("Starting the thread…")
-          : flow.workspaceMode === "worktree" && (!flow.selectedBranchName || !flow.isGitRepoKnown)
-            ? gt("Choose a base branch before creating a worktree.")
-            : null
+          : needsExplicitModelChoice ||
+              (effectiveThreadModelSelection !== null &&
+                isExplicitBillingAccountRequiredInstanceId(
+                  effectiveThreadModelSelection.instanceId,
+                ))
+            ? gt("Choose an account and model")
+            : flow.workspaceMode === "worktree" &&
+                (!flow.selectedBranchName || !flow.isGitRepoKnown)
+              ? gt("Choose a base branch before creating a worktree.")
+              : null
       : gt("Wait for shared content to finish importing.");
   const chooseProject = () => {
     if (isComposerInteractionLocked) {
@@ -986,7 +1002,7 @@ export function NewTaskDraftScreen(props: {
     </View>
   );
 
-  if (!flow.selectedModel) {
+  if (!effectiveThreadModelSelection) {
     return (
       <ThreadScreenFallback header={<AppBar title={gt("New thread")} onBack={goBack} />}>
         <View className="flex-1 justify-end gap-3 p-4">
@@ -1014,7 +1030,7 @@ export function NewTaskDraftScreen(props: {
       environmentId: selectedProject.environmentId,
       projectId: selectedProject.id,
       threadId: ThreadId.make(creationMetadata.threadId),
-      modelSelection: flow.selectedModel,
+      modelSelection: effectiveThreadModelSelection,
       runtimeMode: flow.runtimeMode,
       interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
       branch: flow.selectedBranchName,

@@ -111,7 +111,13 @@ import {
   resolveAgentTeamAssignments,
   sanitizeModelSelectionOptions,
 } from "@egresscode/shared/agentTeamSend";
-import { exhaustedUsageWindow } from "@egresscode/shared/usageLimits";
+import {
+  canAutomaticallySelectProvider,
+  canAutomaticallySubstituteProvider,
+  exhaustedUsageWindow,
+  isExplicitBillingProviderDriver,
+  type ProviderBillingMetadataSources,
+} from "@egresscode/shared/usageLimits";
 import {
   checklistCapContinuationIds,
   hasChecklistCapContinuation,
@@ -6244,6 +6250,12 @@ const make = Effect.gen(function* () {
     let instanceId = requestedInstanceId;
 
     if (instanceId === undefined && requestedDriver !== undefined) {
+      if (isExplicitBillingProviderDriver(requestedDriver)) {
+        return yield* failure(
+          "invalid_request",
+          "Explicitly pass target.providerInstanceId for driver openai; driver-only selection cannot choose a billed OpenAI account.",
+        );
+      }
       const candidates = input.providers.filter(
         (provider) =>
           provider.driver === requestedDriver &&
@@ -6327,11 +6339,15 @@ const make = Effect.gen(function* () {
       matchingPriorSelection?.model ??
       (instanceId === inheritedSelection.instanceId
         ? inheritedSelection.model
-        : provider.models[0]?.slug);
+        : isExplicitBillingProviderDriver(provider.driver)
+          ? undefined
+          : provider.models[0]?.slug);
     if (rawModel === undefined) {
       return yield* failure(
-        "model_unavailable",
-        `Provider ${instanceId} has no model available for inheritance.`,
+        isExplicitBillingProviderDriver(provider.driver) ? "target_required" : "model_unavailable",
+        isExplicitBillingProviderDriver(provider.driver)
+          ? `Pass target.model explicitly when targeting OpenAI provider ${instanceId}.`
+          : `Provider ${instanceId} has no model available for inheritance.`,
       );
     }
     if (requestedModel !== undefined) yield* requireAdvertisedModel(provider, rawModel);
@@ -10830,14 +10846,14 @@ const make = Effect.gen(function* () {
           const routine = remoteRole?.routineModelSelection ?? undefined;
           const fallback = remoteRole?.fallbackModelSelection ?? undefined;
           const tierSelection = input.tier === "routine" ? (routine ?? assigned) : assigned;
-          const candidates = strictTeammateBinding
+          const rawCandidates = strictTeammateBinding
             ? input.tier === "routine"
               ? [routine, assigned, fallback]
               : [assigned, routine, fallback]
             : hasTargetSelector
               ? [tierSelection, assigned, routine, fallback]
               : [tierSelection];
-          const hasCandidateSelection = candidates.some((selection) => selection !== undefined);
+          const hasCandidateSelection = rawCandidates.some((selection) => selection !== undefined);
           if (strictTeammateBinding && !hasCandidateSelection) {
             return yield* teammateTargetFailure;
           }
@@ -10860,6 +10876,77 @@ const make = Effect.gen(function* () {
                   )).providers.map((provider) => [provider.providerInstanceId, provider]),
                 )
               : undefined;
+            const billingSources: ProviderBillingMetadataSources =
+              remoteProviders !== undefined
+                ? { providerMap: remoteProviders }
+                : { providers, settings };
+            const allowRemoteRoutine = (
+              primary: ModelSelection | undefined,
+              candidate: ModelSelection | undefined,
+            ): ModelSelection | undefined => {
+              if (candidate === undefined) return undefined;
+              if (input.target?.providerInstanceId === candidate.instanceId) return candidate;
+              if (primary === undefined) {
+                return canAutomaticallySelectProvider(candidate, billingSources)
+                  ? candidate
+                  : undefined;
+              }
+              if (candidate.instanceId === primary.instanceId) {
+                return input.tier === "routine" ||
+                  canAutomaticallySubstituteProvider(primary, candidate, billingSources)
+                  ? candidate
+                  : undefined;
+              }
+              return canAutomaticallySubstituteProvider(primary, candidate, billingSources)
+                ? candidate
+                : undefined;
+            };
+            const allowRemoteFallback = (
+              primary: ModelSelection | undefined,
+              candidate: ModelSelection | undefined,
+            ): ModelSelection | undefined => {
+              if (candidate === undefined) return undefined;
+              if (input.target?.providerInstanceId === candidate.instanceId) return candidate;
+              return canAutomaticallySubstituteProvider(primary, candidate, billingSources)
+                ? candidate
+                : undefined;
+            };
+            const safeRemoteRoutine = allowRemoteRoutine(assigned, routine);
+            if (
+              input.tier === "routine" &&
+              routine !== undefined &&
+              safeRemoteRoutine === undefined &&
+              input.target?.providerInstanceId === undefined
+            ) {
+              return yield* failure(
+                "target_required",
+                `Routine tier for role "${input.role ?? "general"}" targets provider ${routine.instanceId}, which crosses an explicit-billing boundary. Pass target.providerInstanceId and target.model explicitly.`,
+              );
+            }
+            const effectiveTierSelection =
+              input.tier === "routine" ? (safeRemoteRoutine ?? assigned) : assigned;
+            const primaryRemoteSelection = effectiveTierSelection ?? assigned;
+            const safeRemoteFallback = allowRemoteFallback(primaryRemoteSelection, fallback);
+            const assignedRemoteCandidate =
+              effectiveTierSelection === undefined ||
+              assigned === undefined ||
+              effectiveTierSelection === assigned ||
+              input.target?.providerInstanceId === assigned.instanceId ||
+              canAutomaticallySubstituteProvider(effectiveTierSelection, assigned, billingSources)
+                ? assigned
+                : undefined;
+            const candidates = strictTeammateBinding
+              ? input.tier === "routine"
+                ? [safeRemoteRoutine, assignedRemoteCandidate, safeRemoteFallback]
+                : [assigned, safeRemoteRoutine, safeRemoteFallback]
+              : hasTargetSelector
+                ? [
+                    effectiveTierSelection,
+                    assignedRemoteCandidate,
+                    safeRemoteRoutine,
+                    safeRemoteFallback,
+                  ]
+                : [effectiveTierSelection];
             const matched = candidates.find((selection): selection is ModelSelection =>
               matchesRoleSelection(selection, providers, remoteProviders),
             );
@@ -10990,7 +11077,9 @@ const make = Effect.gen(function* () {
               };
             } else if (target.options !== undefined) {
               const driverProviders =
-                remoteProviders === undefined || target.driverKind === undefined
+                remoteProviders === undefined ||
+                target.driverKind === undefined ||
+                isExplicitBillingProviderDriver(target.driverKind)
                   ? []
                   : [...remoteProviders.values()].filter(
                       (provider) =>
@@ -11420,10 +11509,6 @@ const make = Effect.gen(function* () {
             const routineSelection = roleDefinition?.routineModelSelection ?? undefined;
             const fallbackSelection = roleDefinition?.fallbackModelSelection ?? undefined;
             const requestedTier: OrchestratorMcpTaskTier | undefined = input.tier;
-            const tierSelection =
-              requestedTier === "routine"
-                ? (routineSelection ?? assignedSelection)
-                : assignedSelection;
             if (
               !strictTeammateBinding &&
               role === "inspector" &&
@@ -11435,9 +11520,75 @@ const make = Effect.gen(function* () {
                 "No Inspector teammate is configured. Assign Inspector in agent team settings or pass target with the Inspector provider and model.",
               );
             }
+            const billingSources: ProviderBillingMetadataSources = { providers, settings };
+            const allowLocalRoutine = (
+              primary: ModelSelection | undefined,
+              candidate: ModelSelection | undefined,
+            ): ModelSelection | undefined => {
+              if (candidate === undefined) return undefined;
+              if (input.target?.providerInstanceId === candidate.instanceId) return candidate;
+              if (primary === undefined) {
+                return canAutomaticallySelectProvider(candidate, billingSources)
+                  ? candidate
+                  : undefined;
+              }
+              if (candidate.instanceId === primary.instanceId) {
+                return requestedTier === "routine" ||
+                  canAutomaticallySubstituteProvider(primary, candidate, billingSources)
+                  ? candidate
+                  : undefined;
+              }
+              return canAutomaticallySubstituteProvider(primary, candidate, billingSources)
+                ? candidate
+                : undefined;
+            };
+            const allowLocalFallback = (
+              primary: ModelSelection | undefined,
+              candidate: ModelSelection | undefined,
+            ): ModelSelection | undefined => {
+              if (candidate === undefined) return undefined;
+              if (input.target?.providerInstanceId === candidate.instanceId) return candidate;
+              return canAutomaticallySubstituteProvider(primary, candidate, billingSources)
+                ? candidate
+                : undefined;
+            };
+            const safeRoutineSelection = allowLocalRoutine(assignedSelection, routineSelection);
+            if (
+              requestedTier === "routine" &&
+              routineSelection !== undefined &&
+              safeRoutineSelection === undefined &&
+              input.target?.providerInstanceId === undefined
+            ) {
+              return yield* failure(
+                "target_required",
+                `Routine tier for role "${role ?? "general"}" targets provider ${routineSelection.instanceId}, which crosses an explicit-billing boundary. Pass target.providerInstanceId and target.model explicitly.`,
+              );
+            }
+            const tierSelection =
+              requestedTier === "routine"
+                ? (safeRoutineSelection ?? assignedSelection)
+                : assignedSelection;
+            const primaryRoleSelection = tierSelection ?? assignedSelection;
+            const safeFallbackSelection = allowLocalFallback(
+              primaryRoleSelection,
+              fallbackSelection,
+            );
+            const assignedLocalCandidate =
+              tierSelection === undefined ||
+              assignedSelection === undefined ||
+              tierSelection === assignedSelection ||
+              input.target?.providerInstanceId === assignedSelection.instanceId ||
+              canAutomaticallySubstituteProvider(tierSelection, assignedSelection, billingSources)
+                ? assignedSelection
+                : undefined;
             const roleCandidateSelections =
               hasTargetSelector || role === "inspector" || strictTeammateBinding
-                ? [tierSelection, assignedSelection, routineSelection, fallbackSelection]
+                ? [
+                    tierSelection,
+                    assignedLocalCandidate,
+                    safeRoutineSelection,
+                    safeFallbackSelection,
+                  ]
                 : [tierSelection];
             const selectedRoleTarget = roleCandidateSelections.find(
               (selection): selection is ModelSelection =>

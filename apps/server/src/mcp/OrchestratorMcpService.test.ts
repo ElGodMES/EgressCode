@@ -8303,6 +8303,330 @@ describe("OrchestratorMcpService provider resolution", () => {
   );
 
   it.effect(
+    "enforces explicit OpenAI account selection for local driver-only, no-model, disabled, routine-tier, cross-account fallback, and exhausted quota paths",
+    () =>
+      Effect.gen(function* () {
+        const openAiDriver = ProviderDriverKind.make("openai");
+        const openAiA = ProviderInstanceId.make("openai-acct-a");
+        const openAiB = ProviderInstanceId.make("openai-acct-b");
+        const openAiDisabled = ProviderInstanceId.make("openai-disabled");
+        const inherited = { instanceId: codexInstanceId, model: "gpt-5.4-inherit" } as const;
+        const commands: Array<{
+          readonly modelSelection: {
+            readonly instanceId: ProviderInstanceId;
+            readonly model: string;
+          };
+        }> = [];
+        let latestSubagent: unknown = null;
+        const exhaustedCodexWindow = {
+          checkedAt: "2026-12-15T00:00:00.000Z",
+          windows: [
+            {
+              id: "five_hour",
+              kind: "session" as const,
+              label: "Session",
+              usedPercent: 100,
+              resetsAt: "2099-01-01T00:00:00.000Z",
+            },
+          ],
+        };
+
+        const roles = [
+          ...DEFAULT_AGENT_ROLES.map((role) => {
+            if (role.id === "coder") {
+              return {
+                ...role,
+                routineModelSelection: { instanceId: openAiA, model: "gpt-6.2-sol" },
+                fallbackModelSelection: { instanceId: openAiA, model: "gpt-6.2-sol" },
+              };
+            }
+            if (role.id === "reviewer") {
+              return {
+                ...role,
+                routineModelSelection: { instanceId: codexInstanceId, model: "gpt-5.4-pro" },
+                fallbackModelSelection: { instanceId: openAiB, model: "gpt-6.2-mini" },
+              };
+            }
+            if (role.id === "planner") {
+              return {
+                ...role,
+                routineModelSelection: { instanceId: openAiB, model: "gpt-6.2-mini" },
+              };
+            }
+            return role;
+          }),
+          {
+            id: "researcher",
+            label: "Researcher",
+            prompt: "Research",
+            routineModelSelection: { instanceId: openAiA, model: "gpt-6.2-mini" },
+            fallbackModelSelection: { instanceId: openAiA, model: "gpt-6.2-mini" },
+          },
+        ];
+
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
+            isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+            getThreadRecords: (threadId) =>
+              Effect.succeed(
+                threadId === parentThreadId
+                  ? parentProjection(latestSubagent === null ? [] : [latestSubagent], inherited)
+                  : childProjection,
+              ),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                const selection = (
+                  command as unknown as {
+                    readonly modelSelection: {
+                      readonly instanceId: ProviderInstanceId;
+                      readonly model: string;
+                    };
+                  }
+                ).modelSelection;
+                commands.push({ modelSelection: selection });
+                const nextTask = {
+                  id: NodeId.make(`node:openai-guard-${commands.length}`),
+                  threadId: parentThreadId,
+                  origin: "app_owned",
+                  childThreadId,
+                  providerInstanceId: selection.instanceId,
+                  model: selection.model,
+                  status: "running",
+                  result: null,
+                };
+                latestSubagent = nextTask;
+                return {
+                  sequence: commands.length,
+                  storedEvents: [{ event: { type: "subagent.updated", payload: nextTask } }],
+                } as never;
+              }),
+          }),
+          ServerSettings.layerTest({
+            agentRoles: roles,
+            agentRoleAssignments: {
+              coder: { instanceId: codexInstanceId, model: "gpt-5.4-pro" },
+              reviewer: { instanceId: openAiA, model: "gpt-6.2-sol" },
+              planner: { instanceId: openAiA, model: "gpt-6.2-sol" },
+              researcher: { instanceId: openAiA, model: "gpt-6.2-sol" },
+            },
+            providerInstances: {
+              [codexInstanceId]: { driver: ProviderDriverKind.make("codex"), enabled: true },
+              [openAiA]: { driver: openAiDriver, enabled: true },
+              [openAiB]: { driver: openAiDriver, enabled: true },
+              [openAiDisabled]: { driver: openAiDriver, enabled: false },
+            },
+          }),
+          providerRegistryLayer([
+            {
+              ...providerSnapshot({
+                instanceId: codexInstanceId,
+                driver: ProviderDriverKind.make("codex"),
+                model: inherited.model,
+              }),
+              usageLimits: exhaustedCodexWindow,
+              models: [
+                {
+                  slug: inherited.model,
+                  name: inherited.model,
+                  isCustom: false,
+                  capabilities: null,
+                },
+                { slug: "gpt-5.4-pro", name: "gpt-5.4-pro", isCustom: false, capabilities: null },
+              ],
+            },
+            {
+              ...providerSnapshot({
+                instanceId: openAiA,
+                driver: openAiDriver,
+                model: "gpt-6.2-sol",
+              }),
+              models: [
+                { slug: "gpt-6.2-sol", name: "gpt-6.2-sol", isCustom: false, capabilities: null },
+                { slug: "gpt-6.2-mini", name: "gpt-6.2-mini", isCustom: false, capabilities: null },
+              ],
+            },
+            {
+              ...providerSnapshot({
+                instanceId: openAiB,
+                driver: openAiDriver,
+                model: "gpt-6.2-mini",
+              }),
+              models: [
+                { slug: "gpt-6.2-mini", name: "gpt-6.2-mini", isCustom: false, capabilities: null },
+              ],
+            },
+            {
+              ...providerSnapshot({
+                instanceId: openAiDisabled,
+                driver: openAiDriver,
+                model: "gpt-6.2-sol",
+              }),
+              enabled: false,
+              status: "disabled",
+            },
+          ]),
+          adapterRegistryLayer([codexInstanceId, openAiA, openAiB, openAiDisabled]),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+
+          // 1) Driver-only OpenAI fails with invalid_request and launches zero children.
+          const driverOnlyErr = yield* Effect.flip(
+            service.delegateTask(scope, {
+              task: "Driver-only OpenAI.",
+              target: { driverKind: openAiDriver, model: "gpt-6.2-sol" },
+              mode: "async",
+              clientRequestId: "local-openai-driver-only",
+            }),
+          );
+          assert.equal(driverOnlyErr.code, "invalid_request");
+
+          // 2) Cross-account OpenAI without model fails with target_required and launches zero children.
+          const noModelErr = yield* Effect.flip(
+            service.delegateTask(scope, {
+              task: "No-model OpenAI.",
+              target: { providerInstanceId: openAiA },
+              mode: "async",
+              clientRequestId: "local-openai-no-model",
+            }),
+          );
+          assert.equal(noModelErr.code, "target_required");
+
+          // 3) Disabled explicit OpenAI fails with provider_unavailable and launches zero children.
+          const disabledErr = yield* Effect.flip(
+            service.delegateTask(scope, {
+              task: "Disabled OpenAI.",
+              target: { providerInstanceId: openAiDisabled, model: "gpt-6.2-sol" },
+              mode: "async",
+              clientRequestId: "local-openai-disabled",
+            }),
+          );
+          assert.equal(disabledErr.code, "provider_unavailable");
+
+          // 4) Driver-only target matching fallback OpenAI account B does NOT authorize cross-account fallback.
+          const crossAccountDriverOnlyErr = yield* Effect.flip(
+            service.delegateTask(scope, {
+              role: "review",
+              task: "Cross-account driver-only fallback.",
+              target: { driverKind: openAiDriver, model: "gpt-6.2-mini" },
+              mode: "async",
+              clientRequestId: "local-openai-cross-account-driver-only",
+            }),
+          );
+          assert.equal(crossAccountDriverOnlyErr.code, "invalid_request");
+          assert.equal(commands.length, 0);
+
+          // 5) Routine tier on Codex coder with OpenAI routine crosses into native OpenAI:
+          //    tier-only must require an explicit target instead of silently switching to Codex.
+          const routineIntoOpenAiErr = yield* Effect.flip(
+            service.delegateTask(scope, {
+              role: "implementation",
+              tier: "routine",
+              task: "Routine on Codex coder.",
+              mode: "async",
+              clientRequestId: "local-routine-codex-into-openai",
+            }),
+          );
+          assert.equal(routineIntoOpenAiErr.code, "target_required");
+
+          // 6) Routine tier on OpenAI reviewer with Codex routine crosses out of native OpenAI:
+          //    tier-only must require an explicit target instead of silently switching to assigned OpenAI.
+          const routineOutOfOpenAiErr = yield* Effect.flip(
+            service.delegateTask(scope, {
+              role: "review",
+              tier: "routine",
+              task: "Routine on OpenAI reviewer.",
+              mode: "async",
+              clientRequestId: "local-routine-openai-out-of-openai",
+            }),
+          );
+          assert.equal(routineOutOfOpenAiErr.code, "target_required");
+
+          // 7) Routine tier on OpenAI planner with OpenAI-B routine crosses between native OpenAI accounts:
+          //    tier-only must require an explicit target instead of silently switching to OpenAI account A.
+          const routineCrossAccountErr = yield* Effect.flip(
+            service.delegateTask(scope, {
+              role: "planner",
+              tier: "routine",
+              task: "Routine on OpenAI planner.",
+              mode: "async",
+              clientRequestId: "local-routine-openai-cross-account",
+            }),
+          );
+          assert.equal(routineCrossAccountErr.code, "target_required");
+
+          // 7b) Same-account OpenAI fallback must not silently change models on non-routine model-only target.
+          const sameAccountModelOnlyFallbackErr = yield* Effect.flip(
+            service.delegateTask(scope, {
+              role: "research",
+              task: "Model-only same-account OpenAI fallback without explicit providerInstanceId.",
+              target: { model: "gpt-6.2-mini" },
+              mode: "async",
+              clientRequestId: "local-openai-same-account-fallback-blocked",
+            }),
+          );
+          assert.equal(sameAccountModelOnlyFallbackErr.code, "model_unavailable");
+          assert.equal(commands.length, 0);
+
+          // 8) Routine tier on OpenAI researcher with same-account OpenAI-A routine uses OpenAI-A / gpt-6.2-mini.
+          yield* service.delegateTask(scope, {
+            role: "research",
+            tier: "routine",
+            task: "Routine on same OpenAI account.",
+            mode: "async",
+            clientRequestId: "local-routine-openai-same-account",
+          });
+
+          // 8b) Deliberate explicit targets with routine tier succeed on either the routine OpenAI account or assigned Codex.
+          yield* service.delegateTask(scope, {
+            role: "implementation",
+            tier: "routine",
+            task: "Explicit OpenAI routine target.",
+            target: { providerInstanceId: openAiA, model: "gpt-6.2-sol" },
+            mode: "async",
+            clientRequestId: "local-routine-explicit-openai-a",
+          });
+          yield* service.delegateTask(scope, {
+            role: "implementation",
+            tier: "routine",
+            task: "Explicit Codex assigned target under routine tier.",
+            target: { providerInstanceId: codexInstanceId, model: "gpt-5.4-pro" },
+            mode: "async",
+            clientRequestId: "local-routine-explicit-codex",
+          });
+
+          // 9) Explicit target for fallback OpenAI account B succeeds deliberately.
+          yield* service.delegateTask(scope, {
+            role: "review",
+            task: "Explicit OpenAI account B.",
+            target: { providerInstanceId: openAiB, model: "gpt-6.2-mini" },
+            mode: "async",
+            clientRequestId: "local-explicit-openai-b",
+          });
+
+          assert.deepEqual(
+            commands.map((command) => command.modelSelection),
+            [
+              { instanceId: openAiA, model: "gpt-6.2-mini" },
+              { instanceId: openAiA, model: "gpt-6.2-sol" },
+              { instanceId: codexInstanceId, model: "gpt-5.4-pro" },
+              { instanceId: openAiB, model: "gpt-6.2-mini" },
+            ],
+          );
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+      }),
+  );
+
+  it.effect(
     "inherits configured role preset options across primary, routine, and fallback targets, preserves ACP/empty-descriptor options, merges partial overrides, and prevents cross-target bleed",
     () =>
       Effect.gen(function* () {
@@ -25327,6 +25651,153 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
     canRunCrossProviderChildTask: true,
     constraints: [],
   });
+
+  it.effect(
+    "isolates authoritative remote billing scope from local provider identities during remote role routine selection",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const openAiDriver = ProviderDriverKind.make("openai");
+          const codexDriver = ProviderDriverKind.make("codex");
+          const claudeDriver = ProviderDriverKind.make("claudeAgent");
+          const sharedId = ProviderInstanceId.make("work-ai");
+          const claudeId = ProviderInstanceId.make("claudeAgent");
+          const remoteProjectId = ProjectId.make("project:remote-scope-isolation");
+
+          // Case A: Local has work-ai as OpenAI, but remote authoritatively runs work-ai as Codex.
+          // Routine substitution work-ai -> claudeAgent on remote must succeed using remote scope only.
+          const remoteProvidersCodex: OrchestratorMcpCapabilitiesResult["providers"] = [
+            linkedProvider(sharedId, codexDriver, [{ id: "gpt-5.4" }]),
+            linkedProvider(claudeId, claudeDriver, [{ id: "claude-sonnet-4-6" }]),
+          ];
+          const fixtureA = yield* makePlanDelegationFixture(undefined, {
+            providers: [
+              readyCodexProvider(),
+              {
+                ...readyCodexProvider(),
+                instanceId: sharedId,
+                driver: openAiDriver,
+              },
+            ],
+            agentRoleAssignments: {
+              coder: { instanceId: sharedId, model: "gpt-5.4" },
+            },
+          });
+          yield* Ref.set(fixtureA.rolesRef, [
+            ...DEFAULT_AGENT_ROLES.filter((role) => role.id !== "coder"),
+            {
+              id: "coder",
+              label: "Coder",
+              prompt: "Coder role",
+              routineModelSelection: { instanceId: claudeId, model: "claude-sonnet-4-6" },
+            },
+          ]);
+          const harnessA = makeRemoteLaunchHarness(fixtureA, remoteProvidersCodex);
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            yield* service.delegateTask(fixtureA.planScope, {
+              role: "implementation",
+              tier: "routine",
+              task: "Routine remote work where remote work-ai is Codex.",
+              target: {
+                environmentId: linkedBriefTarget.environmentId,
+                projectId: remoteProjectId,
+              },
+              clientRequestId: "remote-scope-codex-routine",
+            });
+            const launches = harnessA.launchedCalls;
+            assert.equal(launches.at(-1)?.modelSelection?.instanceId, claudeId);
+          }).pipe(Effect.provide(harnessA.serviceLayer));
+
+          // Case B: Local has work-ai as Codex, but remote omits work-ai (unverified on remote).
+          // Remote routine substitution work-ai -> claudeAgent must NOT inherit local Codex metadata.
+          const remoteProvidersMissingShared: OrchestratorMcpCapabilitiesResult["providers"] = [
+            linkedProvider(codexInstanceId, codexDriver, [{ id: "gpt-5.4" }]),
+            linkedProvider(claudeId, claudeDriver, [{ id: "claude-sonnet-4-6" }]),
+          ];
+          const fixtureB = yield* makePlanDelegationFixture(undefined, {
+            providers: [
+              readyCodexProvider(),
+              {
+                ...readyCodexProvider(),
+                instanceId: sharedId,
+                driver: codexDriver,
+              },
+            ],
+            agentRoleAssignments: {
+              coder: { instanceId: sharedId, model: "gpt-5.4" },
+            },
+          });
+          yield* Ref.set(fixtureB.rolesRef, [
+            ...DEFAULT_AGENT_ROLES.filter((role) => role.id !== "coder"),
+            {
+              id: "coder",
+              label: "Coder",
+              prompt: "Coder role",
+              routineModelSelection: { instanceId: claudeId, model: "claude-sonnet-4-6" },
+            },
+          ]);
+          const harnessB = makeRemoteLaunchHarness(fixtureB, remoteProvidersMissingShared);
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const err = yield* Effect.flip(
+              service.delegateTask(fixtureB.planScope, {
+                role: "implementation",
+                tier: "routine",
+                task: "Routine remote work where work-ai is absent on remote.",
+                target: {
+                  environmentId: linkedBriefTarget.environmentId,
+                  projectId: remoteProjectId,
+                },
+                clientRequestId: "remote-scope-missing-shared",
+              }),
+            );
+            assert.equal(err.code, "target_required");
+            assert.equal(harnessB.launchedCalls.length, 0);
+          }).pipe(Effect.provide(harnessB.serviceLayer));
+
+          // Case C: Remote authoritatively runs work-ai as OpenAI with same-account routine allowed,
+          // while cross-billing remote routine requires an explicit providerInstanceId.
+          const remoteProvidersOpenAi: OrchestratorMcpCapabilitiesResult["providers"] = [
+            linkedProvider(sharedId, openAiDriver, [{ id: "gpt-6.2-sol" }, { id: "gpt-6.2-mini" }]),
+            linkedProvider(claudeId, claudeDriver, [{ id: "claude-sonnet-4-6" }]),
+          ];
+          const fixtureC = yield* makePlanDelegationFixture(undefined, {
+            providers: [readyCodexProvider()],
+            agentRoleAssignments: {
+              coder: { instanceId: sharedId, model: "gpt-6.2-sol" },
+            },
+          });
+          yield* Ref.set(fixtureC.rolesRef, [
+            ...DEFAULT_AGENT_ROLES.filter((role) => role.id !== "coder"),
+            {
+              id: "coder",
+              label: "Coder",
+              prompt: "Coder role",
+              routineModelSelection: { instanceId: sharedId, model: "gpt-6.2-mini" },
+            },
+          ]);
+          const harnessC = makeRemoteLaunchHarness(fixtureC, remoteProvidersOpenAi);
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            yield* service.delegateTask(fixtureC.planScope, {
+              role: "implementation",
+              tier: "routine",
+              task: "Same-account remote OpenAI routine.",
+              target: {
+                environmentId: linkedBriefTarget.environmentId,
+                projectId: remoteProjectId,
+              },
+              clientRequestId: "remote-scope-openai-same-account-routine",
+            });
+            assert.deepEqual(harnessC.launchedCalls.at(-1)?.modelSelection, {
+              instanceId: sharedId,
+              model: "gpt-6.2-mini",
+            });
+          }).pipe(Effect.provide(harnessC.serviceLayer));
+        }),
+      ),
+  );
 
   it.effect.each(["local", "linked"] as const)(
     "keeps a legacy Reviewer role and the custom review teammate's assignments separate on %s dispatch",

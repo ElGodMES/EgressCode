@@ -640,12 +640,14 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly checkpointScope: OrchestrationV2CheckpointScope;
   readonly providerThread: OrchestrationV2ProviderThread;
   readonly attempt: OrchestrationV2RunAttempt;
+  readonly getAttempt?: () => OrchestrationV2RunAttempt;
   readonly attemptId: RunAttemptId;
   /** Waits for a baseline started with `forkBaseline`; without it the run captures one itself. */
   readonly baseline?: Effect.Effect<void>;
   readonly providerTurnOrdinal: number;
   readonly nativeThreadHasTurns?: boolean;
   readonly resume?: boolean;
+  readonly allowPromptedResumeFallback?: boolean;
   readonly loadInheritedBackgroundTurnItems?: () => Effect.Effect<
     ReadonlyArray<InheritedBackgroundTurnItemRoute>,
     unknown
@@ -1134,6 +1136,7 @@ export const layer: Layer.Layer<
           Effect.map(Fiber.join),
         ),
       startRootRun: Effect.fn("RunExecutionService.startRootRun")(function* (input) {
+        const currentAttempt = () => input.getAttempt?.() ?? input.attempt;
         const rootTurnOrigin: ProviderUsageAnalytics.ProviderTurnOrigin = {
           createdBy: input.message.createdBy,
           creationSource: input.message.creationSource,
@@ -1203,7 +1206,7 @@ export const layer: Layer.Layer<
                 rootNode: input.rootNode,
                 checkpointScope: input.checkpointScope,
                 providerThread: input.providerThread,
-                attempt: input.attempt,
+                attempt: currentAttempt(),
                 terminal: makeFailedTerminalEvent(
                   makeProviderFailure({
                     cause: Cause.squash(cause),
@@ -1339,7 +1342,7 @@ export const layer: Layer.Layer<
               rootNode: input.rootNode,
               checkpointScope: input.checkpointScope,
               providerThread,
-              attempt: input.attempt,
+              attempt: currentAttempt(),
               rootProviderTurnStartedAt:
                 rootProviderTurn?.startedAt ?? abandonedProviderTurn?.startedAt ?? null,
               ...(input.shouldFinalizeRun === undefined
@@ -2193,7 +2196,7 @@ export const layer: Layer.Layer<
                     rootNode: input.rootNode,
                     checkpointScope: input.checkpointScope,
                     providerThread,
-                    attempt: input.attempt,
+                    attempt: currentAttempt(),
                     rootProviderTurnStartedAt:
                       rootProviderTurn?.startedAt ?? abandonedProviderTurn?.startedAt ?? null,
                     writeIfRunCurrent: {
@@ -2312,6 +2315,20 @@ export const layer: Layer.Layer<
           input.message.attachments.length === 0 &&
           input.message.text.trim().toLowerCase() === "/compact";
         const { message: _message, ...resumeInput } = turnInput;
+        let promptDeliveryOutcome: ProviderAdapter.ProviderPromptDeliveryOutcome | undefined;
+        const runDeliveryReceipt: ProviderAdapter.ProviderPromptDeliveryReceipt = {
+          claim: () => {
+            let settled = false;
+            return (outcome) =>
+              Effect.sync(() => {
+                if (settled) return;
+                settled = true;
+                promptDeliveryOutcome = outcome;
+              });
+          },
+        };
+        const isOrdinaryRootPrompt =
+          !compact && (input.resume !== true || input.allowPromptedResumeFallback === true);
         const startTurn =
           input.resume === true
             ? (input.session.resumeTurn?.({ ...resumeInput, messageId: input.message.messageId }) ??
@@ -2342,7 +2359,15 @@ export const layer: Layer.Layer<
                   }),
                 ))
               : input.session.startTurn(turnInput);
-        yield* Effect.andThen(shouldStart, startTurn).pipe(
+        yield* Effect.andThen(
+          shouldStart,
+          startTurn.pipe(
+            Effect.provideService(
+              ProviderAdapter.ProviderPromptDelivery,
+              isOrdinaryRootPrompt ? runDeliveryReceipt : undefined,
+            ),
+          ),
+        ).pipe(
           // Wait for acceptance so abandoned startup cannot leave a refresher
           // on the already-detached ingestion fiber.
           Effect.tap(() =>
@@ -2357,42 +2382,52 @@ export const layer: Layer.Layer<
               cause,
             }).pipe(
               Effect.andThen(Fiber.interrupt(providerEventFiber)),
-              Effect.andThen(Ref.get(latestProviderThread)),
-              Effect.flatMap((providerThread) =>
-                Ref.get(latestTurnItemOrdinal).pipe(
-                  Effect.flatMap((latestItemOrdinal) =>
-                    Ref.get(latestRootProviderTurn).pipe(
-                      Effect.flatMap((rootProviderTurn) =>
-                        Ref.get(openRunOwnedSubagents).pipe(
-                          Effect.flatMap((openSubagents) =>
-                            writeFinalRunEvents({
-                              run: input.run,
-                              rootNode: input.rootNode,
-                              checkpointScope: input.checkpointScope,
-                              providerThread,
-                              attempt: input.attempt,
-                              rootProviderTurnStartedAt: rootProviderTurn?.startedAt ?? null,
-                              writeIfRunCurrent: {
-                                activeAttemptId: input.attempt.id,
-                                expectedStatus: "running",
-                              },
-                              openRunOwnedSubagents: openSubagents,
-                              terminal: makeFailedTerminalEvent(
-                                makeProviderFailure({
-                                  cause: Cause.squash(cause),
-                                  class: Exit.isFailure(shouldStart) ? "unknown" : "provider_error",
-                                }),
-                                latestItemOrdinal + 1,
-                              ),
-                              failureItemPersisted: false,
-                              refreshAfterTurn,
-                            }),
-                          ),
-                        ),
-                      ),
+              Effect.andThen(
+                Effect.gen(function* () {
+                  const providerThread = yield* Ref.get(latestProviderThread);
+                  const latestItemOrdinal = yield* Ref.get(latestTurnItemOrdinal);
+                  const rootProviderTurn = yield* Ref.get(latestRootProviderTurn);
+                  const openSubagents = yield* Ref.get(openRunOwnedSubagents);
+                  const completedAt = yield* DateTime.now;
+                  const abandonedProviderTurn =
+                    promptDeliveryOutcome === "unsent" &&
+                    rootProviderTurn !== null &&
+                    rootProviderTurn.runAttemptId === input.attempt.id &&
+                    rootProviderTurn.providerThreadId === input.providerThread.id
+                      ? ProviderAdapter.markPromptUnsent({
+                          ...rootProviderTurn,
+                          status: isTerminalProviderTurnStatus(rootProviderTurn.status)
+                            ? rootProviderTurn.status
+                            : ("failed" as const),
+                          completedAt: rootProviderTurn.completedAt ?? completedAt,
+                        })
+                      : undefined;
+                  yield* writeFinalRunEvents({
+                    run: input.run,
+                    rootNode: input.rootNode,
+                    checkpointScope: input.checkpointScope,
+                    providerThread,
+                    attempt: currentAttempt(),
+                    rootProviderTurnStartedAt:
+                      rootProviderTurn?.startedAt ?? abandonedProviderTurn?.startedAt ?? null,
+                    writeIfRunCurrent: {
+                      activeAttemptId: input.attempt.id,
+                      expectedStatus: "running",
+                    },
+                    openRunOwnedSubagents: openSubagents,
+                    ...(abandonedProviderTurn === undefined ? {} : { abandonedProviderTurn }),
+                    completedAt,
+                    terminal: makeFailedTerminalEvent(
+                      makeProviderFailure({
+                        cause: Cause.squash(cause),
+                        class: Exit.isFailure(shouldStart) ? "unknown" : "provider_error",
+                      }),
+                      latestItemOrdinal + 1,
                     ),
-                  ),
-                ),
+                    failureItemPersisted: false,
+                    refreshAfterTurn,
+                  });
+                }),
               ),
               Effect.mapError(
                 (writeCause) =>

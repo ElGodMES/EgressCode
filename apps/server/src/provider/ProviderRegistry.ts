@@ -225,6 +225,12 @@ const shouldRetainMissingProviderModels = (provider: ServerProvider): boolean =>
     return true;
   }
 
+  if (provider.driver === ProviderDriverKind.make("openai")) {
+    // OpenAI API has no static unauthenticated model list; logout, failed verification,
+    // disablement, rotation, and empty priced catalogs must never retain stale models.
+    return false;
+  }
+
   const isAntigravity = provider.driver === ProviderDriverKind.make("antigravity");
   const isCodex = provider.driver === ProviderDriverKind.make("codex");
   const isOpenCode = provider.driver === ProviderDriverKind.make("opencode");

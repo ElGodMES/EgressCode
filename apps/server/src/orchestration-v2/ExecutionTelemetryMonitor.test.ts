@@ -31,6 +31,7 @@ import {
   ExecutionTelemetryMonitorLive,
   ExecutionTelemetryMonitorNoop,
   makeExecutionTelemetryMonitor,
+  makeNoopExecutionTelemetryMonitor,
   resolveExecutionBudgetLimits,
 } from "./ExecutionTelemetryMonitor.ts";
 import { makeRunOutcomeRecorder, recordAdaptiveTurnMetrics } from "./RunMetrics.ts";
@@ -504,6 +505,91 @@ describe("Usage Saver budget evaluation & preserveVerificationQuality invariant"
       const retained = yield* monitor.getSnapshot("scope:259");
       assert.strictEqual(retained.inputTokens, 100);
     }),
+  );
+
+  it.effect(
+    "observeAdaptiveCounters binds watermarks to monitor generation across eviction, reset, overlapping/delayed settlements, and noop",
+    () =>
+      Effect.gen(function* () {
+        const monitor = yield* makeExecutionTelemetryMonitor();
+        const scopeKey = "scope:watermark";
+
+        // Absent scope produces zero observation without polluting LRU.
+        const emptyObs = yield* monitor.observeAdaptiveCounters(scopeKey);
+        assert.strictEqual(emptyObs.generation, null);
+        assert.strictEqual(emptyObs.verificationFailDelta, 0);
+        assert.strictEqual(emptyObs.repeatedFileReadDelta, 0);
+
+        // Record (3, 2) and take two overlapping observations.
+        yield* monitor.recordFileRead({ scopeKey, path: "f.ts" });
+        for (let i = 0; i < 3; i += 1) {
+          yield* monitor.recordFileRead({ scopeKey, path: "f.ts" });
+        }
+        for (let i = 0; i < 2; i += 1) {
+          yield* monitor.recordVerification({ scopeKey, passed: false, kind: "test" });
+        }
+
+        const obs1 = yield* monitor.observeAdaptiveCounters(scopeKey);
+        assert.isNotNull(obs1.generation);
+        assert.strictEqual(obs1.repeatedFileReadDelta, 3);
+        assert.strictEqual(obs1.verificationFailDelta, 2);
+
+        // Another event arrives while obs1 is in flight -> obs2 captures (4, 3).
+        yield* monitor.recordFileRead({ scopeKey, path: "f.ts" });
+        yield* monitor.recordVerification({ scopeKey, passed: false, kind: "test" });
+        const obs2 = yield* monitor.observeAdaptiveCounters(scopeKey);
+        assert.strictEqual(obs2.generation, obs1.generation);
+        assert.strictEqual(obs2.repeatedFileReadDelta, 4);
+        assert.strictEqual(obs2.verificationFailDelta, 3);
+
+        // Out-of-order: obs2 acknowledges first -> obs1 pending deltas drop to (0, 0) and ack never regresses watermark.
+        assert.deepStrictEqual(yield* obs2.readPendingDeltas(), {
+          repeatedFileReadCount: 4,
+          verificationFailCount: 3,
+        });
+        yield* obs2.acknowledge();
+        yield* obs2.acknowledge(); // duplicate settlement is idempotent
+        assert.deepStrictEqual(yield* obs1.readPendingDeltas(), {
+          repeatedFileReadCount: 0,
+          verificationFailCount: 0,
+        });
+        yield* obs1.acknowledge();
+
+        const quietObs = yield* monitor.observeAdaptiveCounters(scopeKey);
+        assert.strictEqual(quietObs.repeatedFileReadDelta, 0);
+        assert.strictEqual(quietObs.verificationFailDelta, 0);
+
+        // Evict with 257 other scopes -> replacement generation starts at watermark 0 even for equal (4, 3).
+        for (let i = 0; i < 257; i += 1) {
+          yield* monitor.recordTokenUsage({ scopeKey: `evict:${i}`, inputTokens: 1 });
+        }
+        yield* monitor.recordFileRead({ scopeKey, path: "g.ts" });
+        for (let i = 0; i < 4; i += 1) {
+          yield* monitor.recordFileRead({ scopeKey, path: "g.ts" });
+        }
+        for (let i = 0; i < 3; i += 1) {
+          yield* monitor.recordVerification({ scopeKey, passed: false, kind: "test" });
+        }
+        // Old obs1 ack cannot affect replacement generation.
+        yield* obs1.acknowledge();
+        const afterEvictObs = yield* monitor.observeAdaptiveCounters(scopeKey);
+        assert.notStrictEqual(afterEvictObs.generation, obs1.generation);
+        assert.strictEqual(afterEvictObs.repeatedFileReadDelta, 4);
+        assert.strictEqual(afterEvictObs.verificationFailDelta, 3);
+        yield* afterEvictObs.acknowledge();
+
+        // Noop monitor returns zero-valued equivalent.
+        const noop = makeNoopExecutionTelemetryMonitor();
+        const noopObs = yield* noop.observeAdaptiveCounters(scopeKey);
+        assert.strictEqual(noopObs.generation, null);
+        assert.strictEqual(noopObs.repeatedFileReadDelta, 0);
+        assert.strictEqual(noopObs.verificationFailDelta, 0);
+        assert.deepStrictEqual(yield* noopObs.readPendingDeltas(), {
+          repeatedFileReadCount: 0,
+          verificationFailCount: 0,
+        });
+        yield* noopObs.acknowledge();
+      }),
   );
 });
 

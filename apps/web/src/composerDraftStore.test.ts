@@ -18,6 +18,7 @@ import {
 } from "@egresscode/client-runtime/environment";
 import { DEFAULT_UNIFIED_SETTINGS } from "@egresscode/contracts/settings";
 import {
+  DEFAULT_SERVER_SETTINGS,
   defaultInstanceIdForDriver,
   DEFAULT_MODEL,
   DEFAULT_MODEL_BY_PROVIDER,
@@ -37,6 +38,12 @@ import {
   type ServerProvider,
 } from "@egresscode/contracts";
 import { createModelSelection } from "@egresscode/shared/model";
+import {
+  createExplicitBillingAccountRequiredSelection,
+  EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID,
+  type ProviderBillingSourcesLookup,
+} from "@egresscode/shared/usageLimits";
+import { seedDraftModelSelection } from "./lib/seedDraftModelSelection";
 
 const CODEX_INSTANCE = ProviderInstanceId.make("codex");
 const CODEX_SECONDARY_INSTANCE = ProviderInstanceId.make("codex_secondary");
@@ -2138,7 +2145,10 @@ describe("composerDraftStore sticky composer settings", () => {
     const threadId = ThreadId.make("thread-sticky-active-provider");
     const threadRef = scopeThreadRef(TEST_ENVIRONMENT_ID, threadId);
 
-    store.setStickyModelSelection(modelSelection(CLAUDE_AGENT_DRIVER, "claude-opus-4-6"));
+    store.setStickyModelSelection(
+      modelSelection(CLAUDE_AGENT_DRIVER, "claude-opus-4-6"),
+      TEST_ENVIRONMENT_ID,
+    );
     store.applyStickyState(threadRef);
 
     expect(draftFor(threadId, TEST_ENVIRONMENT_ID)).toMatchObject({
@@ -2153,12 +2163,17 @@ describe("composerDraftStore sticky composer settings", () => {
     const store = useComposerDraftStore.getState();
     const draftId = DraftId.make("draft-stale-sticky-seed");
 
+    store.setProjectDraftThreadId(
+      scopeProjectRef(TEST_ENVIRONMENT_ID, ProjectId.make("project-stale-sticky")),
+      draftId,
+    );
     store.setModelSelection(
       draftId,
       modelSelection(CODEX_DRIVER, "stale-model", { reasoningEffort: "low" }),
     );
     store.setStickyModelSelection(
       modelSelection(CODEX_DRIVER, "sticky-model", { reasoningEffort: "xhigh" }),
+      TEST_ENVIRONMENT_ID,
     );
     store.applyStickyState(draftId);
 
@@ -2182,6 +2197,354 @@ describe("composerDraftStore sticky composer settings", () => {
 
     expect(draftByKey(draftId)).toBeUndefined();
   });
+
+  it("scopes sticky native OpenAI and named selections to their origin environment", () => {
+    const store = useComposerDraftStore.getState();
+    const envA = EnvironmentId.make("env-a");
+    const envB = EnvironmentId.make("env-b");
+    const projectId = ProjectId.make("project-sticky-env");
+    const draftA = DraftId.make("draft-env-a");
+    const draftB = DraftId.make("draft-env-b");
+    const workId = ProviderInstanceId.make("work");
+    const openAiSelection = createModelSelection(workId, "gpt-6-luna");
+
+    store.setProjectDraftThreadId(scopeProjectRef(envA, projectId), draftA);
+    store.setProjectDraftThreadId(scopeProjectRef(envB, projectId), draftB);
+
+    // Explicit environmentId binds a named OpenAI sticky pick to env-a; omitting it must NOT capture env-a via a hidden hint.
+    store.setModelSelection(draftA, openAiSelection, { explicit: true });
+    store.setStickyModelSelection(openAiSelection);
+    expect(useComposerDraftStore.getState().stickyActiveProviderEnvironmentId).toBeNull();
+    store.setStickyModelSelection(openAiSelection, envA);
+
+    // A new draft on env-a inherits the same-environment sticky selection.
+    const secondDraftA = DraftId.make("draft-env-a-2");
+    store.setProjectDraftThreadId(scopeProjectRef(envA, projectId), secondDraftA);
+    store.applyStickyState(secondDraftA);
+    expect(draftByKey(secondDraftA)?.activeProvider).toBe(workId);
+    expect(draftByKey(secondDraftA)?.modelSelectionByProvider[workId]).toEqual(openAiSelection);
+
+    // A draft on env-b must NOT inherit env-a's sticky selection even with identical instanceId/model.
+    store.applyStickyState(draftB);
+    expect(draftByKey(draftB)?.activeProvider ?? null).toBeNull();
+    expect(draftByKey(draftB)?.modelSelectionByProvider[workId]).toBeUndefined();
+
+    // Unscoped legacy sticky OpenAI selection without environment identity must also fail closed.
+    store.setStickyModelSelection(
+      createModelSelection(ProviderInstanceId.make("openai"), "gpt-6-luna"),
+      null,
+    );
+    store.applyStickyState(draftB);
+    expect(draftByKey(draftB)?.activeProvider ?? null).toBeNull();
+
+    // Explicit-billing placeholder is never stored in sticky state.
+    store.setStickyModelSelection(
+      createExplicitBillingAccountRequiredSelection("gpt-6-luna"),
+      envA,
+    );
+    expect(useComposerDraftStore.getState().stickyActiveProvider).not.toBe(
+      EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID,
+    );
+  });
+
+  it("stamps origin environment on sticky trait writes, restores environment fields on hydration, and scrubs cross-server retargets", async () => {
+    const store = useComposerDraftStore.getState();
+    const envA = EnvironmentId.make("env-retarget-a");
+    const envB = EnvironmentId.make("env-retarget-b");
+    const projectId = ProjectId.make("project-retarget");
+    const draftA = DraftId.make("draft-retarget-a");
+    const workId = ProviderInstanceId.make("work");
+    const codexSelection = modelSelection(CODEX_DRIVER, "gpt-5.4");
+    const workSelection = createModelSelection(workId, "gpt-6-luna");
+    const billingSourcesForEnvironment = (environmentId: EnvironmentId) =>
+      environmentId === envA
+        ? {
+            providers: [
+              { instanceId: CODEX_INSTANCE, driver: CODEX_DRIVER },
+              { instanceId: workId, driver: ProviderDriverKind.make("openai") },
+            ],
+          }
+        : {
+            providers: [
+              { instanceId: CODEX_INSTANCE, driver: ProviderDriverKind.make("openai") },
+              { instanceId: workId, driver: ProviderDriverKind.make("openai") },
+            ],
+          };
+
+    store.setProjectDraftThreadId(scopeProjectRef(envA, projectId), draftA);
+    store.setPrompt(draftA, "Keep my prompt");
+    store.setProviderModelOptions(
+      draftA,
+      ProviderDriverKind.make("openai"),
+      [{ id: "reasoningEffort", value: "high" }],
+      { instanceId: workId, model: "gpt-6-luna", persistSticky: true },
+    );
+    expect(useComposerDraftStore.getState().stickyModelSelectionEnvironmentByProvider[workId]).toBe(
+      envA,
+    );
+    expect(useComposerDraftStore.getState().stickyActiveProviderEnvironmentId).toBe(envA);
+
+    // Persisting and rehydrating restores both sticky environment fields.
+    vi.useFakeTimers();
+    try {
+      store.setProviderModelOptions(
+        draftA,
+        ProviderDriverKind.make("openai"),
+        [{ id: "reasoningEffort", value: "medium" }],
+        { instanceId: workId, model: "gpt-6-luna", persistSticky: true },
+      );
+      await vi.advanceTimersByTimeAsync(350);
+    } finally {
+      vi.useRealTimers();
+    }
+    await useComposerDraftStore.persist.rehydrate();
+    expect(useComposerDraftStore.getState().stickyModelSelectionEnvironmentByProvider[workId]).toBe(
+      envA,
+    );
+    expect(useComposerDraftStore.getState().stickyActiveProviderEnvironmentId).toBe(envA);
+
+    // Cross-server retarget via setDraftThreadContext preserves prompt, discards incompatible cached entries,
+    // and replaces billed selection with explicit-choice placeholder.
+    store.setModelSelection(draftA, codexSelection);
+    store.setModelSelection(draftA, workSelection, { explicit: true });
+    store.setDraftThreadContext(draftA, {
+      projectRef: scopeProjectRef(envB, projectId),
+      billingSourcesForEnvironment,
+    });
+    const movedViaContext = draftByKey(draftA);
+    expect(movedViaContext?.prompt).toBe("Keep my prompt");
+    expect(movedViaContext?.activeProvider).toBe(EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID);
+    expect(movedViaContext?.modelSelectionExplicit).toBe(true);
+    expect(movedViaContext?.modelSelectionByProvider[workId]).toBeUndefined();
+    expect(movedViaContext?.modelSelectionByProvider[CODEX_INSTANCE]).toBeUndefined();
+
+    // Cross-server retarget via setLogicalProjectDraftThreadId also scrubs remapped codex->openai.
+    const draftLogical = DraftId.make("draft-retarget-logical");
+    store.setLogicalProjectDraftThreadId(
+      "logical:retarget",
+      scopeProjectRef(envA, projectId),
+      draftLogical,
+    );
+    store.setPrompt(draftLogical, "Keep logical prompt");
+    store.setModelSelection(draftLogical, codexSelection, { explicit: true });
+    store.setLogicalProjectDraftThreadId(
+      "logical:retarget",
+      scopeProjectRef(envB, projectId),
+      draftLogical,
+      { billingSourcesForEnvironment },
+    );
+    const movedViaLogical = draftByKey(draftLogical);
+    expect(movedViaLogical?.prompt).toBe("Keep logical prompt");
+    expect(movedViaLogical?.activeProvider).toBe(EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID);
+    expect(movedViaLogical?.modelSelectionExplicit).toBe(true);
+  });
+
+  it.each(["setLogicalProjectDraftThreadId", "setDraftThreadContext"] as const)(
+    "retains unresolved explicit choices and blocks reseed on %s across remapped, absent, and sparse lookups while preserving verified non-native and same-server moves",
+    (setter) => {
+      const store = useComposerDraftStore.getState();
+      const envSource = EnvironmentId.make(`env-src-${setter}`);
+      const envDest = EnvironmentId.make(`env-dst-${setter}`);
+      const projectSource = ProjectId.make("project-src");
+      const projectSameServer = ProjectId.make("project-same-server");
+      const projectDest = ProjectId.make("project-dst");
+      const sourceRef = scopeProjectRef(envSource, projectSource);
+      const sameServerRef = scopeProjectRef(envSource, projectSameServer);
+      const destRef = scopeProjectRef(envDest, projectDest);
+      const openAiDriver = ProviderDriverKind.make("openai");
+      const codexSelection = modelSelection(CODEX_DRIVER, "gpt-5.4");
+      const destDefaultSelection = modelSelection(CLAUDE_AGENT_DRIVER, "claude-sonnet-4-6");
+      const destSettings = {
+        ...DEFAULT_SERVER_SETTINGS,
+        defaultModelSelection: destDefaultSelection,
+      };
+      // Seed destination sticky so any cleared explicit flag would be replaced by sticky or default.
+      store.setStickyModelSelection(destDefaultSelection, envDest);
+
+      const moveDraft = (
+        draftId: DraftId,
+        targetRef: ReturnType<typeof scopeProjectRef>,
+        billingSourcesForEnvironment?: ProviderBillingSourcesLookup,
+      ) => {
+        if (setter === "setLogicalProjectDraftThreadId") {
+          store.setLogicalProjectDraftThreadId(
+            `logical:${draftId}:${targetRef.environmentId}:${targetRef.projectId}`,
+            targetRef,
+            draftId,
+            billingSourcesForEnvironment ? { billingSourcesForEnvironment } : undefined,
+          );
+        } else {
+          store.setDraftThreadContext(draftId, {
+            projectRef: targetRef,
+            ...(billingSourcesForEnvironment ? { billingSourcesForEnvironment } : {}),
+          });
+        }
+      };
+
+      const sourceRemappedLookup: ProviderBillingSourcesLookup = (environmentId) =>
+        environmentId === envSource
+          ? { providers: [{ instanceId: CODEX_INSTANCE, driver: openAiDriver }] }
+          : {
+              providers: [
+                { instanceId: CODEX_INSTANCE, driver: CODEX_DRIVER },
+                { instanceId: CLAUDE_AGENT_INSTANCE, driver: CLAUDE_AGENT_DRIVER },
+              ],
+              settings: destSettings,
+            };
+
+      // 1. Real source remapped codex -> openai with same built-in ID codex on destination.
+      const remappedDraftId = DraftId.make(`draft-remapped-${setter}`);
+      store.setProjectDraftThreadId(sourceRef, remappedDraftId);
+      store.setPrompt(remappedDraftId, "Keep remapped OpenAI prompt");
+      store.setModelSelection(remappedDraftId, codexSelection, { explicit: true });
+      moveDraft(remappedDraftId, destRef, sourceRemappedLookup);
+      seedDraftModelSelection(remappedDraftId, destRef, {
+        billingSourcesForEnvironment: sourceRemappedLookup,
+      });
+      expect(draftByKey(remappedDraftId)).toMatchObject({
+        prompt: "Keep remapped OpenAI prompt",
+        activeProvider: EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID,
+        modelSelectionExplicit: true,
+        modelSelectionByProvider: {
+          [EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID]:
+            createExplicitBillingAccountRequiredSelection("gpt-5.4"),
+        },
+      });
+
+      // 2. Absent lookup on retarget must not drop explicit intent via built-in ID guess or allow reseed.
+      const absentLookupDraftId = DraftId.make(`draft-absent-lookup-${setter}`);
+      store.setProjectDraftThreadId(sourceRef, absentLookupDraftId);
+      store.setPrompt(absentLookupDraftId, "Keep prompt when lookup omitted");
+      store.setModelSelection(absentLookupDraftId, codexSelection, { explicit: true });
+      moveDraft(absentLookupDraftId, destRef, undefined);
+      seedDraftModelSelection(absentLookupDraftId, destRef, {
+        billingSourcesForEnvironment: sourceRemappedLookup,
+      });
+      expect(draftByKey(absentLookupDraftId)).toMatchObject({
+        prompt: "Keep prompt when lookup omitted",
+        activeProvider: EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID,
+        modelSelectionExplicit: true,
+        modelSelectionByProvider: {
+          [EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID]:
+            createExplicitBillingAccountRequiredSelection("gpt-5.4"),
+        },
+      });
+
+      // 3. Sparse metadata (missing source, sparse destination, or partial settings) must stay blocked and never crash seed.
+      const sparseSourceLookup: ProviderBillingSourcesLookup = (environmentId) =>
+        environmentId === envSource
+          ? {}
+          : {
+              providers: [{ instanceId: CODEX_INSTANCE, driver: CODEX_DRIVER }],
+              settings: {
+                providerInstances: {
+                  [CODEX_INSTANCE]: { driver: CODEX_DRIVER, enabled: true, config: {} },
+                },
+              },
+            };
+      const sparseDraftId = DraftId.make(`draft-sparse-lookup-${setter}`);
+      store.setProjectDraftThreadId(sourceRef, sparseDraftId);
+      store.setPrompt(sparseDraftId, "Keep prompt when metadata sparse");
+      store.setModelSelection(sparseDraftId, codexSelection, { explicit: true });
+      moveDraft(sparseDraftId, destRef, sparseSourceLookup);
+      seedDraftModelSelection(sparseDraftId, destRef, {
+        billingSourcesForEnvironment: sparseSourceLookup,
+      });
+      expect(draftByKey(sparseDraftId)).toMatchObject({
+        prompt: "Keep prompt when metadata sparse",
+        activeProvider: EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID,
+        modelSelectionExplicit: true,
+        modelSelectionByProvider: {
+          [EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID]:
+            createExplicitBillingAccountRequiredSelection("gpt-5.4"),
+        },
+      });
+
+      const sparseDestLookup: ProviderBillingSourcesLookup = (environmentId) =>
+        environmentId === envSource
+          ? { providers: [{ instanceId: CODEX_INSTANCE, driver: CODEX_DRIVER }] }
+          : undefined;
+      const sparseDestDraftId = DraftId.make(`draft-sparse-dest-${setter}`);
+      store.setProjectDraftThreadId(sourceRef, sparseDestDraftId);
+      store.setPrompt(sparseDestDraftId, "Keep prompt when destination sparse");
+      store.setModelSelection(sparseDestDraftId, codexSelection, { explicit: true });
+      moveDraft(sparseDestDraftId, destRef, sparseDestLookup);
+      seedDraftModelSelection(sparseDestDraftId, destRef, {
+        billingSourcesForEnvironment: sourceRemappedLookup,
+      });
+      expect(draftByKey(sparseDestDraftId)).toMatchObject({
+        prompt: "Keep prompt when destination sparse",
+        activeProvider: EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID,
+        modelSelectionExplicit: true,
+        modelSelectionByProvider: {
+          [EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID]:
+            createExplicitBillingAccountRequiredSelection("gpt-5.4"),
+        },
+      });
+
+      const partialSettingsDraftId = DraftId.make(`draft-partial-settings-${setter}`);
+      store.setProjectDraftThreadId(sourceRef, partialSettingsDraftId);
+      expect(() =>
+        seedDraftModelSelection(partialSettingsDraftId, destRef, {
+          billingSourcesForEnvironment: sparseSourceLookup,
+        }),
+      ).not.toThrow();
+
+      // 4. Verified non-native control: explicit pick survives; non-explicit seed accepts destination default.
+      const verifiedNonNativeLookup: ProviderBillingSourcesLookup = (environmentId) => ({
+        providers: [
+          { instanceId: CODEX_INSTANCE, driver: CODEX_DRIVER },
+          { instanceId: CLAUDE_AGENT_INSTANCE, driver: CLAUDE_AGENT_DRIVER },
+        ],
+        ...(environmentId === envDest ? { settings: destSettings } : {}),
+      });
+      const verifiedExplicitDraftId = DraftId.make(`draft-verified-explicit-${setter}`);
+      store.setProjectDraftThreadId(sourceRef, verifiedExplicitDraftId);
+      store.setPrompt(verifiedExplicitDraftId, "Keep verified Codex pick");
+      store.setModelSelection(verifiedExplicitDraftId, codexSelection, { explicit: true });
+      moveDraft(verifiedExplicitDraftId, destRef, verifiedNonNativeLookup);
+      seedDraftModelSelection(verifiedExplicitDraftId, destRef, {
+        billingSourcesForEnvironment: verifiedNonNativeLookup,
+      });
+      expect(draftByKey(verifiedExplicitDraftId)).toMatchObject({
+        prompt: "Keep verified Codex pick",
+        activeProvider: CODEX_INSTANCE,
+        modelSelectionExplicit: true,
+        modelSelectionByProvider: { [CODEX_INSTANCE]: codexSelection },
+      });
+
+      const verifiedSeededDraftId = DraftId.make(`draft-verified-seeded-${setter}`);
+      store.setProjectDraftThreadId(sourceRef, verifiedSeededDraftId);
+      store.setPrompt(verifiedSeededDraftId, "Seeded draft takes destination default");
+      store.setModelSelection(verifiedSeededDraftId, codexSelection);
+      moveDraft(verifiedSeededDraftId, destRef, verifiedNonNativeLookup);
+      seedDraftModelSelection(verifiedSeededDraftId, destRef, {
+        billingSourcesForEnvironment: verifiedNonNativeLookup,
+      });
+      expect(draftByKey(verifiedSeededDraftId)).toMatchObject({
+        prompt: "Seeded draft takes destination default",
+        activeProvider: CLAUDE_AGENT_INSTANCE,
+        modelSelectionByProvider: { [CLAUDE_AGENT_INSTANCE]: destDefaultSelection },
+      });
+      expect(draftByKey(verifiedSeededDraftId)?.modelSelectionExplicit).toBeUndefined();
+
+      // 5. Same-server move preserves an explicit remapped OpenAI selection without placeholder or reseed.
+      const sameServerDraftId = DraftId.make(`draft-same-server-${setter}`);
+      store.setProjectDraftThreadId(sourceRef, sameServerDraftId);
+      store.setPrompt(sameServerDraftId, "Keep same-server OpenAI pick");
+      store.setModelSelection(sameServerDraftId, codexSelection, { explicit: true });
+      moveDraft(sameServerDraftId, sameServerRef, sourceRemappedLookup);
+      seedDraftModelSelection(sameServerDraftId, sameServerRef, {
+        billingSourcesForEnvironment: sourceRemappedLookup,
+      });
+      expect(draftByKey(sameServerDraftId)).toMatchObject({
+        prompt: "Keep same-server OpenAI pick",
+        activeProvider: CODEX_INSTANCE,
+        modelSelectionExplicit: true,
+        modelSelectionByProvider: { [CODEX_INSTANCE]: codexSelection },
+      });
+    },
+  );
 });
 
 describe("composerDraftStore model seed migration", () => {

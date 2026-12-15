@@ -5,6 +5,7 @@ import {
   type ModelSelection,
 } from "@egresscode/contracts";
 import { compileResolvedKeybindingsConfig } from "@egresscode/shared/keybindings";
+import { EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID } from "@egresscode/shared/usageLimits";
 import { useState } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -342,4 +343,45 @@ it("keeps the touch keyboard down while choosing a provider", async () => {
   await page.getByRole("button", { name: /^Claude/ }).click();
   await expect.element(page.getByRole("option", { name: /Claude model/ })).toBeVisible();
   await expect.element(search).not.toHaveFocus();
+});
+
+it("opens on a usable provider tab when activeInstanceId is the explicit-billing placeholder and displays the unavailable choice", async () => {
+  const workOpenAi = ProviderInstanceId.make("work-openai");
+  const entries = deriveProviderInstanceEntries([
+    {
+      instanceId: workOpenAi,
+      driver: ProviderDriverKind.make("openai"),
+      displayName: "Work OpenAI",
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready" as const,
+      auth: { status: "authenticated" as const },
+      checkedAt: "2026-01-01T00:00:00.000Z",
+      models: [{ slug: "gpt-6-luna", name: "GPT-6 Luna", isCustom: false, capabilities: {} }],
+      slashCommands: [],
+      skills: [],
+    },
+  ]);
+  const onSelect = vi.fn();
+
+  await using screen = await render(
+    <ProviderModelPicker
+      environmentId={null}
+      activeInstanceId={EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID}
+      model="gpt-5.4"
+      lockedProvider={null}
+      instanceEntries={entries}
+      modelOptionsByInstance={new Map(entries.map((entry) => [entry.instanceId, entry.models]))}
+      triggerLabel="Choose an account and model"
+      onInstanceModelChange={onSelect}
+    />,
+  );
+  await screen.getByRole("button", { name: "Choose an account and model" }).click();
+  await expect.element(page.getByText("OpenAI · gpt-5.4 (Unavailable)")).toBeVisible();
+  await expect.element(page.getByRole("option", { name: /GPT-6 Luna/ })).toBeVisible();
+  expect(onSelect).not.toHaveBeenCalled();
+
+  await page.getByRole("option", { name: /GPT-6 Luna/ }).click();
+  expect(onSelect).toHaveBeenCalledWith(workOpenAi, "gpt-6-luna");
 });

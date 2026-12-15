@@ -3260,4 +3260,254 @@ describe("delegatedRootContext", () => {
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "solo mode suppresses prompt role inference and Team extras, reuses parsed docs across cold sessions, refreshes on mtime/overlay changes, and honors tighter maxBytes",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const baseFs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-solo-root-cache-" }),
+            ),
+          );
+          const root = yield* baseFs.makeTempDirectoryScoped({ prefix: "ec-solo-root-ws-" });
+          const fallbackRoot = yield* baseFs.makeTempDirectoryScoped({
+            prefix: "ec-solo-fallback-ws-",
+          });
+          const projectId = ProjectId.make("project-solo-cache-loader");
+          const binding = { root, projectId };
+
+          yield* baseFs.makeDirectory(path.join(root, ".agents", "skills", "auth-check"), {
+            recursive: true,
+          });
+          yield* baseFs.makeDirectory(path.join(root, ".agents", "skills", "sql-check"), {
+            recursive: true,
+          });
+          yield* baseFs.writeFileString(
+            path.join(root, "AGENTS.md"),
+            [
+              "# Workspace Rules",
+              "Always run scoped tests before handoff.",
+              "Keep auth token validation strict.",
+            ].join("\n"),
+          );
+          yield* baseFs.writeFileString(
+            path.join(root, ".agents", "skills", "auth-check", "SKILL.md"),
+            [
+              "---",
+              "name: auth-check",
+              "description: Validate session tokens and auth headers.",
+              "---",
+              "Check auth middleware token parsing in apps/server/src/auth.ts.",
+            ].join("\n"),
+          );
+          yield* baseFs.writeFileString(
+            path.join(root, ".agents", "skills", "sql-check", "SKILL.md"),
+            [
+              "---",
+              "name: sql-check",
+              "description: Inspect SQLite query bindings and indexes.",
+              "---",
+              "Check parameterized queries in apps/server/src/persistence/Sqlite.ts.",
+            ].join("\n"),
+          );
+          yield* baseFs.writeFileString(
+            path.join(root, ".agents", "lessons.md"),
+            [
+              "## 2026-04-01",
+              "- [aaaa1111] Reviewer-only audit check for auth diffs.",
+              '  <!-- ec_lesson: {"roles":["reviewer"]} -->',
+              "- [bbbb2222] Coder-only build tip for sqlite migrations.",
+              '  <!-- ec_lesson: {"roles":["coder"]} -->',
+              "- [cccc3333] General workspace lesson for auth middleware validation.",
+              "- [dddd4444] General workspace lesson for SQLite index tuning.",
+            ].join("\n"),
+          );
+          yield* baseFs.writeFileString(
+            path.join(fallbackRoot, "AGENTS.md"),
+            "# Fallback Root\nMust never leak into solo context.\n",
+          );
+
+          const readCounts = new Map<string, number>();
+          const countingFs = FileSystem.makeNoop({
+            ...baseFs,
+            readFileString: (filePath, encoding) => {
+              const key = path.resolve(filePath);
+              readCounts.set(key, (readCounts.get(key) ?? 0) + 1);
+              return baseFs.readFileString(filePath, encoding);
+            },
+          });
+          const projectStoreLayer = Layer.mock(ProjectStore.ProjectStoreV2)({
+            list: () =>
+              Effect.succeed([
+                {
+                  projectId,
+                  workspaceRoot: root,
+                } as ProjectStore.ProjectRow,
+              ]),
+          });
+          const testLayer = Layer.mergeAll(
+            NodeServices.layer,
+            Layer.succeed(FileSystem.FileSystem, countingFs),
+            configLayer,
+            projectStoreLayer,
+          );
+
+          const loader = createDelegatedRootContextLoader();
+          const roleLookingPrompt =
+            "Act as the review sub-agent for this task.\n\nInspect apps/server/src/auth.ts token handling.";
+
+          const delegatedInferred = yield* loadPreinjectedRootContextWithSelection(loader, {
+            root,
+            lessonRootBinding: binding,
+            task: roleLookingPrompt,
+          }).pipe(Effect.provide(testLayer));
+          expect(delegatedInferred.preinjectedLessons?.role).toBe("reviewer");
+
+          const agentsFile = path.resolve(path.join(root, "AGENTS.md"));
+          const authSkillFile = path.resolve(
+            path.join(root, ".agents", "skills", "auth-check", "SKILL.md"),
+          );
+          const lessonsFile = path.resolve(path.join(root, ".agents", "lessons.md"));
+          readCounts.clear();
+
+          // Cold solo session with warm parsed docs: suppresses role inference & Team extras, 0 doc re-reads
+          const soloResult = yield* loadPreinjectedRootContextWithSelection(loader, {
+            root,
+            fallbackRoot,
+            projectId,
+            lessonRootBinding: binding,
+            task: roleLookingPrompt,
+            role: "orchestrator",
+            delegatedRole: "reviewer",
+            solo: true,
+          }).pipe(Effect.provide(testLayer));
+
+          expect(soloResult.text).toBeDefined();
+          expect(soloResult.text).toContain("Always run scoped tests before handoff.");
+          expect(soloResult.text).toContain(
+            "General workspace lesson for auth middleware validation.",
+          );
+          expect(soloResult.text).not.toContain("Must never leak into solo context.");
+          expect(soloResult.text).not.toContain("### Native -> eccode Tool Map");
+          expect(soloResult.text).not.toContain("### eccode Tool Signatures");
+          expect(soloResult.preinjectedLessons).toBeDefined();
+          expect(soloResult.preinjectedLessons?.role).toBeUndefined();
+          expect(readCounts.get(agentsFile) ?? 0).toBe(0);
+          expect(readCounts.get(authSkillFile) ?? 0).toBe(0);
+          expect(readCounts.get(lessonsFile) ?? 0).toBe(0);
+
+          // Cold output matches a neutral non-role workspace-only selection for the same non-role task
+          const neutralTask = "Inspect apps/server/src/auth.ts token handling.";
+          const neutralBase = yield* loadPreinjectedRootContextWithSelection(loader, {
+            root,
+            lessonRootBinding: binding,
+            task: neutralTask,
+          }).pipe(Effect.provide(testLayer));
+          const neutralSolo = yield* loadPreinjectedRootContextWithSelection(loader, {
+            root,
+            lessonRootBinding: binding,
+            task: neutralTask,
+            solo: true,
+          }).pipe(Effect.provide(testLayer));
+          expect(neutralSolo.text).toBe(neutralBase.text);
+          expect(neutralSolo.preinjectedLessons).toEqual(neutralBase.preinjectedLessons);
+
+          // Different task reranks cached skills/lessons without re-reading unchanged docs
+          const sqlSolo = yield* loadPreinjectedRootContextWithSelection(loader, {
+            root,
+            lessonRootBinding: binding,
+            task: "Use sql-check to optimize SQLite query indexes in apps/server/src/persistence/Sqlite.ts",
+            solo: true,
+          }).pipe(Effect.provide(testLayer));
+          expect(sqlSolo.text).toContain("Skill Excerpt: sql-check");
+          expect(sqlSolo.text!.indexOf("[dddd4444]")).toBeLessThan(
+            sqlSolo.text!.indexOf("[cccc3333]"),
+          );
+          expect(sqlSolo.text).not.toBe(neutralSolo.text);
+          expect(readCounts.get(agentsFile) ?? 0).toBe(0);
+          expect(readCounts.get(authSkillFile) ?? 0).toBe(0);
+
+          // Modifying AGENTS.md and overlay refreshes cached docs & lesson signature
+          yield* baseFs.writeFileString(
+            path.join(root, "AGENTS.md"),
+            "# Workspace Rules v2\nUpdated guidance after edit.\n",
+          );
+          const { stateDir } = yield* ServerConfig.ServerConfig.pipe(Effect.provide(configLayer));
+          const overlayPath = yield* resolveRegisteredProjectLessonPath(
+            root,
+            stateDir,
+            projectId,
+          ).pipe(Effect.provide(testLayer));
+          expect(overlayPath).toBeDefined();
+          yield* baseFs.makeDirectory(path.dirname(overlayPath!), { recursive: true });
+          yield* baseFs.writeFileString(
+            overlayPath!,
+            "## 2026-04-02\n- [eeee5555] Fresh overlay lesson for SQLite locks.\n",
+          );
+          const refreshedSolo = yield* loadPreinjectedRootContextWithSelection(loader, {
+            root,
+            lessonRootBinding: binding,
+            task: "Fix SQLite lock contention",
+            solo: true,
+          }).pipe(Effect.provide(testLayer));
+          expect(refreshedSolo.text).toContain("Updated guidance after edit.");
+          expect(refreshedSolo.text).toContain("Fresh overlay lesson for SQLite locks.");
+          expect(refreshedSolo.preinjectedLessons?.signature).not.toBe(
+            neutralSolo.preinjectedLessons?.signature,
+          );
+          expect(readCounts.get(agentsFile) ?? 0).toBe(1);
+
+          // Tighter maxBytes ceiling is honored; complete top-ranked subset keeps truncated metadata,
+          // while an overly tight cap omits incomplete lesson metadata or returns empty context.
+          const tightCap = 420;
+          const tightSolo = yield* loadPreinjectedRootContextWithSelection(loader, {
+            root,
+            lessonRootBinding: binding,
+            task: "Fix SQLite lock contention",
+            solo: true,
+            maxBytes: tightCap,
+          }).pipe(Effect.provide(testLayer));
+          expect(tightSolo.text).toBeDefined();
+          expect(utf8ByteLength(tightSolo.text!)).toBeLessThanOrEqual(tightCap);
+          expect(tightSolo.preinjectedLessons?.truncated).toBe(true);
+          expect(tightSolo.text).toContain(tightSolo.preinjectedLessons!.block);
+
+          const veryTightCap = 230;
+          const veryTightSolo = yield* loadPreinjectedRootContextWithSelection(loader, {
+            root,
+            lessonRootBinding: binding,
+            task: "Fix SQLite lock contention",
+            solo: true,
+            maxBytes: veryTightCap,
+          }).pipe(Effect.provide(testLayer));
+          expect(veryTightSolo.text).toBeDefined();
+          expect(utf8ByteLength(veryTightSolo.text!)).toBeLessThanOrEqual(veryTightCap);
+          expect(veryTightSolo.preinjectedLessons).toBeUndefined();
+
+          const tinySolo = yield* loadPreinjectedRootContextWithSelection(loader, {
+            root,
+            lessonRootBinding: binding,
+            task: "Fix SQLite lock contention",
+            solo: true,
+            maxBytes: 120,
+          }).pipe(Effect.provide(testLayer));
+          expect(tinySolo).toEqual({ text: undefined, selectedSimMemory: [] });
+
+          // Unbound solo load never authorizes via raw projectId alone
+          const unboundSolo = yield* loadPreinjectedRootContextWithSelection(loader, {
+            root,
+            projectId,
+            task: "Fix SQLite lock contention",
+            solo: true,
+          }).pipe(Effect.provide(testLayer));
+          expect(unboundSolo.text).toContain("Updated guidance after edit.");
+          expect(unboundSolo.text).not.toContain("Fresh overlay lesson for SQLite locks.");
+          expect(unboundSolo.preinjectedLessons).toBeUndefined();
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
 });
