@@ -2064,7 +2064,7 @@ const OPENAI_DEFAULT_MONTHLY_SPEND_LIMIT_MICRO_USD = 0 as const;
 const OPENAI_DEFAULT_BILLING_PERIOD_ANCHOR_DAY = 1 as const;
 export const OPENAI_MIN_CONCURRENT_REQUESTS = 1 as const;
 export const OPENAI_MAX_CONCURRENT_REQUESTS = 32 as const;
-const OPENAI_DEFAULT_MAX_CONCURRENT_REQUESTS = 2 as const;
+const OPENAI_DEFAULT_MAX_CONCURRENT_REQUESTS = 1 as const;
 export const OPENAI_MIN_MAX_OUTPUT_TOKENS = 16 as const;
 export const OPENAI_MAX_MAX_OUTPUT_TOKENS = 128_000 as const;
 const OPENAI_DEFAULT_MAX_OUTPUT_TOKENS = 4_096 as const;
@@ -2091,8 +2091,23 @@ export const OpenAIMaxOutputTokens = Schema.Int.check(
   }),
 );
 
+export const OpenAIPromotionalGrant = Schema.Struct({
+  organizationId: Schema.String.check(Schema.isPattern(/^org-[A-Za-z0-9_-]{1,128}$/)),
+  balanceMicroUsd: OpenAIMonthlySpendLimitMicroUsd,
+  asOfMs: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 8_640_000_000_000_000 })),
+  expiresAtMs: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 8_640_000_000_000_000 })),
+  noPaidBilling: Schema.Boolean,
+});
+export type OpenAIPromotionalGrant = typeof OpenAIPromotionalGrant.Type;
+
+const grantPolicy = {
+  promotionalOnly: Schema.optionalKey(Schema.Boolean),
+  promotionalGrant: Schema.optionalKey(Schema.NullOr(OpenAIPromotionalGrant)),
+};
+
 /** Application-wide local spend and concurrency policy for direct native OpenAI API requests. */
 export const OpenAIApiBudgetSettings = Schema.Struct({
+  ...grantPolicy,
   /** Integer micro-USD (1 USD = 1,000,000). Default 0 blocks generation until explicitly configured. */
   monthlySpendLimitMicroUsd: OpenAIMonthlySpendLimitMicroUsd.pipe(
     Schema.withDecodingDefault(Effect.succeed(OPENAI_DEFAULT_MONTHLY_SPEND_LIMIT_MICRO_USD)),
@@ -2115,6 +2130,7 @@ export const DEFAULT_OPENAI_API_BUDGET_SETTINGS: OpenAIApiBudgetSettings = Schem
 )({});
 
 export const OpenAIApiBudgetSettingsPatch = Schema.Struct({
+  ...grantPolicy,
   monthlySpendLimitMicroUsd: Schema.optionalKey(OpenAIMonthlySpendLimitMicroUsd),
   billingPeriodAnchorDay: Schema.optionalKey(OpenAIBillingPeriodAnchorDay),
   maxConcurrentRequests: Schema.optionalKey(OpenAIMaxConcurrentRequests),

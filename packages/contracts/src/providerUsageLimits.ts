@@ -44,8 +44,32 @@ export const ServerProviderResetCredits = Schema.Struct({
 });
 export type ServerProviderResetCredits = typeof ServerProviderResetCredits.Type;
 
+export const OpenAIGrantSnapshot = Schema.Struct({
+  source: Schema.Literals(["manual", "feed"]),
+  status: Schema.Literals(["missing", "unavailable", "stale", "expired", "active", "exhausted"]),
+  organizationId: Schema.String,
+  asOfMs: NonNegativeInt,
+  expiresAtMs: NonNegativeInt,
+  remainingMicroUsd: NonNegativeInt,
+  noPaidBilling: Schema.Boolean,
+  promotionalOnly: Schema.Boolean,
+});
+export type OpenAIGrantSnapshot = typeof OpenAIGrantSnapshot.Type;
+
+export const OpenAISharedBudgetSnapshot = Schema.Struct({
+  role: Schema.Literals(["member", "coordinator"]),
+  available: Schema.Boolean,
+  monthlySpendLimitMicroUsd: NonNegativeInt,
+  totalCommittedMicroUsd: NonNegativeInt,
+  remainingMicroUsd: NonNegativeInt,
+  grant: Schema.optionalKey(OpenAIGrantSnapshot),
+});
+export type OpenAISharedBudgetSnapshot = typeof OpenAISharedBudgetSnapshot.Type;
+
 /** Sanitized local spend and concurrency snapshot for native pay-per-use API providers. */
 export const ServerProviderLocalBudgetSnapshot = Schema.Struct({
+  grant: Schema.optionalKey(OpenAIGrantSnapshot),
+  sharedBudget: Schema.optionalKey(OpenAISharedBudgetSnapshot),
   scope: Schema.Literal("application"),
   periodStartAt: IsoDateTime,
   periodEndAt: IsoDateTime,

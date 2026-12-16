@@ -34,6 +34,9 @@ import {
   formatOpenAITargetScope,
   OPENAI_API_KEY_MAX_LENGTH,
   openAIAuthErrorMessage,
+  openAIBudgetAlert,
+  openAIGrantDraft,
+  openAIGrantPatch,
   parseBoundedIntInput,
   parseUsdInputToMicroUsd,
   selectEnvironmentOpenAILocalBudget,
@@ -41,6 +44,47 @@ import {
 } from "./openAIProvider.ts";
 
 const ENV_ID = EnvironmentId.make("env-test");
+
+it("alerts at the exact commitment thresholds without rounding up or alerting on a disabled budget", () => {
+  const alert = (totalCommittedMicroUsd: number, monthlySpendLimitMicroUsd = 10_000) =>
+    openAIBudgetAlert({ monthlySpendLimitMicroUsd, totalCommittedMicroUsd });
+  expect([
+    alert(1, 0),
+    alert(4_999),
+    alert(5_000),
+    alert(7_499),
+    alert(7_500),
+    alert(9_000),
+    alert(11_000),
+  ]).toEqual([null, null, 50, 50, 75, 90, 90]);
+});
+
+it("requires a real future expiry and fresh confirmation without resetting grant usage on unrelated saves", () => {
+  const budget = {
+    monthlySpendLimitMicroUsd: 0,
+    billingPeriodAnchorDay: 1,
+    maxConcurrentRequests: 1,
+    maxOutputTokens: 4_096,
+  };
+  const now = Date.parse("2026-12-10T00:00Z");
+  const draft = {
+    promotionalOnly: true,
+    organizationId: "org-example",
+    balance: "1.23",
+    expiry: "2026-12-20 12:00",
+    confirm: true,
+  };
+  expect(openAIGrantPatch(budget, { ...draft, confirm: false }, false, now)).toBeNull();
+  expect(openAIGrantPatch(budget, { ...draft, expiry: "2027-02-31 00:00" }, false, now)).toBeNull();
+  const patch = openAIGrantPatch(budget, draft, false, now)!;
+  expect(patch.promotionalGrant?.balanceMicroUsd).toBe(1_230_000);
+  const saved = { ...budget, ...patch };
+  expect(openAIGrantPatch(saved, openAIGrantDraft(saved), false, now + 3600)).toEqual({});
+  expect(openAIGrantPatch(saved, { ...draft, promotionalOnly: false }, false, now)).toEqual({
+    promotionalOnly: false,
+    promotionalGrant: null,
+  });
+});
 
 function makeEntry(
   target: ConnectionCatalogEntry["target"],

@@ -10,6 +10,11 @@ import {
 } from "@egresscode/contracts";
 import {
   formatMicroUsdInput,
+  OPENAI_GRANTS_URL,
+  OPENAI_SPEND_CONTROLS_URL,
+  openAIGrantDraft,
+  openAIGrantPatch,
+  selectEnvironmentOpenAILocalBudget,
   parseBoundedIntInput,
   parseUsdInputToMicroUsd,
 } from "@egresscode/client-runtime/openai-provider";
@@ -21,6 +26,7 @@ import { useEnvironmentProviders } from "../../state/environments";
 import { serverEnvironment } from "../../state/server";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
+import { Switch } from "../ui/switch";
 import { OpenAIBudget } from "../usage/OpenAIBudget";
 import { SettingsRow, SettingsSection } from "./settingsLayout";
 
@@ -31,7 +37,7 @@ export interface OpenAIProviderSettingsProps {
   readonly readOnly?: boolean;
 }
 
-interface BudgetDraftState {
+interface BudgetDraftState extends ReturnType<typeof openAIGrantDraft> {
   readonly key: string;
   readonly limitUsd: string;
   readonly anchorDay: string;
@@ -72,8 +78,10 @@ export function OpenAIProviderSettings({
   const providersByEnv = useEnvironmentProviders();
   const environmentProviders = providers ?? providersByEnv.get(environmentId) ?? [];
 
-  const settingsKey = `${environmentId}:${budget.monthlySpendLimitMicroUsd}:${budget.billingPeriodAnchorDay}:${budget.maxConcurrentRequests}:${budget.maxOutputTokens}`;
+  const feed = selectEnvironmentOpenAILocalBudget(environmentProviders)?.grant?.source === "feed";
+  const settingsKey = JSON.stringify([environmentId, budget, feed]);
   const serverDraft: BudgetDraftState = {
+    ...openAIGrantDraft(budget),
     key: settingsKey,
     limitUsd: formatMicroUsdInput(budget.monthlySpendLimitMicroUsd),
     anchorDay: String(budget.billingPeriodAnchorDay),
@@ -141,6 +149,14 @@ export function OpenAIProviderSettings({
       return;
     }
 
+    const grantPatch = openAIGrantPatch(budget, draft, feed, Date.now(), parsedLimit);
+    if (!grantPatch) {
+      setError(
+        gt("Check the grant organization, balance and future UTC expiry, then confirm billing."),
+      );
+      setSavedMessage(null);
+      return;
+    }
     setSaving(true);
     setError(null);
     setSavedMessage(null);
@@ -148,6 +164,7 @@ export function OpenAIProviderSettings({
       () =>
         updateSettings({
           openaiApiBudget: {
+            ...grantPatch,
             monthlySpendLimitMicroUsd: parsedLimit,
             billingPeriodAnchorDay: parsedAnchorDay,
             maxConcurrentRequests: parsedConcurrency,
@@ -271,6 +288,93 @@ export function OpenAIProviderSettings({
           }
         />
 
+        <SettingsRow
+          title={gt("Promotional credits only")}
+          description={gt(
+            "Use a dedicated organization without paid credits or auto recharge. Egress Code estimates usage and cannot verify OpenAI billing.",
+          )}
+          control={
+            <Switch
+              aria-label={gt("Promotional credits only")}
+              checked={draft.promotionalOnly}
+              disabled={controlsDisabled}
+              onCheckedChange={(checked) =>
+                updateDraft({ promotionalOnly: Boolean(checked), confirm: false })
+              }
+            />
+          }
+        />
+        {draft.promotionalOnly &&
+          (feed ? (
+            <p className="px-3 py-2 text-xs text-muted-foreground sm:px-4">
+              {gt("Grant data comes from the server’s balance feed.")}
+            </p>
+          ) : (
+            <>
+              {(
+                [
+                  ["organizationId", gt("Grant organization ID"), "org-…"],
+                  ["balance", gt("Remaining grant (USD)"), "0.00"],
+                  ["expiry", gt("Expires (UTC, YYYY-MM-DD HH:mm)"), "YYYY-MM-DD HH:mm"],
+                ] as const
+              ).map(([field, label, placeholder]) => (
+                <SettingsRow
+                  key={field}
+                  title={label}
+                  control={
+                    <Input
+                      size="sm"
+                      aria-label={label}
+                      placeholder={placeholder}
+                      inputMode={field === "balance" ? "decimal" : "text"}
+                      className="w-full @min-[32rem]/settings-row:w-48"
+                      disabled={controlsDisabled}
+                      value={draft[field]}
+                      onChange={(event) =>
+                        updateDraft({ [field]: event.target.value, confirm: false })
+                      }
+                    />
+                  }
+                />
+              ))}
+              <SettingsRow
+                title={gt(
+                  "I checked the balance and confirmed no paid billing or auto recharge. Valid for 24 hours.",
+                )}
+                control={
+                  <Switch
+                    aria-label={gt(
+                      "I checked the balance and confirmed no paid billing or auto recharge. Valid for 24 hours.",
+                    )}
+                    checked={draft.confirm}
+                    disabled={controlsDisabled}
+                    onCheckedChange={(checked) => updateDraft({ confirm: Boolean(checked) })}
+                  />
+                }
+              />
+            </>
+          ))}
+        <div className="grid gap-1 px-3 pt-3 text-xs text-muted-foreground sm:px-4">
+          <p>{gt("Turn off auto recharge and set alerts at 50%, 75% and 90% in OpenAI.")}</p>
+          <div className="flex flex-wrap gap-x-4 gap-y-1">
+            <a
+              className="underline underline-offset-2 hover:text-foreground"
+              href={OPENAI_GRANTS_URL}
+              target="_blank"
+              rel="noreferrer"
+            >
+              {gt("OpenAI credit grants")}
+            </a>
+            <a
+              className="underline underline-offset-2 hover:text-foreground"
+              href={OPENAI_SPEND_CONTROLS_URL}
+              target="_blank"
+              rel="noreferrer"
+            >
+              {gt("Set project and key limits")}
+            </a>
+          </div>
+        </div>
         <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-3 sm:px-4">
           <div className="min-w-0 text-xs">
             {error ? (

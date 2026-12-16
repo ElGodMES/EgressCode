@@ -172,7 +172,8 @@ export const makeOpenAIAuth = Effect.fn("OpenAIAuth.make")(function* (
 
   const hasRawStoredCredential: Effect.Effect<boolean> = credentials.get.pipe(
     Effect.map(Option.isSome),
-    Effect.orElseSucceed(() => false),
+    // The user must still be able to remove a record when its OS key is unavailable.
+    Effect.orElseSucceed(() => true),
   );
 
   const hasStoredCredential: Effect.Effect<boolean> = options.enabled

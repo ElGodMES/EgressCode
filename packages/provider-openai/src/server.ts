@@ -2,6 +2,7 @@ export { OpenAISettings } from "./settings.ts";
 export {
   areOpenAISpendSnapshotsEquivalent,
   buildOpenAIInputTokenCountParams,
+  checkOpenAIGrant,
   executeGatedOpenAIResponse,
   formatOpenAIBudgetPolicyFingerprint,
   makeOpenAIRequestId,

@@ -233,6 +233,7 @@ import * as UsageService from "./usage/UsageService.ts";
 import * as CodexUsageHistory from "./usage/CodexUsageHistory.ts";
 import * as DevinOrchestrationUsage from "./usage/DevinOrchestrationUsage.ts";
 import * as OpenAIAccounting from "./usage/OpenAIAccounting.ts";
+import * as OpenAISharedBudget from "./usage/OpenAISharedBudget.ts";
 import * as RuntimeLayer from "./orchestration-v2/runtimeLayer.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
@@ -330,7 +331,7 @@ const layerBackground = BackgroundPolicy.layer.pipe(
   Layer.provideMerge(layerServerSettings),
 );
 
-const layerOpenAIAccounting = OpenAIAccounting.layer.pipe(Layer.provide(layerServerSettings));
+const layerOpenAIAccounting = OpenAIAccounting.layerLive.pipe(Layer.provide(layerServerSettings));
 const layerOpenAIHistory = OpenAIHistoryLive.layer;
 const layerOpenAIProviderHost = OpenAIProviderHostLive.layer.pipe(
   Layer.provide(Layer.mergeAll(ProjectionStoreV2.layer, ProjectStore.layer)),
@@ -936,6 +937,7 @@ const layerMakeRoutes = Layer.mergeAll(
       Layer.provide(AuthHttp.layerAuthenticatedAuth),
     ),
     ServerHttp.layerOtlpTracesProxyRoute,
+    OpenAISharedBudget.route.pipe(HttpRouter.provideRequest(OpenAISharedBudget.layer)),
     ServerHttp.layerAssetRoute,
     ServerHttp.layerAttachmentUploadRoute,
     GuestHttp.layer,

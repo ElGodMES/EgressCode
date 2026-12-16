@@ -3,9 +3,10 @@ import {
   computeOpenAIBudgetSummary,
   formatMicroUsd,
   formatOpenAIBudgetResetUtc,
+  openAIBudgetNotices,
   selectEnvironmentOpenAILocalBudget,
 } from "@egresscode/client-runtime/openai-provider";
-import { T, useGT, useLocale } from "gt-react";
+import { T, useGT, useLocale, useMessages } from "gt-react";
 
 import { cn } from "../../lib/utils";
 import { Badge } from "../ui/badge";
@@ -27,6 +28,7 @@ export function OpenAIBudget({
 }: OpenAIBudgetProps) {
   const gt = useGT();
   const locale = useLocale();
+  const messages = useMessages();
   const snapshot =
     localBudget !== undefined
       ? localBudget
@@ -84,6 +86,11 @@ export function OpenAIBudget({
         )}
       </div>
 
+      {openAIBudgetNotices(snapshot, locale, messages).map((notice) => (
+        <p key={notice} role="status" className="break-words text-foreground">
+          {notice}
+        </p>
+      ))}
       <div
         role="progressbar"
         aria-label={gt("OpenAI API monthly budget committed")}

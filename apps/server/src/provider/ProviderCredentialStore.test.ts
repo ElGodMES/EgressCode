@@ -5,6 +5,59 @@ import * as Option from "effect/Option";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ProviderCredentialStore from "./ProviderCredentialStore.ts";
 
+it.effect(
+  "encrypts native OpenAI records, migrates on first read and refuses tampered or inaccessible keys",
+  () =>
+    Effect.gen(function* () {
+      const data = new Map<string, Uint8Array>();
+      const store = ServerSecretStore.ServerSecretStore.of({
+        get: (name) => Effect.sync(() => Option.fromUndefinedOr(data.get(name))),
+        set: (name, value) =>
+          Effect.sync(() => {
+            data.set(name, value);
+          }),
+        remove: (name) =>
+          Effect.sync(() => {
+            data.delete(name);
+          }),
+        create: () => Effect.die("unused"),
+        getOrCreateRandom: () => Effect.die("unused"),
+      });
+      let locked = false;
+      const open = (id: string) =>
+        ProviderCredentialStore.make("openai", id, async () => {
+          if (locked) throw new Error("locked");
+          return Buffer.alloc(32, 7);
+        }).pipe(Effect.provideService(ServerSecretStore.ServerSecretStore, store));
+      const a = yield* open("a");
+      const b = yield* open("b");
+      const raw = Buffer.from(
+        JSON.stringify({ version: 1, apiKey: "test-key", verifiedAt: "now" }),
+      );
+      data.set(a.binding.key, raw);
+      assert.deepStrictEqual(Buffer.from(Option.getOrThrow(yield* a.get)), raw);
+      const encrypted = data.get(a.binding.key)!;
+      assert.isFalse(Buffer.from(encrypted).includes("test-key"));
+      yield* a.set(raw);
+      assert.notDeepEqual(data.get(a.binding.key), encrypted);
+      assert.deepStrictEqual(Buffer.from(Option.getOrThrow(yield* (yield* open("a")).get)), raw);
+      data.set(b.binding.key, encrypted);
+      assert.isTrue(yield* Effect.isFailure(b.get));
+      const changed = Buffer.from(encrypted);
+      changed[changed.length - 1] = changed[changed.length - 1]! ^ 1;
+      data.set(b.binding.key, changed);
+      data.set(a.binding.key, changed);
+      assert.isTrue(yield* Effect.isFailure(a.get));
+      data.set(a.binding.key, encrypted);
+      locked = true;
+      assert.isTrue(yield* Effect.isFailure(a.get));
+      assert.isTrue(yield* Effect.isFailure(a.set(raw)));
+      assert.strictEqual(data.get(a.binding.key), encrypted);
+      yield* a.remove;
+      assert.isTrue(Option.isNone(yield* a.get));
+    }).pipe(Effect.provide(NodeCrypto.layer)),
+);
+
 it.effect("isolates provider bindings and preserves opaque credentials", () =>
   Effect.gen(function* () {
     const data = new Map<string, Uint8Array>();

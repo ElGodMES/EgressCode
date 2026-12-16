@@ -1728,7 +1728,7 @@ describe("native OpenAI API opt-in defaults", () => {
     expect(DEFAULT_SERVER_SETTINGS.openaiApiBudget).toEqual({
       monthlySpendLimitMicroUsd: 0,
       billingPeriodAnchorDay: 1,
-      maxConcurrentRequests: 2,
+      maxConcurrentRequests: 1,
       maxOutputTokens: 4_096,
     });
 

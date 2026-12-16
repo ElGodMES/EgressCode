@@ -31,6 +31,7 @@ import {
   computeOpenAIBudgetSummary,
   formatMicroUsd,
   formatOpenAIBudgetResetUtc,
+  openAIBudgetNotices,
 } from "@egresscode/client-runtime/openai-provider";
 import { formatDuration as formatTurnDuration } from "@egresscode/shared/orchestrationTimingCopy";
 
@@ -196,6 +197,16 @@ export function ThreadDetailsUsage({
             opensUsage
           />
         ) : null}
+        {limits.localBudget &&
+          openAIBudgetNotices(limits.localBudget, locale, m).map((message) => (
+            <span
+              key={message}
+              role="status"
+              className="col-span-full text-xs text-muted-foreground"
+            >
+              {message}
+            </span>
+          ))}
         {notice && !localBudget ? (
           <UsageRow
             label={gt("Limits")}

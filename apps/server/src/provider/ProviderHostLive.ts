@@ -14,6 +14,7 @@ import * as PortScanner from "../preview/PortScanner.ts";
 import * as ServerLifecycleEvents from "../serverLifecycleEvents.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DocumentText from "./DocumentText.ts";
+import { OpenAIKeySource } from "./OpenAICredentialProtection.ts";
 import * as ProviderCredentialStore from "./ProviderCredentialStore.ts";
 
 export const layer = Layer.effect(
@@ -23,6 +24,7 @@ export const layer = Layer.effect(
     const serverSettings = yield* ServerSettings.ServerSettingsService;
     const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
     const secrets = yield* ServerSecretStore.ServerSecretStore;
+    const openAIKeySource = yield* OpenAIKeySource;
     const digest = yield* Digest.Digest;
     const fileSystem = yield* FileSystem.FileSystem;
     // Optional so standalone provider layers in tests probe at once.
@@ -64,7 +66,7 @@ export const layer = Layer.effect(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
       ),
       credentials: Effect.fn("ProviderHost.credentials")(function (namespace, bindingId) {
-        return ProviderCredentialStore.make(namespace, bindingId).pipe(
+        return ProviderCredentialStore.make(namespace, bindingId, openAIKeySource).pipe(
           Effect.map((store) => ({
             binding: store.binding,
             get: store.get.pipe(

@@ -2,12 +2,14 @@ import {
   ProviderInstanceId,
   UsageReadError,
   type OpenAIApiBudgetSettings,
+  type OpenAIPromotionalGrant,
 } from "@egresscode/contracts";
 import type { ProviderUsageScan, UsageRecord } from "@egresscode/provider-core/server/usage";
 import {
   areOpenAISpendSnapshotsEquivalent,
   calculateOpenAIReservationUpperBound,
   calculateOpenAIUsageCost,
+  checkOpenAIGrant,
   formatOpenAIBudgetPolicyFingerprint,
   getOpenAIModelProfile,
   microUsdToUsd,
@@ -32,6 +34,7 @@ import {
 } from "@egresscode/provider-openai/server";
 import * as NodeSqliteClient from "@egresscode/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
+import * as Config from "effect/Config";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -47,6 +50,8 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
 import * as ServerSettings from "../serverSettings.ts";
+import { grantSnapshot, nextGrantCheck, makeGrantFeed } from "./OpenAIGrant.ts";
+import * as Shared from "./OpenAISharedBudget.ts";
 
 const decodeRateSnapshot = Schema.decodeUnknownSync(Schema.fromJsonString(OpenAIRateSnapshot));
 const encodeRateSnapshotEffect = Schema.encodeEffect(Schema.fromJsonString(OpenAIRateSnapshot));
@@ -169,6 +174,8 @@ let bootSequence = 0;
 export interface MakeOpenAIAccountingOptions {
   /** Override boot identity in tests to simulate a server restart against the same database. */
   readonly bootId?: string | undefined;
+  readonly grantFeed?: Effect.Effect<OpenAIPromotionalGrant | null> | undefined;
+  readonly network?: Shared.Network | undefined;
 }
 
 // Single owning EC server process with one memoized OpenAIAccounting layer per SQLite DB:
@@ -179,6 +186,8 @@ export const make = Effect.fn("OpenAIAccounting.make")(function* (
 ) {
   const sql = yield* SqlClient.SqlClient;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const grantFeed = options?.grantFeed;
+  const network = options?.network ?? { role: "local" };
   const random = Option.getOrUndefined(yield* Effect.serviceOption(SecureRandom.SecureRandom));
   const bootNowMs = yield* Clock.currentTimeMillis;
   const bootId =
@@ -216,6 +225,13 @@ export const make = Effect.fn("OpenAIAccounting.make")(function* (
     }
   });
 
+  // The read-only precheck must release the same slots as the next write transaction.
+  const orphanedReservation = (nowMs: number) =>
+    sql`(owner_boot_id != ${bootId} OR (
+      ${network.role} = 'coordinator' AND request_id GLOB 'shared:*'
+      AND reserved_at_ms <= ${nowMs - 900_000}
+    ))`;
+
   const recoverOrphanedReservationsInTx = Effect.fn("OpenAIAccounting.recoverOrphans")(function* (
     nowMs: number,
     periodEndMs: number,
@@ -230,19 +246,23 @@ export const make = Effect.fn("OpenAIAccounting.make")(function* (
           WHEN hold_until_ms < ${periodEndMs} THEN ${periodEndMs}
           ELSE hold_until_ms
         END,
-        settlement_reason = 'server_restart',
-        settlement_detail = 'In-flight request converted to conservative hold after server restart.',
+        settlement_reason = CASE WHEN owner_boot_id = ${bootId} THEN 'shared_timeout' ELSE 'server_restart' END,
+        settlement_detail = CASE WHEN owner_boot_id = ${bootId}
+          THEN 'Shared reservation still awaiting settlement after 15 minutes.'
+          ELSE 'In-flight request converted to conservative hold after server restart.'
+        END,
         settled_at_ms = COALESCE(settled_at_ms, ${nowMs}),
         updated_at_ms = ${nowMs}
       WHERE scope = 'application'
         AND status = 'reserved'
-        AND owner_boot_id != ${bootId}
+        AND ${orphanedReservation(nowMs)}
     `;
   });
 
   // Normal unresolved holds keep hold_until_ms = period.endMs from reservation time and stop counting
   // once that billing period rolls over. Orphan recovery extends hold_until_ms to cover the active period.
   const queryAggregateInPeriod = (
+    nowMs: number,
     periodStartMs: number,
     periodEndMs: number,
     readOnly: boolean,
@@ -257,7 +277,7 @@ export const make = Effect.fn("OpenAIAccounting.make")(function* (
           ELSE 0
         END), 0) AS settled_micro_usd,
         COALESCE(SUM(CASE
-          WHEN status = 'reserved' AND owner_boot_id = ${bootId}
+          WHEN status = 'reserved' AND NOT orphaned
           THEN reserved_upper_bound_micro_usd
           ELSE 0
         END), 0) AS active_reserved_micro_usd,
@@ -267,12 +287,12 @@ export const make = Effect.fn("OpenAIAccounting.make")(function* (
             AND reserved_at_ms < ${periodEndMs}
             AND (reserved_at_ms >= ${periodStartMs} OR hold_until_ms > ${periodStartMs})
           ) THEN hold_micro_usd
-          WHEN status = 'reserved' AND owner_boot_id != ${bootId}
+          WHEN status = 'reserved' AND orphaned
           THEN reserved_upper_bound_micro_usd
           ELSE 0
         END), 0) AS unresolved_hold_micro_usd,
         COALESCE(SUM(CASE
-          WHEN slot_active = 1 AND owner_boot_id = ${bootId}
+          WHEN slot_active = 1 AND NOT orphaned
           THEN 1
           ELSE 0
         END), 0) AS active_slots,
@@ -281,12 +301,15 @@ export const make = Effect.fn("OpenAIAccounting.make")(function* (
             status = 'unresolved_hold'
             AND reserved_at_ms < ${periodEndMs}
             AND (reserved_at_ms >= ${periodStartMs} OR hold_until_ms > ${periodStartMs})
-          ) OR (status = 'reserved' AND owner_boot_id != ${bootId})
+          ) OR (status = 'reserved' AND orphaned)
           THEN 1
           ELSE 0
         END), 0) AS unresolved_count
-      FROM openai_api_accounting_requests
-      WHERE scope = 'application'
+      FROM (
+        SELECT *, ${orphanedReservation(nowMs)} AS orphaned
+        FROM openai_api_accounting_requests
+        WHERE scope = 'application'
+      )
     `;
     return readOnly ? query.pipe(NodeSqliteClient.readOnly) : query;
   };
@@ -564,6 +587,7 @@ export const make = Effect.fn("OpenAIAccounting.make")(function* (
         ),
       );
 
+      const feedGrant = grantFeed ? yield* grantFeed : null;
       return yield* serverSettings
         .withSettingsSnapshot((settings) =>
           sql.withTransaction(
@@ -588,6 +612,7 @@ export const make = Effect.fn("OpenAIAccounting.make")(function* (
               }
 
               const [aggregateRow] = yield* queryAggregateInPeriod(
+                nowMs,
                 period.startMs,
                 period.endMs,
                 false,
@@ -658,6 +683,32 @@ export const make = Effect.fn("OpenAIAccounting.make")(function* (
               }
 
               const attr = request.attribution;
+              if (
+                network.role === "coordinator" &&
+                request.requirePromotionalOnly &&
+                !policy.promotionalOnly
+              ) {
+                return yield* new OpenAIGateError({
+                  code: "stale_policy",
+                  detail: "The shared budget must also enforce promotional credits only.",
+                });
+              }
+              if (policy.promotionalOnly) {
+                const grant = yield* grantSnapshot(
+                  sql,
+                  grantFeed ? feedGrant : (policy.promotionalGrant ?? null),
+                  grantFeed !== undefined,
+                  true,
+                  nowMs,
+                  false,
+                );
+                const error = checkOpenAIGrant(
+                  grant,
+                  attr?.openaiOrganizationId,
+                  upperBound.totalMicroUsd,
+                );
+                if (error) return yield* error;
+              }
               const logicalStep =
                 typeof attr?.logicalStep === "number" &&
                 Number.isInteger(attr.logicalStep) &&
@@ -740,6 +791,7 @@ export const make = Effect.fn("OpenAIAccounting.make")(function* (
                 periodStartMs: period.startMs,
                 periodEndMs: period.endMs,
                 policyFingerprint,
+                promotionalOnly: policy.promotionalOnly === true,
                 rateSnapshot,
                 status: "reserved",
               } satisfies OpenAIReservation;
@@ -830,9 +882,22 @@ export const make = Effect.fn("OpenAIAccounting.make")(function* (
         const nowMs = scope?.nowMs ?? (yield* Clock.currentTimeMillis);
         const settings = yield* serverSettings.getSettings;
         const policy = settings.openaiApiBudget;
+        const grant = yield* grantSnapshot(
+          sql,
+          grantFeed ? yield* grantFeed : (policy.promotionalGrant ?? null),
+          grantFeed !== undefined,
+          policy.promotionalOnly === true,
+          nowMs,
+          true,
+        );
         const period = resolveUtcMonthlyBillingPeriod(nowMs, policy.billingPeriodAnchorDay);
-        const [aggregateRow] = yield* queryAggregateInPeriod(period.startMs, period.endMs, true);
-        return buildSpendSnapshot({
+        const [aggregateRow] = yield* queryAggregateInPeriod(
+          nowMs,
+          period.startMs,
+          period.endMs,
+          true,
+        );
+        const budget = buildSpendSnapshot({
           nowMs,
           policy,
           aggregate: aggregateRow ?? {
@@ -843,6 +908,7 @@ export const make = Effect.fn("OpenAIAccounting.make")(function* (
             unresolved_count: 0,
           },
         });
+        return yield* Shared.readSharedBudget(network, grant ? { ...budget, grant } : budget);
       }).pipe(
         Effect.mapError((cause) =>
           mapAccountingError("Could not read OpenAI API spend snapshot.", cause),
@@ -1017,24 +1083,7 @@ export const make = Effect.fn("OpenAIAccounting.make")(function* (
     }));
   });
 
-  const readSnapshotForPublish = Effect.gen(function* () {
-    const nowMs = yield* Clock.currentTimeMillis;
-    const settings = yield* serverSettings.getSettings;
-    const policy = settings.openaiApiBudget;
-    const period = resolveUtcMonthlyBillingPeriod(nowMs, policy.billingPeriodAnchorDay);
-    const [aggregateRow] = yield* queryAggregateInPeriod(period.startMs, period.endMs, true);
-    return buildSpendSnapshot({
-      nowMs,
-      policy,
-      aggregate: aggregateRow ?? {
-        settled_micro_usd: 0,
-        active_reserved_micro_usd: 0,
-        unresolved_hold_micro_usd: 0,
-        active_slots: 0,
-        unresolved_count: 0,
-      },
-    });
-  });
+  const readSnapshotForPublish = snapshot();
 
   const hasUnseededSubscriber = () => {
     for (const subscriber of subscribers) {
@@ -1056,7 +1105,14 @@ export const make = Effect.fn("OpenAIAccounting.make")(function* (
     lastPublished = {
       snapshot: next,
       seq: readSeq,
-      periodEndMs: next.periodEndMs,
+      periodEndMs: Math.min(
+        next.periodEndMs,
+        nextGrantCheck(next.grant, Date.parse(next.checkedAt)),
+        network.role === "member" ||
+          (network.role === "coordinator" && next.activeConcurrentRequests > 0)
+          ? Date.parse(next.checkedAt) + 30_000
+          : Infinity,
+      ),
     };
     lastPolicyFingerprint = next.policyFingerprint;
     consecutiveReadFailures = 0;
@@ -1254,15 +1310,29 @@ export const make = Effect.fn("OpenAIAccounting.make")(function* (
     ).pipe(Effect.map((subscriber) => Stream.fromQueue(subscriber.queue))),
   );
 
-  return OpenAIAccounting.of({
-    reserve,
-    settle,
-    snapshot,
-    budgetChanges,
-    scan,
-    listAttribution,
-  });
+  return Shared.coordinate(
+    network,
+    OpenAIAccounting.of({
+      reserve,
+      settle,
+      snapshot,
+      budgetChanges,
+      scan,
+      listAttribution,
+    }),
+    signalCommittedChange,
+  );
 });
+
+export const layerLive = Layer.effect(
+  OpenAIAccounting,
+  Effect.gen(function* () {
+    const network = yield* Shared.SharedBudgetNetwork;
+    const path = yield* Config.option(Config.String("ECCODE_OPENAI_GRANT_FILE")).pipe(Effect.orDie);
+    const grantFeed = Option.isSome(path) ? yield* makeGrantFeed(path.value) : undefined;
+    return yield* make({ network, grantFeed });
+  }),
+).pipe(Layer.provide(Shared.layer));
 
 export const layer: Layer.Layer<
   OpenAIAccounting,

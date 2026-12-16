@@ -797,13 +797,19 @@ describe("OpenAI provider web UI", () => {
     await userEvent.clear(limitInput);
     await userEvent.type(limitInput, "25.50");
     await screen.getByRole("button", { name: "Save budget" }).click();
+    await expect.element(screen.getByRole("alert")).toBeVisible();
+    expect(state.updateSettingsCalls).toEqual([]);
+    await screen.getByRole("switch", { name: "Promotional credits only" }).click();
+    await screen.getByRole("button", { name: "Save budget" }).click();
 
     expect(state.updateSettingsCalls).toEqual([
       {
         openaiApiBudget: {
           monthlySpendLimitMicroUsd: 25_500_000,
+          promotionalOnly: false,
+          promotionalGrant: null,
           billingPeriodAnchorDay: 1,
-          maxConcurrentRequests: 2,
+          maxConcurrentRequests: 1,
           maxOutputTokens: 4_096,
         },
       },

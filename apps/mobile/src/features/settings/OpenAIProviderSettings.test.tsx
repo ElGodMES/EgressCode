@@ -57,6 +57,24 @@ vi.mock("../../components/ui/AppText", () => ({
     accessibilityRole?: string;
   }) => <span role={accessibilityRole}>{children}</span>,
 }));
+vi.mock("../../components/ui/ThemedSwitch", () => ({
+  ThemedSwitch: ({
+    accessibilityLabel,
+    onValueChange,
+    value,
+  }: {
+    accessibilityLabel: string;
+    onValueChange: (checked: boolean) => void;
+    value: boolean;
+  }) => (
+    <input
+      type="checkbox"
+      aria-label={accessibilityLabel}
+      checked={value}
+      onChange={(event) => onValueChange(event.target.checked)}
+    />
+  ),
+}));
 
 vi.mock("../../components/ui/ControlPill", () => ({
   ControlPill: ({

@@ -32,8 +32,9 @@ separately when the reported costs are in one currency.
 
 For direct **OpenAI API** threads, **Thread details** also shows the server's local monthly API
 budget (settled estimate, active reservations, unresolved holds, remaining amount, concurrency, and
-UTC reset). Local API budgets are enforced per server and are separate from Codex subscriptions;
-see [OpenAI API](./providers-openai.md#local-spend-limit-reservations-and-holds) and OpenAI's
+UTC reset). When configured, it includes the shared budget and a promotional grant estimate.
+The estimate starts from a confirmed balance and can differ from OpenAI billing.
+See [OpenAI API](./providers-openai.md#local-spend-limit-reservations-and-holds) and OpenAI's
 [ChatGPT API credits guide](https://developers.openai.com/api/docs/guides/chatgpt-api-credits).
 
 ## Understand your usage

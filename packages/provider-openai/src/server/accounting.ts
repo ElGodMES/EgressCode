@@ -1,5 +1,7 @@
 import type {
   OpenAIApiBudgetSettings,
+  OpenAIGrantSnapshot,
+  OpenAISharedBudgetSnapshot,
   ProviderInstanceId,
   ServerProviderUsageLimits,
   UsageReadError,
@@ -18,6 +20,7 @@ import type {
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
 import type * as Stream from "effect/Stream";
@@ -63,6 +66,8 @@ export const OpenAIGateErrorCode = Schema.Literals([
 export type OpenAIGateErrorCode = typeof OpenAIGateErrorCode.Type;
 
 export interface OpenAISpendSnapshot {
+  readonly grant?: OpenAIGrantSnapshot;
+  readonly sharedBudget?: OpenAISharedBudgetSnapshot;
   readonly scope: "application";
   readonly checkedAt: string;
   readonly periodStartAt: string;
@@ -115,6 +120,7 @@ export interface OpenAIRequestAttribution {
 }
 
 export interface OpenAIRequestQuote {
+  readonly requirePromotionalOnly?: boolean | undefined;
   readonly requestId: OpenAIRequestId;
   readonly instanceId: ProviderInstanceId;
   readonly modelId: string;
@@ -128,6 +134,7 @@ export interface OpenAIRequestQuote {
 export type OpenAIReservationStatus = "reserved" | "settled" | "released" | "unresolved_hold";
 
 export interface OpenAIReservation {
+  readonly promotionalOnly?: boolean;
   readonly requestId: OpenAIRequestId;
   readonly reservedUpperBoundMicroUsd: number;
   readonly enforcedMaxOutputTokens: number;
@@ -239,6 +246,8 @@ export function areOpenAISpendSnapshotsEquivalent(
 ): boolean {
   return (
     left.scope === right.scope &&
+    Equal.equals(left.grant, right.grant) &&
+    Equal.equals(left.sharedBudget, right.sharedBudget) &&
     left.periodStartMs === right.periodStartMs &&
     left.periodEndMs === right.periodEndMs &&
     left.anchorDay === right.anchorDay &&
@@ -263,7 +272,28 @@ export function formatOpenAIBudgetPolicyFingerprint(policy: OpenAIApiBudgetSetti
     policy.billingPeriodAnchorDay,
     policy.maxConcurrentRequests,
     policy.maxOutputTokens,
+    policy.promotionalOnly ?? false,
+    policy.promotionalGrant ?? null,
   ]);
+}
+
+export function checkOpenAIGrant(
+  grant: OpenAIGrantSnapshot | undefined,
+  organizationId: string | null | undefined,
+  upperBoundMicroUsd: number,
+): OpenAIGateError | undefined {
+  if (!grant?.promotionalOnly) return undefined;
+  const detail =
+    grant.status !== "active"
+      ? `OpenAI promotional credit protection blocked this request. Grant status: ${grant.status}. Check your grant in Providers.`
+      : !grant.noPaidBilling
+        ? "Confirm that this organization has no purchased credits, paid billing or automatic recharge."
+        : grant.organizationId !== organizationId
+          ? "Set the OpenAI provider Organization ID to the organization with the confirmed grant."
+          : upperBoundMicroUsd > grant.remainingMicroUsd
+            ? "The confirmed OpenAI promotional balance cannot cover this request's maximum cost."
+            : undefined;
+  return detail ? new OpenAIGateError({ code: "spend_limit_exceeded", detail }) : undefined;
 }
 
 export function makeOpenAIRequestId(input: {
@@ -286,6 +316,8 @@ export function toServerProviderUsageLimits(
   snapshot: OpenAISpendSnapshot,
 ): ServerProviderUsageLimits {
   const localBudget = {
+    ...(snapshot.grant && { grant: snapshot.grant }),
+    ...(snapshot.sharedBudget && { sharedBudget: snapshot.sharedBudget }),
     scope: snapshot.scope,
     periodStartAt: snapshot.periodStartAt,
     periodEndAt: snapshot.periodEndAt,
@@ -926,6 +958,23 @@ export const withGatedOpenAIGeneration = Effect.fn("OpenAIAccounting.withGatedGe
       maxOutputTokens: precheckMaxOutput,
       worstCaseCacheWriteTtl,
     }).totalMicroUsd;
+    if (precheck.sharedBudget && !precheck.sharedBudget.available) {
+      return yield* new OpenAIGateError({
+        code: "accounting_unavailable",
+        detail: "The shared OpenAI API budget is unavailable. Generation is blocked.",
+      });
+    }
+    if (precheck.sharedBudget?.role === "member" && precheck.sharedBudget.remainingMicroUsd === 0) {
+      return yield* new OpenAIGateError({
+        code: "spend_limit_exceeded",
+        detail: "The shared OpenAI API budget is exhausted or set to zero.",
+      });
+    }
+    const organizationId = input.client.organization ?? null;
+    const grantError =
+      checkOpenAIGrant(precheck.grant, organizationId, minOutputOnlyBound) ??
+      checkOpenAIGrant(precheck.sharedBudget?.grant, organizationId, minOutputOnlyBound);
+    if (grantError) return yield* grantError;
     if (
       precheck.remainingMicroUsd === 0 ||
       precheck.totalCommittedMicroUsd + minOutputOnlyBound > precheck.monthlySpendLimitMicroUsd
@@ -956,8 +1005,13 @@ export const withGatedOpenAIGeneration = Effect.fn("OpenAIAccounting.withGatedGe
           countedInputTokens,
           requestedMaxOutputTokens,
           worstCaseCacheWriteTtl,
-          expectedPolicyFingerprint: input.expectedPolicyFingerprint,
-          attribution: input.attribution,
+          expectedPolicyFingerprint: input.expectedPolicyFingerprint ?? precheck.policyFingerprint,
+          requirePromotionalOnly: precheck.sharedBudget?.grant?.promotionalOnly === true,
+          attribution: {
+            ...input.attribution,
+            openaiOrganizationId: organizationId,
+            openaiProjectId: input.client.project ?? null,
+          },
         });
 
         const enforcedMaxOutputTokens = Math.min(

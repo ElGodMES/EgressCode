@@ -90,6 +90,7 @@ import * as WorktreeSetupTracker from "../../project/WorktreeSetupTracker.ts";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import * as ModelManifest from "../../provider/ModelManifest.ts";
 import * as OpenAICommandHostLive from "../../provider/OpenAICommandHostLive.ts";
+import { OpenAIKeySource } from "../../provider/OpenAICredentialProtection.ts";
 import * as OpenAIHistoryLive from "../../provider/OpenAIHistoryLive.ts";
 import * as OpenAIProviderHostLive from "../../provider/OpenAIProviderHostLive.ts";
 import * as ProviderHostLive from "../../provider/ProviderHostLive.ts";
@@ -299,6 +300,9 @@ export const initDisposableGitRepo = Effect.fn("OpenAIWorkflow.initDisposableGit
   yield* runGit(["commit", "-m", "initial fixture commit"]);
 });
 
+// Cold-restart fixtures reopen encrypted records without writing to the developer's OS keyring.
+const workflowKey = NodeCrypto.randomBytes(32);
+
 export const makeOpenAIWorkflow = Effect.fn("OpenAIWorkflow.make")(function* (
   options: OpenAIWorkflowOptions,
 ): Effect.fn.Return<OpenAIWorkflowRuntime, OpenAIWorkflowError, Scope.Scope> {
@@ -364,6 +368,7 @@ export const makeOpenAIWorkflow = Effect.fn("OpenAIWorkflow.make")(function* (
   );
 
   const layerProviderHost = ProviderHostLive.layer.pipe(
+    Layer.provide(Layer.succeed(OpenAIKeySource, async () => workflowKey)),
     Layer.provide(layerConfig),
     Layer.provide(layerSettings),
     Layer.provide(layerBackground),

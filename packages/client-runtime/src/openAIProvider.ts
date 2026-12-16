@@ -5,11 +5,14 @@ import {
   OPENAI_MICRO_USD_PER_USD,
   OPENAI_MIN_CONCURRENT_REQUESTS,
   OPENAI_MIN_MAX_OUTPUT_TOKENS,
+  type OpenAIApiBudgetSettings,
+  type OpenAIApiBudgetSettingsPatch,
   type ProviderAuthState,
   type ServerProvider,
   type ServerProviderLocalBudgetSnapshot,
 } from "@egresscode/contracts";
 import { isLocalLoopbackHost } from "@egresscode/shared/hostClassification";
+import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
@@ -24,6 +27,10 @@ import {
 } from "./connection/routes.ts";
 
 export const OPENAI_API_KEY_MAX_LENGTH = 1024 as const;
+export const OPENAI_GRANTS_URL =
+  "https://platform.openai.com/settings/organization/billing/credit-grants";
+export const OPENAI_SPEND_CONTROLS_URL =
+  "https://developers.openai.com/api/docs/guides/spend-limits";
 export const OPENAI_API_KEY_MIN_CONCURRENT_REQUESTS = OPENAI_MIN_CONCURRENT_REQUESTS;
 export const OPENAI_API_KEY_MAX_CONCURRENT_REQUESTS = OPENAI_MAX_CONCURRENT_REQUESTS;
 export const OPENAI_API_KEY_MIN_MAX_OUTPUT_TOKENS = OPENAI_MIN_MAX_OUTPUT_TOKENS;
@@ -629,6 +636,155 @@ export function computeOpenAIBudgetSummary(
     anchorDay: budget.anchorDay,
     periodStartAt: budget.periodStartAt,
     periodEndAt: budget.periodEndAt,
+  };
+}
+
+export function openAIBudgetAlert(
+  budget: Pick<
+    ServerProviderLocalBudgetSnapshot,
+    "totalCommittedMicroUsd" | "monthlySpendLimitMicroUsd"
+  >,
+) {
+  if (budget.monthlySpendLimitMicroUsd === 0) return null;
+  return (
+    [90, 75, 50].find(
+      (threshold) =>
+        budget.totalCommittedMicroUsd * 100 >= budget.monthlySpendLimitMicroUsd * threshold,
+    ) ?? null
+  );
+}
+
+export function openAIBudgetNotices(
+  budget: ServerProviderLocalBudgetSnapshot,
+  locale: string,
+  resolve: MFunctionType = mFallback,
+) {
+  const notices: string[] = [];
+  const shared = budget.sharedBudget;
+  const threshold = Math.max(
+    openAIBudgetAlert(budget) ?? 0,
+    shared ? (openAIBudgetAlert(shared) ?? 0) : 0,
+  );
+  if (threshold) notices.push(resolve(msg("Budget alert · {threshold}% committed", { threshold })));
+  if (shared?.role === "coordinator")
+    notices.push(resolve(msg("This server coordinates the shared budget.")));
+  if (shared?.role === "member") {
+    notices.push(
+      shared.available
+        ? resolve(
+            msg("Shared budget · {remaining} of {limit} remaining", {
+              remaining: formatMicroUsd(shared.remainingMicroUsd, locale),
+              limit: formatMicroUsd(shared.monthlySpendLimitMicroUsd, locale),
+            }),
+          )
+        : resolve(msg("Shared budget unavailable. Requests are blocked.")),
+    );
+  }
+  for (const grant of [budget.grant, shared?.role === "member" ? shared.grant : undefined]) {
+    if (!grant) continue;
+    const active = grant.status === "active" && (!grant.promotionalOnly || grant.noPaidBilling);
+    if (active || grant.status === "exhausted") {
+      notices.push(
+        resolve(
+          msg("Grant estimate · {organization} · {amount} remaining · Expires {expiry}", {
+            organization: grant.organizationId,
+            amount: formatMicroUsd(grant.remainingMicroUsd, locale),
+            expiry: formatOpenAIBudgetResetUtc(
+              DateTime.formatIso(DateTime.makeUnsafe(grant.expiresAtMs)),
+              locale,
+            ),
+          }),
+        ),
+      );
+      notices.push(
+        resolve(
+          msg("Balance checked {time}", {
+            time: formatOpenAIBudgetResetUtc(
+              DateTime.formatIso(DateTime.makeUnsafe(grant.asOfMs)),
+              locale,
+            ),
+          }),
+        ),
+      );
+    }
+    if (!active && grant.promotionalOnly) {
+      notices.push(
+        resolve(msg("Requests blocked. Check the grant balance, expiry and paid billing status.")),
+      );
+    } else if (!active && grant.status !== "exhausted") {
+      notices.push(resolve(msg("Current grant balance unavailable.")));
+    }
+  }
+  return [...new Set(notices)];
+}
+
+export function openAIGrantDraft(budget: OpenAIApiBudgetSettings) {
+  const grant = budget.promotionalGrant;
+  return {
+    promotionalOnly: budget.promotionalOnly ?? budget.monthlySpendLimitMicroUsd === 0,
+    organizationId: grant?.organizationId ?? "",
+    balance: grant ? formatMicroUsdInput(grant.balanceMicroUsd) : "",
+    expiry: grant
+      ? DateTime.formatIso(DateTime.makeUnsafe(grant.expiresAtMs)).slice(0, 16).replace("T", " ")
+      : "",
+    confirm: false,
+  };
+}
+
+export function openAIGrantPatch(
+  budget: OpenAIApiBudgetSettings,
+  draft: ReturnType<typeof openAIGrantDraft>,
+  feed: boolean,
+  nowMs: number,
+  monthlySpendLimitMicroUsd = budget.monthlySpendLimitMicroUsd,
+): OpenAIApiBudgetSettingsPatch | null {
+  if (!draft.promotionalOnly) {
+    return openAIGrantDraft(budget).promotionalOnly || budget.promotionalGrant
+      ? { promotionalOnly: false, promotionalGrant: null }
+      : {};
+  }
+  if (feed) return { promotionalOnly: true, promotionalGrant: null };
+  const original = openAIGrantDraft(budget);
+  if (
+    !draft.confirm &&
+    !budget.promotionalGrant &&
+    monthlySpendLimitMicroUsd === 0 &&
+    !draft.organizationId &&
+    !draft.balance &&
+    !draft.expiry
+  )
+    return budget.promotionalOnly === undefined ? {} : { promotionalOnly: true };
+  if (
+    !draft.confirm &&
+    budget.promotionalGrant &&
+    budget.promotionalOnly &&
+    original.organizationId === draft.organizationId &&
+    original.balance === draft.balance &&
+    original.expiry === draft.expiry
+  )
+    return {};
+  const organizationId = draft.organizationId.trim();
+  const balanceMicroUsd = parseUsdInputToMicroUsd(draft.balance);
+  const expiry = draft.expiry.trim().replace(" ", "T");
+  const expiresAtMs = Date.parse(expiry + ":00Z");
+  if (
+    !draft.confirm ||
+    !/^org-[A-Za-z0-9_-]{1,128}$/.test(organizationId) ||
+    balanceMicroUsd === null ||
+    !Number.isFinite(expiresAtMs) ||
+    expiresAtMs <= nowMs ||
+    DateTime.formatIso(DateTime.makeUnsafe(expiresAtMs)).slice(0, 16) !== expiry
+  )
+    return null;
+  return {
+    promotionalOnly: true,
+    promotionalGrant: {
+      organizationId,
+      balanceMicroUsd,
+      expiresAtMs,
+      asOfMs: nowMs,
+      noPaidBilling: true,
+    },
   };
 }
 

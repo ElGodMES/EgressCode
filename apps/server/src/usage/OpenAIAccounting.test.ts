@@ -36,6 +36,7 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
@@ -49,6 +50,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as OpenAIAccountingServer from "./OpenAIAccounting.ts";
+import { makeGrantFeed } from "./OpenAIGrant.ts";
 
 const isOpenAIGateError = Schema.is(OpenAIGateError);
 const isOpenAISdkError = Schema.is(OpenAISdkError);
@@ -117,6 +119,168 @@ function makeLoopbackFetchTransport(
 }
 
 describe("OpenAIAccounting durable spend and concurrency gate", () => {
+  it.effect(
+    "refreshes the grant source and blocks absent, malformed, paid, stale and depleted grants before dispatch",
+    () =>
+      Effect.gen(function* () {
+        const files = yield* FileSystem.FileSystem;
+        const path = yield* files.makeTempFileScoped();
+        const grantFeed = yield* makeGrantFeed(path);
+        const asOfMs = Date.parse("2026-12-15T10:00:00Z");
+        yield* TestClock.setTime(asOfMs);
+        const grant = {
+          balanceMicroUsd: 25_000,
+          organizationId: "org-example",
+          asOfMs,
+          expiresAtMs: asOfMs + 3_600_000,
+          noPaidBilling: true,
+        };
+        const accounting = yield* OpenAIAccountingServer.make({ grantFeed });
+        const quote = {
+          requestId: "feed-guard",
+          instanceId: INSTANCE_A,
+          modelId: astraProfile.id,
+          attribution: { openaiOrganizationId: grant.organizationId },
+          countedInputTokens: 1_000,
+          requestedMaxOutputTokens: 100,
+        };
+        const { calls, transport } = makeLoopbackFetchTransport(() => ({ status: 500, body: {} }));
+        const client = yield* createOpenAIClient({
+          apiKey: "sk-test-feed",
+          target: { organizationId: grant.organizationId },
+        }).pipe(Effect.provideService(OpenAISdkTestTransport, transport));
+        for (const payload of [
+          "",
+          "{",
+          JSON.stringify({ ...grant, noPaidBilling: false }),
+          JSON.stringify({ ...grant, balanceMicroUsd: 0 }),
+          JSON.stringify({ ...grant, asOfMs: asOfMs + 1 }),
+        ]) {
+          yield* files.writeFileString(path, payload);
+          assert.isTrue(yield* Effect.isFailure(accounting.reserve(quote)));
+          const error = yield* Effect.flip(
+            executeGatedOpenAIResponse({
+              ...quote,
+              client,
+              accounting,
+              params: { model: astraProfile.id, input: "private", max_output_tokens: 100 },
+            }),
+          );
+          assert.strictEqual(error.code, "spend_limit_exceeded");
+        }
+        assert.strictEqual(calls.length, 0);
+        yield* files.writeFileString(path, JSON.stringify(grant));
+        const otherClient = yield* createOpenAIClient({
+          apiKey: "sk-test-other",
+          target: { organizationId: "org-other" },
+        }).pipe(Effect.provideService(OpenAISdkTestTransport, transport));
+        const mismatch = yield* Effect.flip(
+          executeGatedOpenAIResponse({
+            ...quote,
+            client: otherClient,
+            accounting,
+            params: { model: astraProfile.id, input: "private", max_output_tokens: 100 },
+          }),
+        );
+        assert.strictEqual(mismatch.code, "spend_limit_exceeded");
+        assert.strictEqual(calls.length, 0);
+        yield* accounting.reserve(quote);
+        assert.strictEqual((yield* accounting.snapshot()).grant?.remainingMicroUsd, 11_000);
+        yield* accounting.settle(quote.requestId, { kind: "released_unsent", reason: "cancelled" });
+        yield* TestClock.adjust("15 minutes");
+        assert.strictEqual((yield* accounting.snapshot()).grant?.status, "stale");
+        assert.isTrue(
+          yield* Effect.isFailure(accounting.reserve({ ...quote, requestId: "stale-feed" })),
+        );
+        yield* files.writeFileString(
+          path,
+          JSON.stringify({ ...grant, asOfMs: asOfMs + 900_000, balanceMicroUsd: 12_000 }),
+        );
+        assert.strictEqual((yield* accounting.snapshot()).grant?.remainingMicroUsd, 12_000);
+        assert.isTrue(
+          yield* Effect.isFailure(accounting.reserve({ ...quote, requestId: "too-much" })),
+        );
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            Sqlite.layerMemory,
+            ServerSettings.layerTest({
+              openaiApiBudget: {
+                monthlySpendLimitMicroUsd: 1_000_000,
+                maxConcurrentRequests: 1,
+                billingPeriodAnchorDay: 1,
+                maxOutputTokens: 100,
+                promotionalOnly: true,
+              },
+            }),
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "enforces the confirmed grant across a monthly rollover, an ambiguous hold and grant expiry",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-31T23:59:59Z"));
+        const accounting = yield* OpenAIAccounting;
+        const quote = {
+          instanceId: INSTANCE_A,
+          modelId: astraProfile.id,
+          countedInputTokens: 1_000,
+          requestedMaxOutputTokens: 100,
+          attribution: { openaiOrganizationId: "org-grant" },
+        };
+        const refused = yield* Effect.flip(
+          accounting.reserve({
+            ...quote,
+            requestId: "wrong",
+            attribution: { openaiOrganizationId: "org-other" },
+          }),
+        );
+        assert.strictEqual(refused.code, "spend_limit_exceeded");
+        yield* accounting.reserve({ ...quote, requestId: "one" });
+        assert.strictEqual((yield* accounting.snapshot()).grant?.remainingMicroUsd, 0);
+        yield* accounting.settle("one", { kind: "unresolved_hold", reason: "interrupted" });
+        yield* TestClock.adjust("2 seconds");
+        assert.strictEqual((yield* accounting.snapshot()).grant?.remainingMicroUsd, 0);
+        assert.isTrue(yield* Effect.isFailure(accounting.reserve({ ...quote, requestId: "two" })));
+        yield* accounting.settle("one", {
+          kind: "settled",
+          responseId: "done",
+          usage: { inputTokens: 125, outputTokens: 0 },
+        });
+        assert.strictEqual((yield* accounting.snapshot()).grant?.remainingMicroUsd, 13_000);
+        yield* TestClock.adjust("2 hours");
+        assert.strictEqual((yield* accounting.snapshot()).grant?.status, "expired");
+        assert.isTrue(
+          yield* Effect.isFailure(
+            accounting.reserve({ ...quote, requestId: "three", countedInputTokens: 1 }),
+          ),
+        );
+      }).pipe(
+        Effect.provide(
+          makeAccountingLayer({
+            openaiApiBudget: {
+              monthlySpendLimitMicroUsd: 1_000_000,
+              billingPeriodAnchorDay: 1,
+              maxConcurrentRequests: 2,
+              maxOutputTokens: 100,
+              promotionalOnly: true,
+              promotionalGrant: {
+                organizationId: "org-grant",
+                balanceMicroUsd: 14_000,
+                asOfMs: Date.parse("2026-12-31T23:00:00Z"),
+                expiresAtMs: Date.parse("2027-01-01T01:00:00Z"),
+                noPaidBilling: true,
+              },
+            },
+          }),
+        ),
+      ),
+  );
+
   it.effect(
     "blocks generation by default under $0 cap while keeping model-list verification available",
     () =>

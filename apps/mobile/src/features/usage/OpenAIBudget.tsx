@@ -3,9 +3,10 @@ import {
   computeOpenAIBudgetSummary,
   formatMicroUsd,
   formatOpenAIBudgetResetUtc,
+  openAIBudgetNotices,
   selectEnvironmentOpenAILocalBudget,
 } from "@egresscode/client-runtime/openai-provider";
-import { T, useGT, useLocale } from "gt-react-native";
+import { T, useGT, useLocale, useMessages } from "gt-react-native";
 import { View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
@@ -19,6 +20,7 @@ export interface OpenAIBudgetProps {
 export function OpenAIBudget({ providers, localBudget, environmentLabel }: OpenAIBudgetProps) {
   const gt = useGT();
   const locale = useLocale();
+  const messages = useMessages();
   const snapshot =
     localBudget !== undefined
       ? localBudget
@@ -83,6 +85,11 @@ export function OpenAIBudget({ providers, localBudget, environmentLabel }: OpenA
         </Text>
       </View>
 
+      {openAIBudgetNotices(snapshot, locale, messages).map((notice) => (
+        <Text key={notice} accessibilityLiveRegion="polite" className="text-xs text-foreground">
+          {notice}
+        </Text>
+      ))}
       {summary.blockedByZeroCap ? (
         <Text accessibilityRole="alert" className="text-xs font-ec-semibold text-danger-foreground">
           <T>$0 cap blocks OpenAI API generation until increased.</T>

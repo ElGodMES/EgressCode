@@ -9,15 +9,21 @@ import {
 } from "@egresscode/contracts";
 import {
   formatMicroUsdInput,
+  OPENAI_GRANTS_URL,
+  OPENAI_SPEND_CONTROLS_URL,
+  openAIGrantDraft,
+  openAIGrantPatch,
+  selectEnvironmentOpenAILocalBudget,
   parseBoundedIntInput,
   parseUsdInputToMicroUsd,
 } from "@egresscode/client-runtime/openai-provider";
 import { T, useGT } from "gt-react-native";
 import { useState } from "react";
-import { TextInput, View } from "react-native";
+import { Linking, TextInput, View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
 import { ControlPill } from "../../components/ui/ControlPill";
+import { ThemedSwitch } from "../../components/ui/ThemedSwitch";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { OpenAIBudget } from "../usage/OpenAIBudget";
@@ -28,7 +34,7 @@ export interface OpenAIProviderSettingsProps {
   readonly providers: ReadonlyArray<ServerProvider>;
 }
 
-interface MobileBudgetDraftState {
+interface MobileBudgetDraftState extends ReturnType<typeof openAIGrantDraft> {
   readonly key: string;
   readonly limitUsd: string;
   readonly anchorDay: string;
@@ -64,8 +70,10 @@ export function OpenAIProviderSettings({ environment, providers }: OpenAIProvide
     serverEnvironment.updateSettings.permissionAtom(environmentId),
   );
 
-  const settingsKey = `${environmentId}:${budget.monthlySpendLimitMicroUsd}:${budget.billingPeriodAnchorDay}:${budget.maxConcurrentRequests}:${budget.maxOutputTokens}`;
+  const feed = selectEnvironmentOpenAILocalBudget(providers)?.grant?.source === "feed";
+  const settingsKey = JSON.stringify([environmentId, budget, feed]);
   const serverDraft: MobileBudgetDraftState = {
+    ...openAIGrantDraft(budget),
     key: settingsKey,
     limitUsd: formatMicroUsdInput(budget.monthlySpendLimitMicroUsd),
     anchorDay: String(budget.billingPeriodAnchorDay),
@@ -132,6 +140,14 @@ export function OpenAIProviderSettings({ environment, providers }: OpenAIProvide
       return;
     }
 
+    const grantPatch = openAIGrantPatch(budget, draft, feed, Date.now(), parsedLimit);
+    if (!grantPatch) {
+      setError(
+        gt("Check the grant organization, balance and future UTC expiry, then confirm billing."),
+      );
+      setSavedMessage(null);
+      return;
+    }
     setSaving(true);
     setError(null);
     setSavedMessage(null);
@@ -142,6 +158,7 @@ export function OpenAIProviderSettings({ environment, providers }: OpenAIProvide
           input: {
             patch: {
               openaiApiBudget: {
+                ...grantPatch,
                 monthlySpendLimitMicroUsd: parsedLimit,
                 billingPeriodAnchorDay: parsedAnchorDay,
                 maxConcurrentRequests: parsedConcurrency,
@@ -238,6 +255,87 @@ export function OpenAIProviderSettings({ environment, providers }: OpenAIProvide
           />
         </View>
 
+        <View className="flex-row items-center gap-2">
+          <Text className="flex-1 text-sm font-ec-semibold text-foreground">
+            {gt("Promotional credits only")}
+          </Text>
+          <ThemedSwitch
+            accessibilityLabel={gt("Promotional credits only")}
+            disabled={controlsDisabled}
+            value={draft.promotionalOnly}
+            onValueChange={(promotionalOnly) => updateDraft({ promotionalOnly, confirm: false })}
+          />
+        </View>
+        <Text className="text-xs text-foreground-muted">
+          {gt(
+            "Use a dedicated organization without paid credits or auto recharge. Egress Code estimates usage and cannot verify OpenAI billing.",
+          )}
+        </Text>
+        {draft.promotionalOnly &&
+          (feed ? (
+            <Text className="text-xs text-foreground-muted">
+              {gt("Grant data comes from the server’s balance feed.")}
+            </Text>
+          ) : (
+            <>
+              {(
+                [
+                  ["organizationId", gt("Grant organization ID")],
+                  ["balance", gt("Remaining grant (USD)")],
+                  ["expiry", gt("Expires (UTC, YYYY-MM-DD HH:mm)")],
+                ] as const
+              ).map(([field, label]) => (
+                <View key={field} className="gap-1">
+                  <Text className="text-xs text-foreground-muted">{label}</Text>
+                  <TextInput
+                    accessibilityLabel={label}
+                    className="rounded-lg border border-border-subtle px-3 py-2 text-base text-foreground"
+                    keyboardType={field === "balance" ? "decimal-pad" : "default"}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    editable={!controlsDisabled}
+                    value={draft[field]}
+                    onChangeText={(value) => updateDraft({ [field]: value, confirm: false })}
+                  />
+                </View>
+              ))}
+              <View className="flex-row items-center gap-2">
+                <Text className="flex-1 text-xs text-foreground-muted">
+                  {gt(
+                    "I checked the balance and confirmed no paid billing or auto recharge. Valid for 24 hours.",
+                  )}
+                </Text>
+                <ThemedSwitch
+                  accessibilityLabel={gt(
+                    "I checked the balance and confirmed no paid billing or auto recharge. Valid for 24 hours.",
+                  )}
+                  disabled={controlsDisabled}
+                  value={draft.confirm}
+                  onValueChange={(confirm) => updateDraft({ confirm })}
+                />
+              </View>
+            </>
+          ))}
+        <Text className="text-xs text-foreground-muted">
+          {gt("Turn off auto recharge and set alerts at 50%, 75% and 90% in OpenAI.")}
+        </Text>
+        <View className="flex-row flex-wrap gap-3">
+          {(
+            [
+              [OPENAI_GRANTS_URL, gt("OpenAI credit grants")],
+              [OPENAI_SPEND_CONTROLS_URL, gt("Set project and key limits")],
+            ] as const
+          ).map(([url, label]) => (
+            <Text
+              key={url}
+              accessibilityRole="link"
+              className="text-xs text-foreground underline"
+              onPress={() => void Linking.openURL(url).catch(() => undefined)}
+            >
+              {label}
+            </Text>
+          ))}
+        </View>
         {error ? (
           <Text accessibilityRole="alert" className="text-xs text-danger-foreground">
             {error}
