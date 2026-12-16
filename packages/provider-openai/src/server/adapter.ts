@@ -3076,16 +3076,20 @@ export const makeOpenAIAdapterV2 = Effect.fn("OpenAIAdapterV2.make")(function* (
                                   yield* emitToolRow("failed", toolOutputText);
                                 } else {
                                   const res = cmdOutcome.success;
-                                  const combined = [
-                                    res.stdout,
-                                    res.stderr.length > 0 ? `[stderr]\n${res.stderr}` : "",
-                                    res.timedOut ? "[timed out]" : "",
-                                    res.truncated ? "[output truncated]" : "",
+                                  const output = [
                                     `exitCode=${res.exitCode ?? "null"}`,
+                                    res.timedOut ? "[timed out]" : "",
+                                    res.stderr.length > 0 ? `[stderr]\n${res.stderr}` : "",
+                                    res.stdout.length > 0 ? `[stdout]\n${res.stdout}` : "",
                                   ]
                                     .filter((part) => part.length > 0)
-                                    .join("\n")
-                                    .slice(0, MAX_COMMAND_OUTPUT_DISPLAY_CHARS);
+                                    .join("\n");
+                                  const truncationMarker = "\n[output truncated]";
+                                  const combined =
+                                    res.truncated ||
+                                    output.length > MAX_COMMAND_OUTPUT_DISPLAY_CHARS
+                                      ? `${output.slice(0, MAX_COMMAND_OUTPUT_DISPLAY_CHARS - truncationMarker.length)}${truncationMarker}`
+                                      : output;
                                   if (isEffectful && res.timedOut) {
                                     const uncertainDetail = `Command "${approvedRunCommand!.command}" timed out while running; side effects are unknown and it was not retried automatically.\n${combined}`;
                                     yield* emitToolRow("failed", uncertainDetail, res.exitCode);

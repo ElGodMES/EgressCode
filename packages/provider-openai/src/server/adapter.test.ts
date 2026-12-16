@@ -1078,9 +1078,9 @@ describe("OpenAI Responses V2 adapter", () => {
                   Effect.sync(() => {
                     commandCalls.push(cmdInput);
                     return {
-                      exitCode: 0,
-                      stdout: "ran",
-                      stderr: "",
+                      exitCode: 101,
+                      stdout: "s".repeat(33_000),
+                      stderr: "error[E0308]: mismatched types",
                       timedOut: false,
                       truncated: false,
                       resolvedCwd: "/workspace",
@@ -1165,6 +1165,27 @@ describe("OpenAI Responses V2 adapter", () => {
           assert.strictEqual(approvalCount, 2);
           assert.strictEqual(commandCalls.length, 1);
           assert.isTrue(commandCalls[0]?.explicitOneShotConsent);
+
+          const responseRequests = openaiServer.requests.filter((r) =>
+            r.path.endsWith("/responses"),
+          );
+          assert.strictEqual(responseRequests.length, 2);
+          const continuationInput = (responseRequests[1]?.body.input ?? []) as Array<
+            Record<string, unknown>
+          >;
+          const cmd1Output = continuationInput.find(
+            (item) => item.type === "function_call_output" && item.call_id === "call_cmd_1",
+          );
+          assert.isDefined(cmd1Output);
+          assert.isString(cmd1Output?.output);
+          const cmd1Text = cmd1Output!.output as string;
+          assert.isAtMost(cmd1Text.length, 32_000);
+          assert.isTrue(
+            cmd1Text.startsWith(
+              "exitCode=101\n[stderr]\nerror[E0308]: mismatched types\n[stdout]\n",
+            ),
+          );
+          assert.isTrue(cmd1Text.endsWith("\n[output truncated]"));
         }),
       ).pipe(
         Effect.provide(
@@ -4979,6 +5000,308 @@ describe("OpenAI Responses V2 adapter", () => {
         ),
       ),
     ),
+  );
+
+  it.effect(
+    "preserves exitCode, timeout status, labeled stderr/stdout, and bounded truncation marker on host clipping and timeout",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const instanceId = ProviderInstanceId.make("openai");
+          const projectId = ProjectId.make("proj-cmd-clip");
+          const threadId = ThreadId.make("thread-cmd-clip");
+          const accounting = makeFakeAccountingService();
+          const historyStore = yield* OpenAIHistoryStore;
+          const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+          const recordedResponseBodies: Array<Record<string, unknown>> = [];
+          let commandInvocation = 0;
+
+          const commandHost = {
+            run: (_input: OpenAICommandRunInput) =>
+              Effect.sync(() => {
+                commandInvocation += 1;
+                if (commandInvocation === 1) {
+                  return {
+                    stdout: "h".repeat(31_990),
+                    stderr: "",
+                    exitCode: 0,
+                    timedOut: false,
+                    truncated: true,
+                    resolvedCwd: "/workspace",
+                  };
+                }
+                return {
+                  stdout: "t".repeat(33_000),
+                  stderr: "timed out diagnostic",
+                  exitCode: null,
+                  timedOut: true,
+                  truncated: true,
+                  resolvedCwd: "/workspace",
+                };
+              }),
+          };
+
+          const providerHost: OpenAIProviderHostService = {
+            ...makeFakeProviderHost(
+              new Map([
+                [
+                  threadId,
+                  makeThreadAuthority(threadId, projectId, { runtimeMode: "full-access" }),
+                ],
+              ]),
+            ),
+            createLongTimeoutMcpFetch: () => ({
+              fetch: async (_input, init) => {
+                if (init?.method === "DELETE") return new Response(null, { status: 204 });
+                const payload = JSON.parse(String(init?.body ?? "{}")) as {
+                  id?: number;
+                  method?: string;
+                };
+                if (payload.method === "initialize") {
+                  return Response.json(
+                    {
+                      jsonrpc: "2.0",
+                      id: payload.id,
+                      result: { protocolVersion: OPENAI_MCP_PROTOCOL_VERSION, capabilities: {} },
+                    },
+                    { headers: { "mcp-session-id": "mcp-cmd-clip" } },
+                  );
+                }
+                if (payload.method === "notifications/initialized") {
+                  return new Response(null, { status: 202 });
+                }
+                if (payload.method === "tools/list") {
+                  return Response.json({
+                    jsonrpc: "2.0",
+                    id: payload.id,
+                    result: { tools: [] },
+                  });
+                }
+                return new Response(null, { status: 404 });
+              },
+              close: async () => undefined,
+            }),
+          };
+
+          let responsesCall = 0;
+          const sdkFetch: typeof globalThis.fetch = async (input, init) => {
+            const url = String(input);
+            if (url.endsWith("/models")) {
+              return Response.json({
+                object: "list",
+                data: [{ id: "gpt-6.2-sol", created: 1_700 }],
+              });
+            }
+            if (url.endsWith("/responses/input_tokens")) {
+              return Response.json({ object: "response.input_tokens", input_tokens: 100 });
+            }
+            if (url.endsWith("/responses")) {
+              const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+              recordedResponseBodies.push(body);
+              const idx = responsesCall++;
+              if (idx === 0) {
+                return new Response(
+                  sseEvent({
+                    type: "response.completed",
+                    sequence_number: 1,
+                    response: {
+                      id: "resp_clip_0",
+                      status: "completed",
+                      output: [
+                        {
+                          id: "fc_clip_1",
+                          type: "function_call",
+                          call_id: "call_cmd_host_clip",
+                          name: "run_command",
+                          arguments: JSON.stringify({ command: "cargo", args: ["check"] }),
+                        },
+                      ],
+                      usage: { input_tokens: 100, output_tokens: 20, total_tokens: 120 },
+                    },
+                  }),
+                  { status: 200, headers: { "content-type": "text/event-stream" } },
+                );
+              }
+              return new Response(
+                sseEvent({
+                  type: "response.completed",
+                  sequence_number: 1,
+                  response: {
+                    id: "resp_clip_1",
+                    status: "completed",
+                    output: [
+                      {
+                        id: "fc_clip_2",
+                        type: "function_call",
+                        call_id: "call_cmd_timeout",
+                        name: "run_command",
+                        arguments: JSON.stringify({ command: "cargo", args: ["test"] }),
+                      },
+                    ],
+                    usage: { input_tokens: 120, output_tokens: 20, total_tokens: 140 },
+                  },
+                }),
+                { status: 200, headers: { "content-type": "text/event-stream" } },
+              );
+            }
+            return new Response(null, { status: 404 });
+          };
+
+          yield* mcpSessions.set({
+            environmentId: EnvironmentId.make("env-1"),
+            threadId,
+            providerSessionId: "ps-cmd-clip",
+            providerInstanceId: instanceId,
+            endpoint: "http://127.0.0.1:43214/mcp",
+            authorizationHeader: "Bearer cmd-clip-secret-1234",
+            browserToolsAvailable: false,
+          });
+
+          yield* seedLoopbackApiKey(instanceId, "sk-cmd-clip-secret-1234567890");
+          const driver = makeOpenAIDriver();
+          const instance = yield* driver
+            .create({
+              instanceId,
+              displayName: "OpenAI API",
+              enabled: true,
+              environment: [],
+              config: driver.defaultConfig(),
+            })
+            .pipe(
+              Effect.provideService(OpenAIAccounting, accounting.service),
+              Effect.provideService(OpenAIHistoryStore, historyStore),
+              Effect.provideService(OpenAIProviderHost, providerHost),
+              Effect.provideService(OpenAICommandHost, commandHost),
+              Effect.provideService(OpenAISdkTestTransport, { fetch: sdkFetch }),
+            );
+          const snap = yield* instance.snapshot.refresh;
+          assert.strictEqual(snap.status, "ready");
+
+          const session = yield* instance.orchestrationAdapter!.openSession({
+            threadId,
+            providerSessionId: ProviderSessionId.make("ps-cmd-clip"),
+            modelSelection: { instanceId, model: "gpt-6.2-sol" },
+            runtimePolicy: {
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              cwd: "/workspace",
+            },
+          });
+          const providerThread = yield* session.ensureThread({
+            threadId,
+            modelSelection: { instanceId, model: "gpt-6.2-sol" },
+            runtimePolicy: {
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              cwd: "/workspace",
+            },
+          });
+
+          const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+          const terminalDeferred = yield* Deferred.make<ProviderAdapter.ProviderAdapterV2Event>();
+          const fiber = yield* Stream.runForEach(session.events, (event) =>
+            Effect.gen(function* () {
+              events.push(event);
+              if (
+                event.type === "runtime_request.updated" &&
+                event.runtimeRequest.status === "pending"
+              ) {
+                yield* session.respondToRuntimeRequest({
+                  requestId: event.runtimeRequest.id,
+                  decision: "accept",
+                });
+              }
+              if (event.type === "turn.terminal") {
+                yield* Deferred.succeed(terminalDeferred, event).pipe(Effect.ignore);
+              }
+            }),
+          ).pipe(Effect.forkScoped);
+
+          yield* session.startTurn({
+            appThread: makeAppThread(instanceId, threadId, projectId, {
+              runtimeMode: "full-access",
+            }),
+            threadId,
+            runId: RunId.make("run-cmd-clip"),
+            runOrdinal: 1,
+            providerTurnOrdinal: 1,
+            attemptId: RunAttemptId.make("att-cmd-clip"),
+            rootNodeId: NodeId.make("node-cmd-clip"),
+            providerThread,
+            message: {
+              messageId: MessageId.make("msg-cmd-clip"),
+              text: "Run commands",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+            },
+            modelSelection: { instanceId, model: "gpt-6.2-sol" },
+            runtimePolicy: {
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              cwd: "/workspace",
+            },
+          });
+
+          const terminal = yield* Deferred.await(terminalDeferred);
+          yield* Fiber.interrupt(fiber);
+
+          // Host-clipped first command fits within 32,000 chars including marker in continuation request.
+          assert.strictEqual(recordedResponseBodies.length, 2);
+          const secondInput = (recordedResponseBodies[1]?.input ?? []) as Array<
+            Record<string, unknown>
+          >;
+          const hostClipOutput = secondInput.find(
+            (item) => item.type === "function_call_output" && item.call_id === "call_cmd_host_clip",
+          );
+          assert.isDefined(hostClipOutput);
+          const hostClipText = hostClipOutput!.output as string;
+          assert.isAtMost(hostClipText.length, 32_000);
+          assert.isTrue(hostClipText.startsWith("exitCode=0\n[stdout]\n"));
+          assert.isTrue(hostClipText.endsWith("\n[output truncated]"));
+
+          // Timed-out second command still aborts turn and retains status, timeout, stderr, stdout, and marker.
+          assert.strictEqual(terminal.type, "turn.terminal");
+          if (terminal.type === "turn.terminal") {
+            assert.strictEqual(terminal.status, "failed");
+          }
+          const failedTimeoutItem = events.find(
+            (e) =>
+              e.type === "turn_item.updated" &&
+              e.turnItem.type === "command_execution" &&
+              e.turnItem.status === "failed",
+          );
+          assert.isDefined(failedTimeoutItem);
+          if (
+            failedTimeoutItem?.type === "turn_item.updated" &&
+            failedTimeoutItem.turnItem.type === "command_execution"
+          ) {
+            const timeoutPrefix =
+              'Command "cargo" timed out while running; side effects are unknown and it was not retried automatically.\n';
+            const detail = failedTimeoutItem.turnItem.output ?? "";
+            assert.isTrue(detail.startsWith(timeoutPrefix));
+            const combinedPayload = detail.slice(timeoutPrefix.length);
+            assert.isAtMost(combinedPayload.length, 32_000);
+            assert.isTrue(
+              combinedPayload.startsWith(
+                "exitCode=null\n[timed out]\n[stderr]\ntimed out diagnostic\n[stdout]\n",
+              ),
+            );
+            assert.isTrue(combinedPayload.endsWith("\n[output truncated]"));
+          }
+        }),
+      ).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
+            NodeServices.layer,
+            NodeCrypto.layer,
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            layerInMemoryOpenAIHistoryStore,
+          ),
+        ),
+      ),
   );
 
   it.effect(
