@@ -1,4 +1,6 @@
+import { useAtomValue } from "@effect/atom-react";
 import { thrownErrorMessage } from "@egresscode/client-runtime/errors";
+import { GEMINI_API_KEYS_DOCS_URL } from "@egresscode/client-runtime/openai-provider";
 import { m as resolveMessage } from "~/i18n/messages";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 
@@ -16,6 +18,7 @@ import type { ProviderClientDefinition } from "@egresscode/provider-core/client"
 import {
   type AcpRegistrySearchAgent,
   AuthProvidersManageScope,
+  type GeminiAuthMode,
   ProviderInstanceId,
   ProviderDriverKind,
   type EnvironmentId,
@@ -32,6 +35,8 @@ import {
 import { cn } from "../../lib/utils";
 import { normalizeProviderAccentColor } from "../../providerInstances";
 import { managedInstanceLocks, useManagedPolicy } from "../../state/managedPolicy";
+import { useEnvironmentQuery } from "../../state/query";
+import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "../../state/server";
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
 import { Button } from "../ui/button";
 import { ChatGptConnectionButton } from "./ChatGptConnectionButton";
@@ -60,6 +65,7 @@ import {
 } from "./AddProviderInstanceDialog.logic";
 import { AddProviderInstanceWizardSteps } from "./AddProviderInstanceWizardSteps";
 import { AcpRegistrySearchStep, useAcpRegistrySearch } from "./AcpRegistrySearchStep";
+import { ProviderAuthenticationSection } from "./ProviderAuthenticationSection";
 import { ProviderWizardAuthenticationStep } from "./ProviderWizardAuthenticationStep";
 import { resolveOfficialAcpRegistryIconUrl } from "./AcpRegistryIcon";
 import { AddManagedCodexAccountDialog } from "./CodexSetupSection";
@@ -158,6 +164,68 @@ interface AddProviderInstanceDialogProps {
   readonly initialDriver?: ProviderDriverKind;
 }
 
+function GeminiWizardApiKeyStep({
+  environmentId,
+  environmentLabel,
+  instanceId,
+  onFinish,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly environmentLabel: string;
+  readonly instanceId: ProviderInstanceId;
+  readonly onFinish: () => void;
+}) {
+  const gt = useGT();
+  const providers =
+    useAtomValue(serverEnvironment.providersValueAtom(environmentId)) ?? EMPTY_SERVER_PROVIDERS;
+  const provider = providers.find((candidate) => candidate.instanceId === instanceId);
+  const query = useEnvironmentQuery(
+    serverEnvironment.providerAuthState({ environmentId, input: { instanceId } }),
+    useMessages(),
+  );
+  const auth = query.data;
+  const verifying = auth?.phase === "starting" || auth?.phase === "verifying";
+  const signedIn =
+    (provider?.auth.status === "authenticated" && provider.auth.type === "api-key") ||
+    (provider?.auth.status === "unknown" && auth?.phase === "succeeded");
+
+  return (
+    <>
+      <WizardPanel className="min-h-72">
+        <SettingsGroup variant="plain">
+          {provider ? (
+            <ProviderAuthenticationSection
+              environmentId={environmentId}
+              environmentLabel={environmentLabel}
+              instanceId={instanceId}
+              provider={provider}
+              readOnly={false}
+              autoStart
+            />
+          ) : (
+            <SettingsRow
+              title={gt("Google Cloud API key")}
+              description={gt("Preparing Gemini API on {environment}...", {
+                environment: environmentLabel,
+              })}
+            />
+          )}
+        </SettingsGroup>
+      </WizardPanel>
+      <WizardFooter>
+        <Button
+          size="sm"
+          variant={signedIn ? "default" : "outline"}
+          disabled={verifying}
+          onClick={onFinish}
+        >
+          {signedIn ? gt("Done") : gt("Skip for now")}
+        </Button>
+      </WizardFooter>
+    </>
+  );
+}
+
 export function AddProviderInstanceDialog({
   open,
   environmentId,
@@ -203,7 +271,9 @@ export function AddProviderInstanceDialog({
   const [showMoreProviders, setShowMoreProviders] = useState(initialShowMoreProviders);
   const [configByDriver, setConfigByDriver] = useState<Record<string, Record<string, unknown>>>({});
   const [openAIEnabled, setOpenAIEnabled] = useState(false);
-  const [geminiEnabled, setGeminiEnabled] = useState(false);
+  const [geminiAuthMode, setGeminiAuthMode] = useState<GeminiAuthMode>("api-key");
+  const [geminiEnabledOverride, setGeminiEnabledOverride] = useState<boolean | null>(null);
+  const geminiEnabled = geminiEnabledOverride ?? geminiAuthMode === "api-key";
   const [hasAttemptedSubmit, setHasAttemptedSubmit] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [createdInstanceId, setCreatedInstanceId] = useState<ProviderInstanceId | null>(null);
@@ -251,6 +321,8 @@ export function AddProviderInstanceDialog({
   const previewLabel = label.trim() || gt("{provider} Workspace", { provider: driverOption.label });
 
   const configDraft = configByDriver[driver] ?? EMPTY_CONFIG_DRAFT;
+  const effectiveConfigDraft =
+    driver === "gemini" ? { ...configDraft, authMode: geminiAuthMode } : configDraft;
   const isLocalAcp = isAcpRegistry && isManualAcpConfiguration && configDraft.source === "local";
   const localCommandPath =
     typeof configDraft.commandPath === "string" ? configDraft.commandPath.trim() : "";
@@ -270,6 +342,10 @@ export function AddProviderInstanceDialog({
       ] as const)
     : ([driverOption.label, previewLabel, null] as const);
   const setConfigDraft = (config: Record<string, unknown> | undefined) => {
+    if (driver === "gemini") {
+      const nextAuthMode: GeminiAuthMode = config?.authMode === "api-key" ? "api-key" : "adc";
+      setGeminiAuthMode(nextAuthMode);
+    }
     setConfigByDriver((existing) => {
       const next = { ...existing };
       if (config === undefined || Object.keys(config).length === 0) {
@@ -396,13 +472,18 @@ export function AddProviderInstanceDialog({
     setHasAttemptedSubmit(true);
     if (instanceIdError !== null || (isAcpRegistry && acpSelectionError !== null)) return;
 
+    const rawGeminiConfig = { ...configByDriver[driver] };
+    if (geminiAuthMode === "api-key") {
+      delete rawGeminiConfig.gcpProjectId;
+    }
+    delete rawGeminiConfig.apiKey;
     const config =
       driver === "codex"
         ? { ...configByDriver[driver], setupMode: "existing" }
         : driver === "openai"
           ? { ...configByDriver[driver], enabled: openAIEnabled }
           : driver === "gemini"
-            ? { ...configByDriver[driver], enabled: geminiEnabled }
+            ? { ...rawGeminiConfig, authMode: geminiAuthMode, enabled: geminiEnabled }
             : (configByDriver[driver] ?? {});
     const hasConfig = Object.keys(config).length > 0;
     const normalizedAccentColor = normalizeProviderAccentColor(accentColor);
@@ -436,7 +517,10 @@ export function AddProviderInstanceDialog({
       return;
     }
     onCreated?.(brandedId, driver);
-    if (isAcpRegistry && !isLocalAcp) {
+    if (
+      (isAcpRegistry && !isLocalAcp) ||
+      (driver === "gemini" && geminiAuthMode === "api-key" && geminiEnabled)
+    ) {
       setCreatedInstanceId(brandedId);
       setIsSaving(false);
       setWizardStep(2);
@@ -497,12 +581,21 @@ export function AddProviderInstanceDialog({
         </WizardHeader>
 
         {createdInstanceId ? (
-          <ProviderWizardAuthenticationStep
-            environmentId={environmentId}
-            environmentLabel={environmentLabel}
-            instanceId={createdInstanceId}
-            onFinish={() => onOpenChange(false)}
-          />
+          driver === "gemini" ? (
+            <GeminiWizardApiKeyStep
+              environmentId={environmentId}
+              environmentLabel={environmentLabel}
+              instanceId={createdInstanceId}
+              onFinish={() => onOpenChange(false)}
+            />
+          ) : (
+            <ProviderWizardAuthenticationStep
+              environmentId={environmentId}
+              environmentLabel={environmentLabel}
+              instanceId={createdInstanceId}
+              onFinish={() => onOpenChange(false)}
+            />
+          )
         ) : (
           <>
             <WizardPanel className={cn(isAcpRegistry && wizardStep === identityStep && "min-h-72")}>
@@ -778,17 +871,34 @@ export function AddProviderInstanceDialog({
                         </label>
                       }
                       description={
-                        <T>
-                          Direct Gemini API requests bill your Google Cloud project via global
-                          Vertex AI using server ADC, separate from Antigravity and OpenAI API. Set
-                          a project ID and raise the $0 USD limit next.
-                        </T>
+                        geminiAuthMode === "api-key" ? (
+                          <T>
+                            Uses Vertex AI express mode with a Google Cloud API key (no project ID
+                            or CLI), separate from Antigravity and OpenAI. Paste your key and raise
+                            the $0 limit next.{" "}
+                            <a
+                              href={GEMINI_API_KEYS_DOCS_URL}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="underline hover:text-foreground"
+                            >
+                              API key docs
+                            </a>
+                          </T>
+                        ) : (
+                          <T>
+                            Bills your Google Cloud project via Vertex AI using server ADC, separate
+                            from Antigravity and OpenAI. Ensures Google Cloud CLI on{" "}
+                            <Var>{environmentLabel}</Var>. Set a project ID and raise the $0 limit
+                            next.
+                          </T>
+                        )
                       }
                       control={
                         <Switch
                           id="add-provider-gemini-enabled"
                           checked={geminiEnabled}
-                          onCheckedChange={(checked) => setGeminiEnabled(Boolean(checked))}
+                          onCheckedChange={(checked) => setGeminiEnabledOverride(Boolean(checked))}
                           aria-label={gt("Enable Gemini API")}
                         />
                       }
@@ -796,7 +906,7 @@ export function AddProviderInstanceDialog({
                   ) : null}
                   <ProviderSettingsForm
                     definition={driverOption}
-                    value={configDraft}
+                    value={effectiveConfigDraft}
                     idPrefix={`add-provider-${driver}`}
                     variant="settings"
                     onChange={setConfigDraft}
@@ -860,7 +970,9 @@ export function AddProviderInstanceDialog({
                     ? gt("Adding...")
                     : isAcpRegistry && !isLocalAcp
                       ? gt("Continue to sign-in")
-                      : gt("Add instance")}
+                      : driver === "gemini" && geminiAuthMode === "api-key" && geminiEnabled
+                        ? gt("Continue to API key")
+                        : gt("Add instance")}
                 </Button>
               )}
             </WizardFooter>

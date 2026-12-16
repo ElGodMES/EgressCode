@@ -3,6 +3,7 @@ import {
   GEMINI_MICRO_USD_PER_USD,
   ProviderInstanceId,
   type GeminiApiBudgetSettings,
+  type GeminiAuthMode,
   type ServerProviderUsageLimits,
 } from "@egresscode/contracts";
 import * as NodeSqliteClient from "@egresscode/shared/nodeSqliteClient";
@@ -38,6 +39,11 @@ export interface GeminiModelPricing {
   readonly outputUsdPer1M: number;
 }
 
+interface GeminiModelLongContextPricing extends GeminiModelPricing {
+  /** Inclusive prompt token threshold; strictly greater input token counts use these rates. */
+  readonly inputTokenThreshold: number;
+}
+
 export interface GeminiModelProfile {
   readonly id: string;
   readonly name: string;
@@ -48,6 +54,7 @@ export interface GeminiModelProfile {
   readonly contextWindowTokens: number;
   readonly maxOutputTokens: number;
   readonly pricing: GeminiModelPricing;
+  readonly longContextPricing?: GeminiModelLongContextPricing | undefined;
 }
 
 /**
@@ -87,13 +94,72 @@ export const GEMINI_MODEL_PROFILES: ReadonlyArray<GeminiModelProfile> = [
   },
 ];
 
+/**
+ * Documented Vertex AI express mode text-only pricing catalog for Google Cloud API key mode
+ * (per docs.cloud.google.com/gemini/platform/models/start/express-mode and cloud.google.com/model-garden/pricing).
+ */
+export const GEMINI_EXPRESS_MODEL_PROFILES: ReadonlyArray<GeminiModelProfile> = [
+  {
+    id: "gemini-3-flash-preview",
+    name: "Gemini 3 Flash Preview",
+    shortName: "3 Flash Preview",
+    endpoint: "global",
+    pricingTier: "standard",
+    supportedModalities: ["text"],
+    contextWindowTokens: 1_048_576,
+    maxOutputTokens: 65_536,
+    pricing: {
+      inputUsdPer1M: 0.5,
+      cachedInputUsdPer1M: 0.05,
+      outputUsdPer1M: 3,
+    },
+  },
+  {
+    id: "gemini-3.1-pro-preview",
+    name: "Gemini 3.1 Pro Preview",
+    shortName: "3.1 Pro Preview",
+    endpoint: "global",
+    pricingTier: "standard",
+    supportedModalities: ["text"],
+    contextWindowTokens: 1_048_576,
+    maxOutputTokens: 65_536,
+    pricing: {
+      inputUsdPer1M: 2,
+      cachedInputUsdPer1M: 0.2,
+      outputUsdPer1M: 12,
+    },
+    longContextPricing: {
+      inputTokenThreshold: 200_000,
+      inputUsdPer1M: 4,
+      cachedInputUsdPer1M: 0.4,
+      outputUsdPer1M: 18,
+    },
+  },
+];
+
 const GEMINI_MODEL_PROFILE_BY_ID = new Map<string, GeminiModelProfile>(
   GEMINI_MODEL_PROFILES.map((profile) => [profile.id, profile]),
 );
 
-export function getGeminiModelProfile(modelId: string): GeminiModelProfile | undefined {
-  return GEMINI_MODEL_PROFILE_BY_ID.get(modelId.trim());
+const GEMINI_EXPRESS_MODEL_PROFILE_BY_ID = new Map<string, GeminiModelProfile>(
+  GEMINI_EXPRESS_MODEL_PROFILES.map((profile) => [profile.id, profile]),
+);
+
+export function getGeminiModelProfile(
+  modelId: string,
+  authMode: GeminiAuthMode = "adc",
+): GeminiModelProfile | undefined {
+  const catalog =
+    authMode === "api-key" ? GEMINI_EXPRESS_MODEL_PROFILE_BY_ID : GEMINI_MODEL_PROFILE_BY_ID;
+  return catalog.get(modelId.trim());
 }
+
+const GeminiLongContextRateSnapshot = Schema.Struct({
+  inputTokenThreshold: Schema.Int.check(Schema.isGreaterThan(0)),
+  inputMicroUsdPer1M: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  cachedInputMicroUsdPer1M: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  outputMicroUsdPer1M: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+});
 
 export const GeminiRateSnapshot = Schema.Struct({
   modelId: Schema.String,
@@ -102,6 +168,7 @@ export const GeminiRateSnapshot = Schema.Struct({
   inputMicroUsdPer1M: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   cachedInputMicroUsdPer1M: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   outputMicroUsdPer1M: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  longContext: Schema.optionalKey(GeminiLongContextRateSnapshot),
 });
 export type GeminiRateSnapshot = typeof GeminiRateSnapshot.Type;
 
@@ -234,6 +301,7 @@ export interface GeminiRequestAttribution {
 export interface GeminiRequestQuote {
   readonly requestId: GeminiRequestId;
   readonly instanceId: ProviderInstanceId;
+  readonly authMode?: GeminiAuthMode | undefined;
   readonly modelId: string;
   readonly countedInputTokens: number;
   readonly requestedMaxOutputTokens?: number | undefined;
@@ -377,16 +445,37 @@ export function geminiMicroUsdToUsd(microUsd: number): number {
   return microUsd / GEMINI_MICRO_USD_PER_USD;
 }
 
-export function snapshotGeminiModelRates(profile: GeminiModelProfile): GeminiRateSnapshot {
+export function snapshotGeminiModelRates(
+  profile: GeminiModelProfile,
+  countedInputTokens?: number,
+): GeminiRateSnapshot {
+  const longContext = profile.longContextPricing;
+  const useLongContext =
+    longContext !== undefined &&
+    countedInputTokens !== undefined &&
+    countedInputTokens > longContext.inputTokenThreshold;
+  const activePricing = useLongContext ? longContext : profile.pricing;
   return {
     modelId: profile.id,
     endpoint: profile.endpoint,
     pricingTier: profile.pricingTier,
-    inputMicroUsdPer1M: Math.round(profile.pricing.inputUsdPer1M * GEMINI_MICRO_USD_PER_USD),
+    inputMicroUsdPer1M: Math.round(activePricing.inputUsdPer1M * GEMINI_MICRO_USD_PER_USD),
     cachedInputMicroUsdPer1M: Math.round(
-      profile.pricing.cachedInputUsdPer1M * GEMINI_MICRO_USD_PER_USD,
+      activePricing.cachedInputUsdPer1M * GEMINI_MICRO_USD_PER_USD,
     ),
-    outputMicroUsdPer1M: Math.round(profile.pricing.outputUsdPer1M * GEMINI_MICRO_USD_PER_USD),
+    outputMicroUsdPer1M: Math.round(activePricing.outputUsdPer1M * GEMINI_MICRO_USD_PER_USD),
+    ...(longContext
+      ? {
+          longContext: {
+            inputTokenThreshold: longContext.inputTokenThreshold,
+            inputMicroUsdPer1M: Math.round(longContext.inputUsdPer1M * GEMINI_MICRO_USD_PER_USD),
+            cachedInputMicroUsdPer1M: Math.round(
+              longContext.cachedInputUsdPer1M * GEMINI_MICRO_USD_PER_USD,
+            ),
+            outputMicroUsdPer1M: Math.round(longContext.outputUsdPer1M * GEMINI_MICRO_USD_PER_USD),
+          },
+        }
+      : {}),
   };
 }
 
@@ -517,9 +606,25 @@ export function calculateGeminiUsageCost(
   rates: GeminiRateSnapshot,
   tokens: GeminiUsageTokens,
 ): GeminiCostBreakdown {
-  const inputRate = BigInt(rates.inputMicroUsdPer1M);
-  const cachedRate = BigInt(rates.cachedInputMicroUsdPer1M);
-  const outputRate = BigInt(rates.outputMicroUsdPer1M);
+  const effectiveLongContext =
+    rates.longContext !== undefined && tokens.inputTokens > rates.longContext.inputTokenThreshold
+      ? rates.longContext
+      : undefined;
+  const inputRate = BigInt(
+    effectiveLongContext
+      ? Math.max(rates.inputMicroUsdPer1M, effectiveLongContext.inputMicroUsdPer1M)
+      : rates.inputMicroUsdPer1M,
+  );
+  const cachedRate = BigInt(
+    effectiveLongContext
+      ? Math.max(rates.cachedInputMicroUsdPer1M, effectiveLongContext.cachedInputMicroUsdPer1M)
+      : rates.cachedInputMicroUsdPer1M,
+  );
+  const outputRate = BigInt(
+    effectiveLongContext
+      ? Math.max(rates.outputMicroUsdPer1M, effectiveLongContext.outputMicroUsdPer1M)
+      : rates.outputMicroUsdPer1M,
+  );
 
   const inputNum = BigInt(tokens.uncachedInputTokens) * inputRate;
   const cacheReadNum = BigInt(tokens.cachedInputTokens) * cachedRate;
@@ -1134,12 +1239,16 @@ const make = Effect.fn("GeminiAccounting.make")(function* (options?: MakeGeminiA
           detail: "Gemini accounting reservation requires a non-empty requestId.",
         });
       }
+      const authMode: GeminiAuthMode = request.authMode ?? "adc";
       const modelId = request.modelId.trim();
-      const profile = getGeminiModelProfile(modelId);
+      const profile = getGeminiModelProfile(modelId, authMode);
       if (!profile) {
         return yield* new GeminiGateError({
           code: "unknown_model_pricing",
-          detail: `Gemini model '${modelId || "<missing>"}' is not in the verified global Vertex Standard pricing catalog.`,
+          detail:
+            authMode === "api-key"
+              ? `Gemini model '${modelId || "<missing>"}' is not in the supported Vertex AI express mode pricing catalog.`
+              : `Gemini model '${modelId || "<missing>"}' is not in the verified global Vertex Standard pricing catalog.`,
         });
       }
 
@@ -1206,8 +1315,8 @@ const make = Effect.fn("GeminiAccounting.make")(function* (options?: MakeGeminiA
         });
       }
 
-      // Resolve catalog rates server-side so callers cannot supply lower rates.
-      const rateSnapshot = snapshotGeminiModelRates(profile);
+      // Resolve catalog rates server-side using counted input tokens so tiered models never underprice.
+      const rateSnapshot = snapshotGeminiModelRates(profile, request.countedInputTokens);
       const rateSnapshotJson = yield* encodeRateSnapshotEffect(rateSnapshot).pipe(
         Effect.mapError(
           (cause) =>

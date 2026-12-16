@@ -1,8 +1,10 @@
 import {
   NonNegativeInt,
   PositiveInt,
+  ProviderSetupError,
   RuntimeRequestId,
   TrimmedNonEmptyString,
+  type GeminiAuthMode,
   type ModelSelection,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2ExecutionNode,
@@ -65,6 +67,7 @@ import {
   type GeminiUnresolvedHoldReason,
   type GeminiUsageTokensInput,
 } from "../usage/GeminiAccounting.ts";
+import type { GeminiAuth } from "./GeminiAuth.ts";
 import {
   authorizeGeminiToolExecution,
   buildAuthorizedGeminiTools,
@@ -78,12 +81,14 @@ import {
   GeminiTestTransport,
   isGeminiClientError,
   redactGeminiSecrets,
+  redactGeminiSecretsFull,
   streamVertexGenerateContent,
   validateGeminiProjectId,
   type GeminiContent,
   type GeminiCountTokensRequestBody,
   type GeminiFunctionCall,
   type GeminiPart,
+  type GeminiVertexAuth,
 } from "./GeminiVertexClient.ts";
 
 const DEFAULT_MAX_TOOL_ROUNDS = 25;
@@ -197,12 +202,15 @@ const GEMINI_PROVIDER_CAPABILITIES_V2: OrchestrationV2ProviderCapabilities = {
 
 export interface GeminiAdapterRuntimeContext {
   readonly instanceId: ProviderInstanceId;
+  readonly authMode?: GeminiAuthMode | undefined;
   readonly gcpProjectId: string;
+  readonly auth?: GeminiAuth | undefined;
   readonly accounting?: GeminiAccountingService | undefined;
   readonly maxToolRounds?: number | undefined;
 }
 
 const isGeminiGateError = Schema.is(GeminiGateError);
+const isProviderSetupError = Schema.is(ProviderSetupError);
 const isOpenAIMcpError = Schema.is(OpenAIMcpError);
 const isOpenAICommandError = Schema.is(OpenAICommandError);
 
@@ -238,6 +246,7 @@ interface TurnHistorySlice {
 interface ThreadHistoryState {
   readonly contents: Array<GeminiContent>;
   readonly turns: Array<TurnHistorySlice>;
+  readonly pendingRoundLimitUserTexts: Array<string>;
 }
 
 interface ValidatedRunCommandArgs {
@@ -263,7 +272,10 @@ function safeJsonStringify(value: unknown): string {
   }
 }
 
-function toSafeProviderFailure(cause: unknown): OrchestrationV2ProviderFailure {
+function toSafeProviderFailure(
+  cause: unknown,
+  knownSecrets?: ReadonlyArray<string>,
+): OrchestrationV2ProviderFailure {
   if (isGeminiGateError(cause)) {
     const isUsageLimit =
       cause.code === "budget_unconfigured_zero_cap" ||
@@ -271,7 +283,7 @@ function toSafeProviderFailure(cause: unknown): OrchestrationV2ProviderFailure {
       cause.code === "concurrency_limit_exceeded";
     return {
       class: isUsageLimit ? "usage_limit" : "validation_error",
-      message: TrimmedNonEmptyString.make(redactGeminiSecrets(cause.detail)),
+      message: TrimmedNonEmptyString.make(redactGeminiSecrets(cause.detail, knownSecrets)),
       code: TrimmedNonEmptyString.make(cause.code),
       retryable: cause.code === "concurrency_limit_exceeded" || cause.code === "stale_policy",
       resetAt: null,
@@ -283,19 +295,31 @@ function toSafeProviderFailure(cause: unknown): OrchestrationV2ProviderFailure {
         ? "usage_limit"
         : cause.kind === "unauthorized" ||
             cause.kind === "forbidden" ||
-            cause.kind === "adc_unavailable"
+            cause.kind === "adc_unavailable" ||
+            cause.kind === "corrupt_credentials" ||
+            cause.kind === "storage_error"
           ? "permission_error"
           : cause.kind === "unreachable"
             ? "transport_error"
             : cause.kind === "missing_project_id" ||
                 cause.kind === "invalid_project_id" ||
+                cause.kind === "invalid_api_key" ||
                 cause.kind === "invalid_request"
               ? "validation_error"
               : "provider_error";
     return {
       class: failureClass,
-      message: TrimmedNonEmptyString.make(redactGeminiSecrets(cause.detail)),
+      message: TrimmedNonEmptyString.make(redactGeminiSecrets(cause.detail, knownSecrets)),
       code: TrimmedNonEmptyString.make(cause.kind),
+      retryable: false,
+      resetAt: null,
+    };
+  }
+  if (isProviderSetupError(cause)) {
+    return {
+      class: "permission_error",
+      message: TrimmedNonEmptyString.make(redactGeminiSecrets(cause.detail, knownSecrets)),
+      code: TrimmedNonEmptyString.make("unauthorized"),
       retryable: false,
       resetAt: null,
     };
@@ -303,7 +327,7 @@ function toSafeProviderFailure(cause: unknown): OrchestrationV2ProviderFailure {
   if (isOpenAIMcpError(cause)) {
     return {
       class: cause.code === "credential_mismatch" ? "permission_error" : "provider_error",
-      message: TrimmedNonEmptyString.make(redactGeminiSecrets(cause.detail)),
+      message: TrimmedNonEmptyString.make(redactGeminiSecrets(cause.detail, knownSecrets)),
       code: TrimmedNonEmptyString.make(`mcp_${cause.code}`),
       retryable: false,
       resetAt: null,
@@ -318,7 +342,7 @@ function toSafeProviderFailure(cause: unknown): OrchestrationV2ProviderFailure {
         cause.code === "credential_mismatch"
           ? "permission_error"
           : "provider_error",
-      message: TrimmedNonEmptyString.make(redactGeminiSecrets(cause.detail)),
+      message: TrimmedNonEmptyString.make(redactGeminiSecrets(cause.detail, knownSecrets)),
       code: TrimmedNonEmptyString.make(`command_${cause.code}`),
       retryable: false,
       resetAt: null,
@@ -383,6 +407,28 @@ function buildUserTurnText(input: ProviderAdapter.ProviderAdapterV2TurnInput): s
   return parts.join("\n\n");
 }
 
+function collectRecoveredUserTurnTexts(
+  pendingTexts: ReadonlyArray<string>,
+  currentUserText: string,
+): Array<string> {
+  const currentTrimmed = currentUserText.trim();
+  const currentNormalized = currentTrimmed.toLowerCase();
+  const next: Array<string> = [];
+  const seen = new Set<string>();
+  for (const entry of pendingTexts) {
+    const trimmed = entry.trim();
+    if (trimmed.length === 0) continue;
+    const normalized = trimmed.toLowerCase();
+    if (normalized === currentNormalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    next.push(entry);
+  }
+  if (currentTrimmed.length > 0) {
+    next.push(currentUserText);
+  }
+  return next;
+}
+
 /**
  * Reconstruct model turn parts from streamed chunks while preserving every thoughtSignature
  * verbatim on thought, text, and functionCall parts for Vertex multi-turn tool continuity.
@@ -436,7 +482,11 @@ function assembleModelPartsForHistory(
   return assembled;
 }
 
-function formatMcpResultText(result: OpenAIMcpCallToolResult, secretHeader?: string): string {
+function formatMcpResultText(
+  result: OpenAIMcpCallToolResult,
+  secretHeader?: string,
+  knownSecrets?: ReadonlyArray<string>,
+): string {
   const parts: Array<string> = [];
   for (const item of result.content) {
     if (typeof item === "string") {
@@ -474,9 +524,26 @@ function formatMcpResultText(result: OpenAIMcpCallToolResult, secretHeader?: str
   if (output.length === 0) {
     output = result.isError ? "Tool returned an error without details." : "OK";
   }
-  let sanitized = redactGeminiSecrets(output);
+  let sanitized = redactGeminiSecretsFull(output, knownSecrets);
   if (secretHeader && secretHeader.trim().length > 0) {
-    sanitized = sanitized.split(secretHeader).join("[REDACTED]");
+    const trimmedHeader = secretHeader.trim();
+    const headerSecrets = new Set<string>([secretHeader, trimmedHeader]);
+    const encodedHeader = encodeURIComponent(trimmedHeader);
+    if (encodedHeader !== trimmedHeader) {
+      headerSecrets.add(encodedHeader);
+    }
+    const bearerMatch = /^Bearer\s+(\S+)$/i.exec(trimmedHeader);
+    const bareToken = bearerMatch?.[1];
+    if (bareToken && bareToken.length > 0) {
+      headerSecrets.add(bareToken);
+      const encodedToken = encodeURIComponent(bareToken);
+      if (encodedToken !== bareToken) {
+        headerSecrets.add(encodedToken);
+      }
+    }
+    for (const secret of headerSecrets) {
+      sanitized = sanitized.split(secret).join("[REDACTED]");
+    }
   }
   if (sanitized.length <= MAX_TOOL_OUTPUT_CHARS) {
     return sanitized;
@@ -634,6 +701,7 @@ function extractObservedUsage(
 export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
   context: GeminiAdapterRuntimeContext,
 ): Effect.fn.Return<ProviderAdapter.ProviderAdapterV2["Service"], never, Scope.Scope> {
+  const authMode = context.authMode ?? "adc";
   const maxToolRounds = Math.max(1, Math.trunc(context.maxToolRounds ?? DEFAULT_MAX_TOOL_ROUNDS));
   const testTransport = Option.getOrUndefined(yield* Effect.serviceOption(GeminiTestTransport));
   const mcpSessions = Option.getOrUndefined(
@@ -654,7 +722,11 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
       const key = String(providerThreadId);
       const existing = map.get(key);
       if (existing) return [existing, map] as const;
-      const created: ThreadHistoryState = { contents: [], turns: [] };
+      const created: ThreadHistoryState = {
+        contents: [],
+        turns: [],
+        pendingRoundLimitUserTexts: [],
+      };
       const next = new Map(map);
       next.set(key, created);
       return [created, next] as const;
@@ -673,6 +745,10 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
       const activeTurnRef = yield* Ref.make<ActiveTurnState | undefined>(undefined);
       const pendingApprovalsRef = yield* Ref.make(new Map<string, PendingApprovalEntry>());
       const sessionApprovedFileEditsRef = yield* Ref.make(false);
+      // Bind each API-key session to the credential epoch at session open to reject stale sessions.
+      const sessionCredentialEpoch =
+        authMode === "api-key" && context.auth ? context.auth.getCredentialEpoch() : undefined;
+      let sessionCredentialFingerprint: string | undefined;
       const idAllocator = Option.getOrUndefined(
         yield* Effect.serviceOption(IdAllocator.IdAllocatorV2),
       );
@@ -807,11 +883,23 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
         if (history.contents.length > 0) {
           return true;
         }
+        const injectedUserTexts = new Set<string>();
         for (const msg of input.messages) {
           const text = msg.text.trim();
           if (text.length === 0) continue;
           const role = msg.role === "assistant" ? ("model" as const) : ("user" as const);
           history.contents.push({ role, parts: [{ text }] });
+          if (role === "user") {
+            injectedUserTexts.add(text.toLowerCase());
+          }
+        }
+        if (history.pendingRoundLimitUserTexts.length > 0 && injectedUserTexts.size > 0) {
+          const remaining = history.pendingRoundLimitUserTexts.filter((entry) => {
+            const normalized = entry.trim().toLowerCase();
+            return normalized.length > 0 && !injectedUserTexts.has(normalized);
+          });
+          history.pendingRoundLimitUserTexts.length = 0;
+          history.pendingRoundLimitUserTexts.push(...remaining);
         }
         return true;
       });
@@ -832,6 +920,7 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
               history.turns.length = idx + 1;
             }
           }
+          history.pendingRoundLimitUserTexts.length = 0;
           const updatedThread: OrchestrationV2ProviderThread = {
             ...input.providerThread,
             providerSessionId: openInput.providerSessionId,
@@ -888,6 +977,7 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
           new Map(map).set(String(targetProviderThreadId), {
             contents: copiedContents,
             turns: copiedTurns,
+            pendingRoundLimitUserTexts: [],
           }),
         );
         const forked: OrchestrationV2ProviderThread = {
@@ -1120,6 +1210,9 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
                 driver: GEMINI_DRIVER_KIND,
                 turnItem: errorItem,
               });
+              yield* Ref.update(activeTurnRef, (current) =>
+                current?.attemptId === input.attemptId ? undefined : current,
+              );
               yield* emitEvent({
                 type: "turn.terminal",
                 driver: GEMINI_DRIVER_KIND,
@@ -1132,6 +1225,9 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
                 threadDisposition: "reusable",
               });
             } else {
+              yield* Ref.update(activeTurnRef, (current) =>
+                current?.attemptId === input.attemptId ? undefined : current,
+              );
               yield* emitEvent({
                 type: "turn.terminal",
                 driver: GEMINI_DRIVER_KIND,
@@ -1158,6 +1254,8 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
             providerTurn: buildProviderTurn("running", null),
           });
 
+          let activeTurnSecret: string | undefined;
+
           const execution = Effect.gen(function* () {
             if (!context.accounting) {
               return yield* new GeminiGateError({
@@ -1167,13 +1265,59 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
               });
             }
             const accounting = context.accounting;
-            const projectId = yield* validateGeminiProjectId(context.gcpProjectId);
+            const adcProjectId =
+              authMode === "adc" ? yield* validateGeminiProjectId(context.gcpProjectId) : null;
+            if (authMode === "api-key" && !context.auth) {
+              return yield* new GeminiClientError({
+                kind: "unauthorized",
+                detail: "Gemini API key authentication is not configured for this instance.",
+              });
+            }
+            const resolveStepVertexAuth = Effect.fn("GeminiAdapterV2.resolveStepVertexAuth")(
+              function* (): Effect.fn.Return<
+                {
+                  readonly vertexAuth: GeminiVertexAuth;
+                  readonly fingerprint: string | undefined;
+                },
+                GeminiClientError
+              > {
+                if (authMode === "adc") {
+                  return {
+                    vertexAuth: { mode: "adc", projectId: adcProjectId! },
+                    fingerprint: undefined,
+                  };
+                }
+                const cred = yield* context.auth!.requireVerifiedCredential({
+                  epoch: sessionCredentialEpoch,
+                  fingerprint: sessionCredentialFingerprint,
+                });
+                sessionCredentialFingerprint = cred.fingerprint;
+                activeTurnSecret = cred.apiKey;
+                return {
+                  vertexAuth: { mode: "api-key", apiKey: cred.apiKey },
+                  fingerprint: cred.fingerprint,
+                };
+              },
+            );
+            const notifyIfKeyRejected = (
+              fingerprint: string | undefined,
+              error: GeminiClientError,
+            ) =>
+              authMode === "api-key" &&
+              context.auth &&
+              fingerprint !== undefined &&
+              (error.kind === "unauthorized" || error.kind === "forbidden")
+                ? context.auth.notifyCredentialRejected(fingerprint, error).pipe(Effect.ignore)
+                : Effect.void;
             const modelId = input.modelSelection.model.trim();
-            const profile = getGeminiModelProfile(modelId);
+            const profile = getGeminiModelProfile(modelId, authMode);
             if (!profile) {
               return yield* new GeminiGateError({
                 code: "unknown_model_pricing",
-                detail: `Gemini model '${modelId}' is not in the verified global Vertex Standard catalog.`,
+                detail:
+                  authMode === "api-key"
+                    ? `Gemini model '${modelId}' is not in the supported Vertex AI express mode catalog.`
+                    : `Gemini model '${modelId}' is not in the verified global Vertex Standard catalog.`,
               });
             }
             activeModelId = profile.id;
@@ -1205,6 +1349,7 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
                     : {}),
                 }).pipe(Effect.provideService(McpProviderSessions.McpProviderSessions, mcpSessions))
               : undefined;
+            let mcpClientClosed = false;
 
             if (mcpClient) {
               const initOutcome = yield* mcpClient.ensureInitialized().pipe(Effect.result);
@@ -1406,9 +1551,17 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
 
             const history = yield* getOrCreateHistory(input.providerThread.id);
             const turnHistoryStart = history.contents.length;
+            const userTurnTexts = collectRecoveredUserTurnTexts(
+              history.pendingRoundLimitUserTexts,
+              userText,
+            );
+            const userParts: Array<GeminiPart> =
+              userTurnTexts.length > 0
+                ? userTurnTexts.map((text) => ({ text }))
+                : [{ text: userText }];
             const workingContents: Array<GeminiContent> = [
               ...history.contents,
-              { role: "user", parts: [{ text: userText }] },
+              { role: "user", parts: userParts },
             ];
 
             const systemText = buildSystemInstructionText(input, mcpAvailable, mcpHasDeviceTools);
@@ -1441,6 +1594,8 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
                   ...(tools.length > 0 ? { tools } : {}),
                 };
 
+                const countStepAuth = yield* resolveStepVertexAuth();
+
                 const countAbort = createAbortController();
                 const cancelCount = () => countAbort.abort();
                 yield* Ref.set(activeState.cancelInFlightRef, cancelCount);
@@ -1450,12 +1605,13 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
 
                 const counted = yield* withOptionalTestTransport(
                   countVertexTokens({
-                    projectId,
+                    auth: countStepAuth.vertexAuth,
                     modelId: profile.id,
                     body: countBody,
                     signal: countAbort.signal,
                   }),
                 ).pipe(
+                  Effect.tapError((err) => notifyIfKeyRejected(countStepAuth.fingerprint, err)),
                   Effect.ensuring(
                     Ref.update(activeState.cancelInFlightRef, (current) =>
                       current === cancelCount ? undefined : current,
@@ -1549,6 +1705,9 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
                   });
                 };
 
+                // Re-validate credential binding before reserving budget for the billable dispatch.
+                const dispatchStepAuth = yield* resolveStepVertexAuth();
+
                 // Mask from reserve through settlement so interruption cannot strand slots or funds.
                 const streamExit = yield* Effect.uninterruptibleMask((restore) =>
                   Effect.gen(function* () {
@@ -1559,6 +1718,7 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
                     const reservation: GeminiReservation = yield* accounting.reserve({
                       requestId,
                       instanceId: context.instanceId,
+                      authMode,
                       modelId: profile.id,
                       countedInputTokens: counted.totalTokens,
                       endpoint: "global",
@@ -1567,7 +1727,7 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
                       hostedTools: [],
                       hasHostedTools: false,
                       attribution: {
-                        gcpProjectId: projectId,
+                        gcpProjectId: adcProjectId,
                         gcpLocation: "global",
                         ecProjectId: ecProjectId ? String(ecProjectId) : null,
                         threadId: String(input.threadId),
@@ -1632,7 +1792,7 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
                             }
                             return withOptionalTestTransport(
                               streamVertexGenerateContent({
-                                projectId,
+                                auth: dispatchStepAuth.vertexAuth,
                                 modelId: profile.id,
                                 body: {
                                   ...countBody,
@@ -1710,6 +1870,7 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
                           return { kind: "interrupted" as const };
                         }
                         if (rawErr) {
+                          yield* notifyIfKeyRejected(dispatchStepAuth.fingerprint, rawErr);
                           return { kind: "failed" as const, error: rawErr };
                         }
                         return { kind: "interrupted" as const };
@@ -1755,8 +1916,12 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
                           reason: holdReason,
                           responseId: lastResponseId,
                           observedUsage: extractObservedUsage(lastUsageMetadata),
-                          detail: redactGeminiSecrets(rawErr.detail),
+                          detail: redactGeminiSecrets(
+                            rawErr.detail,
+                            activeTurnSecret ? [activeTurnSecret] : undefined,
+                          ),
                         });
+                        yield* notifyIfKeyRejected(dispatchStepAuth.fingerprint, rawErr);
                         return { kind: "failed" as const, error: rawErr };
                       }
 
@@ -1942,6 +2107,11 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
                     startIndex: turnHistoryStart,
                     endIndex: history.contents.length,
                   });
+                  history.pendingRoundLimitUserTexts.length = 0;
+                  if (mcpClient && !mcpClientClosed) {
+                    mcpClientClosed = true;
+                    yield* mcpClient.close.pipe(Effect.ignore);
+                  }
                   yield* emitTerminalOnce({ status: "completed" });
                   return;
                 }
@@ -2162,7 +2332,10 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
                             )
                             .pipe(Effect.result);
                           if (cmdResult._tag === "Failure") {
-                            toolOutput = `Command failed: ${redactGeminiSecrets(cmdResult.failure.detail)}`;
+                            toolOutput = `Command failed: ${redactGeminiSecrets(
+                              cmdResult.failure.detail,
+                              activeTurnSecret ? [activeTurnSecret] : undefined,
+                            )}`;
                             yield* emitToolRow("failed", toolOutput);
                           } else {
                             const res = cmdResult.success;
@@ -2206,7 +2379,10 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
                             Effect.result,
                           );
                         if (mcpOutcome._tag === "Failure") {
-                          toolOutput = `MCP tool error: ${redactGeminiSecrets(mcpOutcome.failure.detail)}`;
+                          toolOutput = `MCP tool error: ${redactGeminiSecrets(
+                            mcpOutcome.failure.detail,
+                            activeTurnSecret ? [activeTurnSecret] : undefined,
+                          )}`;
                           yield* emitToolRow("failed", toolOutput);
                         } else {
                           if (mcpOutcome.success.refreshedTools) {
@@ -2215,6 +2391,7 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
                           toolOutput = formatMcpResultText(
                             mcpOutcome.success.result,
                             mcpSessionSecretHeader,
+                            activeTurnSecret ? [activeTurnSecret] : undefined,
                           );
                           yield* emitToolRow(
                             mcpOutcome.success.result.isError ? "failed" : "completed",
@@ -2243,20 +2420,28 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
                 });
               }
 
+              history.pendingRoundLimitUserTexts.length = 0;
+              history.pendingRoundLimitUserTexts.push(...userTurnTexts);
               return yield* new GeminiClientError({
                 kind: "invalid_request",
                 detail: `Gemini API turn exceeded the maximum of ${maxToolRounds} tool rounds.`,
               });
             } finally {
-              if (mcpClient) {
+              if (mcpClient && !mcpClientClosed) {
+                mcpClientClosed = true;
                 yield* mcpClient.close.pipe(Effect.ignore);
               }
             }
           });
 
+          const guardedExecution =
+            authMode === "api-key" && context.auth
+              ? Effect.scoped(context.auth.withAccess(execution))
+              : execution;
+
           yield* Effect.uninterruptibleMask((restore) =>
             Effect.gen(function* () {
-              const exit = yield* Effect.exit(restore(execution));
+              const exit = yield* Effect.exit(restore(guardedExecution));
               if (Exit.isFailure(exit)) {
                 const interrupted =
                   Cause.hasInterruptsOnly(exit.cause) ||
@@ -2272,7 +2457,10 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
                   } else {
                     yield* emitTerminalOnce({
                       status: "failed",
-                      failure: toSafeProviderFailure(rawFailure),
+                      failure: toSafeProviderFailure(
+                        rawFailure,
+                        activeTurnSecret ? [activeTurnSecret] : undefined,
+                      ),
                     });
                   }
                 }

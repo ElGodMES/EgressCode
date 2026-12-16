@@ -2,7 +2,11 @@ import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
-import { protectedOpenAICredentials, type OpenAIKeySource } from "./OpenAICredentialProtection.ts";
+import {
+  protectedGeminiCredentials,
+  protectedOpenAICredentials,
+  type OpenAIKeySource,
+} from "./OpenAICredentialProtection.ts";
 
 export const make = Effect.fn("ProviderCredentialStore.make")(function* (
   driver: string,
@@ -19,6 +23,9 @@ export const make = Effect.fn("ProviderCredentialStore.make")(function* (
   const binding = { owner: "ec" as const, key };
   if (driver === "openai") {
     return { binding, ...protectedOpenAICredentials(secrets, key, keySource) };
+  }
+  if (driver === "gemini") {
+    return { binding, ...protectedGeminiCredentials(secrets, key, keySource) };
   }
   return {
     binding,

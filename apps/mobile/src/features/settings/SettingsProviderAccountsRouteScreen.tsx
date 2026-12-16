@@ -174,6 +174,7 @@ function managedProviders(
 }
 
 function canManageProvider(provider: ServerProvider) {
+  if (provider.driver === GEMINI_DRIVER_KIND) return false;
   return Boolean(
     provider.setup?.canAuthenticate ||
     provider.driver === "openai" ||

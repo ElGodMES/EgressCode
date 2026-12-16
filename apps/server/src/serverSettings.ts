@@ -264,6 +264,11 @@ function ensureProviderInstanceMutationAllowed(
   return Effect.void;
 }
 
+export interface ServerSettingsTransition {
+  readonly previous: ServerSettings;
+  readonly next: ServerSettings;
+}
+
 export class ServerSettingsService extends Context.Service<
   ServerSettingsService,
   {
@@ -284,6 +289,17 @@ export class ServerSettingsService extends Context.Service<
       mutation: ProviderInstanceMutation,
       patch?: ServerSettingsPatch,
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
+
+    /** Serialized persisted transition, returned only after atomic write succeeds. */
+    readonly updateSettingsWithTransition?: (
+      patch: ServerSettingsPatch,
+    ) => Effect.Effect<ServerSettingsTransition, ServerSettingsError>;
+
+    /** Serialized persisted transition, returned only after atomic write succeeds. */
+    readonly updateProviderInstanceWithTransition?: (
+      mutation: ProviderInstanceMutation,
+      patch?: ServerSettingsPatch,
+    ) => Effect.Effect<ServerSettingsTransition, ServerSettingsError>;
 
     readonly withSettingsSnapshot: <A, E, R>(
       use: (settings: ServerSettings) => Effect.Effect<A, E, R>,
@@ -321,16 +337,39 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
   const writeSemaphore = yield* Semaphore.make(1);
   const getSettings = Ref.get(currentSettingsRef).pipe(Effect.map(resolveTextGenerationProvider));
 
-  const updateTestSettings = (
+  const updateTestSettingsWithTransition = (
     update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
-  ): Effect.Effect<ServerSettings, ServerSettingsError> =>
+  ): Effect.Effect<ServerSettingsTransition, ServerSettingsError> =>
     writeSemaphore.withPermits(1)(
       Ref.get(currentSettingsRef).pipe(
-        Effect.flatMap(update),
-        Effect.flatMap(normalizeServerSettings),
-        Effect.tap((nextSettings) => Ref.set(currentSettingsRef, nextSettings)),
-        Effect.map(resolveTextGenerationProvider),
+        Effect.flatMap((currentSettings) =>
+          update(currentSettings).pipe(
+            Effect.flatMap(normalizeServerSettings),
+            Effect.tap((nextSettings) => Ref.set(currentSettingsRef, nextSettings)),
+            Effect.map((nextSettings) => ({
+              previous: resolveTextGenerationProvider(currentSettings),
+              next: resolveTextGenerationProvider(nextSettings),
+            })),
+          ),
+        ),
       ),
+    );
+
+  const updateSettingsWithTransition = (patch: ServerSettingsPatch) =>
+    updateTestSettingsWithTransition((currentSettings) =>
+      Effect.succeed(applyServerSettingsPatch(currentSettings, patch)),
+    );
+
+  const updateProviderInstanceWithTransition = (
+    mutation: ProviderInstanceMutation,
+    patch: ServerSettingsPatch = {},
+  ) =>
+    updateTestSettingsWithTransition((currentSettings) =>
+      Effect.gen(function* () {
+        yield* ensureProviderInstanceMutationAllowed(currentSettings, mutation, "test settings");
+        const patched = applyServerSettingsPatch(currentSettings, patch);
+        return applyProviderInstanceMutation(patched, mutation);
+      }),
     );
 
   return {
@@ -339,17 +378,11 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
     ready: Effect.void,
     getSettings,
     updateSettings: (patch) =>
-      updateTestSettings((currentSettings) =>
-        Effect.succeed(applyServerSettingsPatch(currentSettings, patch)),
-      ),
+      updateSettingsWithTransition(patch).pipe(Effect.map(({ next }) => next)),
     updateProviderInstance: (mutation, patch = {}) =>
-      updateTestSettings((currentSettings) =>
-        Effect.gen(function* () {
-          yield* ensureProviderInstanceMutationAllowed(currentSettings, mutation, "test settings");
-          const patched = applyServerSettingsPatch(currentSettings, patch);
-          return applyProviderInstanceMutation(patched, mutation);
-        }),
-      ),
+      updateProviderInstanceWithTransition(mutation, patch).pipe(Effect.map(({ next }) => next)),
+    updateSettingsWithTransition,
+    updateProviderInstanceWithTransition,
     withSettingsSnapshot: (use) =>
       writeSemaphore.withPermits(1)(getSettings.pipe(Effect.flatMap(use))),
     streamChanges: Stream.empty,
@@ -1224,10 +1257,10 @@ const make = Effect.gen(function* () {
     );
   };
 
-  const updateAndPersistSettings = (
+  const updateAndPersistSettingsWithTransition = (
     patch: ServerSettingsPatch,
     update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
-  ): Effect.Effect<ServerSettings, ServerSettingsError> =>
+  ): Effect.Effect<ServerSettingsTransition, ServerSettingsError> =>
     writeSemaphore.withPermits(1)(
       Effect.gen(function* () {
         const { settings: current, parseFailure } = yield* reloadSettings;
@@ -1303,10 +1336,11 @@ const make = Effect.gen(function* () {
           }).pipe(Effect.ensuring(invalidateMaterialized)),
         );
         yield* Cache.set(settingsCache, cacheKey, { settings: next, parseFailure: Option.none() });
+        const previousResolved = toEffective(normalizedCurrent);
         const resolved = toEffective(materializedNext);
         materialized = { source: next, value: resolved };
         yield* emitChange(next);
-        return resolved;
+        return { previous: previousResolved, next: resolved };
       }),
     );
 
@@ -1468,26 +1502,37 @@ const make = Effect.gen(function* () {
     yield* Deferred.succeed(startedDeferred, undefined).pipe(Effect.orDie);
   });
 
+  const updateSettingsWithTransition = (patch: ServerSettingsPatch) =>
+    updateAndPersistSettingsWithTransition(patch, (current) =>
+      ensureSecretProviderWritesAllowed(patch, settingsPath).pipe(
+        Effect.as(applyServerSettingsPatch(current, patch)),
+      ),
+    );
+
+  const updateProviderInstanceWithTransition = (
+    mutation: ProviderInstanceMutation,
+    patch: ServerSettingsPatch = {},
+  ) =>
+    updateAndPersistSettingsWithTransition(patch, (current) =>
+      Effect.gen(function* () {
+        yield* ensureSecretProviderWritesAllowed(patch, settingsPath);
+        yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
+        const patched = applyServerSettingsPatch(current, patch);
+        return applyProviderInstanceMutation(patched, mutation);
+      }),
+    );
+
   return {
     managedPolicy,
     start,
     ready: Deferred.await(startedDeferred),
     getSettings: getMaterializedSettings,
     updateSettings: (patch) =>
-      updateAndPersistSettings(patch, (current) =>
-        ensureSecretProviderWritesAllowed(patch, settingsPath).pipe(
-          Effect.as(applyServerSettingsPatch(current, patch)),
-        ),
-      ),
+      updateSettingsWithTransition(patch).pipe(Effect.map(({ next }) => next)),
     updateProviderInstance: (mutation, patch = {}) =>
-      updateAndPersistSettings(patch, (current) =>
-        Effect.gen(function* () {
-          yield* ensureSecretProviderWritesAllowed(patch, settingsPath);
-          yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
-          const patched = applyServerSettingsPatch(current, patch);
-          return applyProviderInstanceMutation(patched, mutation);
-        }),
-      ),
+      updateProviderInstanceWithTransition(mutation, patch).pipe(Effect.map(({ next }) => next)),
+    updateSettingsWithTransition,
+    updateProviderInstanceWithTransition,
     withSettingsSnapshot,
     get streamChanges() {
       return materializeChanges(Stream.fromPubSub(changesPubSub));

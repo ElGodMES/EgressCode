@@ -3,6 +3,7 @@ import {
   ProviderSetupError,
   TextGenerationError,
   TrimmedNonEmptyString,
+  type GeminiAuthMode,
   type ProviderAuthState,
   type ServerProvider,
   type ServerProviderAuth,
@@ -45,6 +46,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
+import type * as SecureRandom from "effect/crypto/SecureRandom";
 
 import {
   GEMINI_MODEL_PROFILES,
@@ -54,6 +56,7 @@ import {
   type GeminiSpendSnapshot,
 } from "../../usage/GeminiAccounting.ts";
 import { makeGeminiAdapterV2 } from "../GeminiAdapterV2.ts";
+import { makeGeminiAuth, type GeminiAuth, type GeminiVerifiedConnection } from "../GeminiAuth.ts";
 import {
   countVertexTokens,
   GEMINI_DRIVER_KIND,
@@ -150,11 +153,16 @@ function computeOverlaidSnapshot(input: {
   return { ...base, usageLimits: stableLimits };
 }
 
-function classifyVerificationFailure(error: GeminiClientError): {
+function classifyVerificationFailure(
+  error: GeminiClientError,
+  authMode: GeminiAuthMode,
+  hasStoredCredential = false,
+): {
   readonly status: "warning" | "error";
   readonly auth: ServerProviderAuth;
   readonly message: string;
 } {
+  const canLogout = authMode === "api-key" && hasStoredCredential;
   if (error.kind === "missing_project_id") {
     return {
       status: "warning",
@@ -166,18 +174,20 @@ function classifyVerificationFailure(error: GeminiClientError): {
     error.kind === "adc_unavailable" ||
     error.kind === "unauthorized" ||
     error.kind === "forbidden" ||
-    error.kind === "invalid_project_id";
+    error.kind === "invalid_project_id" ||
+    error.kind === "invalid_api_key" ||
+    error.kind === "corrupt_credentials";
   return {
     status: "error",
     auth: {
       status: isUnauthenticated ? "unauthenticated" : "unknown",
-      canLogout: false,
+      canLogout,
     },
     message: redactGeminiSecrets(error.detail),
   };
 }
 
-export type GeminiDriverEnv = ProviderHost.ProviderHost;
+export type GeminiDriverEnv = ProviderHost.ProviderHost | SecureRandom.SecureRandom;
 
 function makeGeminiDriver(): ProviderDriver<GeminiSettings, GeminiDriverEnv> {
   return {
@@ -194,12 +204,10 @@ function makeGeminiDriver(): ProviderDriver<GeminiSettings, GeminiDriverEnv> {
       accentColor,
       enabled,
       config,
-    }): Effect.fn.Return<
-      ProviderInstance,
-      ProviderDriverError,
-      Scope.Scope | ProviderHost.ProviderHost
-    > {
+    }): Effect.fn.Return<ProviderInstance, ProviderDriverError, Scope.Scope | GeminiDriverEnv> {
       const effectiveConfig = { ...config, enabled } satisfies GeminiSettings;
+      const authMode = effectiveConfig.authMode;
+      const isApiKeyMode = authMode === "api-key";
       const accounting = Option.getOrUndefined(yield* Effect.serviceOption(GeminiAccounting));
       const testTransport = Option.getOrUndefined(yield* Effect.serviceOption(GeminiTestTransport));
       const readUsageLimits = accounting
@@ -224,13 +232,76 @@ function makeGeminiDriver(): ProviderDriver<GeminiSettings, GeminiDriverEnv> {
         stampIdentity({
           ...draft,
           supportsTextGeneration: false,
-          setup: { canAuthenticate: false, canInstall: false },
+          setup: { canAuthenticate: isApiKeyMode, canInstall: false },
         });
 
       const driverScope = yield* Effect.scope;
       let managedSnapshot: ManagedServerProvider | undefined;
+      let verifiedFromAuth:
+        | { readonly connection: GeminiVerifiedConnection; readonly epoch: number }
+        | undefined;
       let currentBudgetSeq = 0;
       let nextBaseCommitSeq = 0;
+
+      const refreshSnapshot = (operation: string, failureDetail: string) =>
+        managedSnapshot
+          ? managedSnapshot.refresh.pipe(
+              Effect.asVoid,
+              Effect.mapError(
+                () =>
+                  new ProviderSetupError({
+                    instanceId,
+                    operation,
+                    detail: failureDetail,
+                  }),
+              ),
+            )
+          : Effect.void;
+
+      const geminiAuth: GeminiAuth = yield* makeGeminiAuth({
+        instanceId,
+        enabled: effectiveConfig.enabled,
+        onVerified: Effect.fn("GeminiDriver.onVerified")(function* (connection, epoch) {
+          const verifiedEpoch = epoch ?? geminiAuth.getCredentialEpoch();
+          if (geminiAuth.getCredentialEpoch() !== verifiedEpoch) {
+            return;
+          }
+          verifiedFromAuth = { connection, epoch: verifiedEpoch };
+          yield* refreshSnapshot(
+            "start",
+            "Google Cloud API key was saved, but status refresh failed.",
+          );
+        }),
+        onLoggedOut: Effect.gen(function* () {
+          verifiedFromAuth = undefined;
+          yield* refreshSnapshot(
+            "logout",
+            "Google Cloud API key was removed, but status refresh failed.",
+          );
+        }),
+        onInvalidated: Effect.sync(() => {
+          verifiedFromAuth = undefined;
+        }),
+        onCredentialRejected: Effect.fn("GeminiDriver.onCredentialRejected")(function* () {
+          verifiedFromAuth = undefined;
+          if (managedSnapshot) {
+            yield* managedSnapshot.refresh.pipe(
+              Effect.ignore,
+              Effect.forkIn(driverScope, { startImmediately: true }),
+            );
+          }
+        }),
+      }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProviderDriverError({
+              driver: GEMINI_DRIVER_KIND,
+              instanceId,
+              detail: "Could not initialize Gemini API credentials.",
+              cause,
+            }),
+        ),
+      );
 
       const buildInitialSnapshot = Effect.fn("GeminiDriver.buildInitialSnapshot")(function* (
         settings: ProviderSnapshotSettings<GeminiSettings>,
@@ -248,8 +319,32 @@ function makeGeminiDriver(): ProviderDriver<GeminiSettings, GeminiDriverEnv> {
                 version: null,
                 status: "warning",
                 auth: { status: "unknown", canLogout: false },
-                message:
-                  "Gemini API is disabled. Enable it and set a Google Cloud project ID to verify server-side ADC access.",
+                message: isApiKeyMode
+                  ? "Gemini API is disabled. Enable it and connect a Google Cloud API key to verify Vertex AI access."
+                  : "Gemini API is disabled. Enable it and set a Google Cloud project ID to verify server-side ADC access.",
+              },
+            }),
+          );
+        }
+        if (isApiKeyMode) {
+          const storedExists = yield* geminiAuth.hasStoredCredential;
+          return stampSnapshot(
+            buildServerProvider({
+              presentation: GEMINI_PRESENTATION,
+              enabled: true,
+              checkedAt,
+              models: [],
+              probe: {
+                installed: true,
+                version: null,
+                status: "warning",
+                auth: {
+                  status: storedExists ? "unknown" : "unauthenticated",
+                  canLogout: storedExists,
+                },
+                message: storedExists
+                  ? "Verifying Vertex AI access with stored Google Cloud API key..."
+                  : "Add a Google Cloud API key in Gemini API settings to connect without a project ID or CLI.",
               },
             }),
           );
@@ -436,6 +531,41 @@ function makeGeminiDriver(): ProviderDriver<GeminiSettings, GeminiDriverEnv> {
           ? effect.pipe(Effect.provideService(GeminiTestTransport, testTransport))
           : effect;
 
+      const buildVerifiedApiKeySnapshot = Effect.fn("GeminiDriver.buildVerifiedApiKeySnapshot")(
+        function* (checkedAt: string, connection: GeminiVerifiedConnection) {
+          const auth: ServerProviderAuth = {
+            status: "authenticated",
+            type: TrimmedNonEmptyString.make("api-key"),
+            label: TrimmedNonEmptyString.make("Vertex AI (API key)"),
+            canLogout: true,
+          };
+          const models = connection.models.map((profile, idx) =>
+            toServerProviderModel(profile, idx === 0),
+          );
+          const budgetSeqBeforeRead = currentBudgetSeq;
+          const usageLimits = yield* readUsageLimits;
+          const draft = buildServerProvider({
+            presentation: GEMINI_PRESENTATION,
+            enabled: true,
+            checkedAt,
+            models,
+            probe: {
+              installed: true,
+              version: null,
+              status: "ready",
+              auth,
+            },
+          });
+          return {
+            snapshot: stampSnapshot({
+              ...draft,
+              ...(usageLimits ? { usageLimits } : {}),
+            }),
+            budgetSeqBeforeRead,
+          };
+        },
+      );
+
       const checkProvider: ManagedProviderCheckEffect = Effect.gen(function* () {
         const checkedAt = yield* Effect.map(DateTime.now, DateTime.formatIso);
         if (!effectiveConfig.enabled) {
@@ -450,17 +580,124 @@ function makeGeminiDriver(): ProviderDriver<GeminiSettings, GeminiDriverEnv> {
                 version: null,
                 status: "warning",
                 auth: { status: "unknown", canLogout: false },
-                message:
-                  "Gemini API is disabled. Enable it and set a Google Cloud project ID to verify server-side ADC access.",
+                message: isApiKeyMode
+                  ? "Gemini API is disabled. Enable it and connect a Google Cloud API key to verify Vertex AI access."
+                  : "Gemini API is disabled. Enable it and set a Google Cloud project ID to verify server-side ADC access.",
               },
             }),
           );
           return {
             resolveAtCommit: () => nextSnapshot,
+            onAccepted: Effect.gen(function* () {
+              verifiedFromAuth = undefined;
+              yield* syncBaseSnapshot({
+                base: nextSnapshot,
+                baseCommitSeq: ++nextBaseCommitSeq,
+                baseBudgetSeq: 0,
+              });
+            }),
+          };
+        }
+
+        if (isApiKeyMode) {
+          const freshAuthConnection = verifiedFromAuth;
+          verifiedFromAuth = undefined;
+          if (freshAuthConnection) {
+            if (geminiAuth.getCredentialEpoch() !== freshAuthConnection.epoch) {
+              return { resolveAtCommit: () => undefined };
+            }
+            const built = yield* buildVerifiedApiKeySnapshot(
+              checkedAt,
+              freshAuthConnection.connection,
+            );
+            return {
+              resolveAtCommit: () =>
+                geminiAuth.getCredentialEpoch() === freshAuthConnection.epoch
+                  ? built.snapshot
+                  : undefined,
+              onAccepted: syncBaseSnapshot({
+                base: built.snapshot,
+                baseCommitSeq: ++nextBaseCommitSeq,
+                baseBudgetSeq: built.budgetSeqBeforeRead,
+              }),
+            };
+          }
+
+          const verification = yield* geminiAuth.verifyStoredCredential;
+          if (verification.status === "stale") {
+            return { resolveAtCommit: () => undefined };
+          }
+
+          if (verification.status === "missing") {
+            const epochAtMissing = geminiAuth.getCredentialEpoch();
+            const nextSnapshot = stampSnapshot(
+              buildServerProvider({
+                presentation: GEMINI_PRESENTATION,
+                enabled: true,
+                checkedAt,
+                models: [],
+                probe: {
+                  installed: true,
+                  version: null,
+                  status: "warning",
+                  auth: { status: "unauthenticated", canLogout: false },
+                  message:
+                    "Add a Google Cloud API key in Gemini API settings to connect without a project ID or CLI.",
+                },
+              }),
+            );
+            return {
+              resolveAtCommit: () =>
+                geminiAuth.getCredentialEpoch() === epochAtMissing ? nextSnapshot : undefined,
+              onAccepted: syncBaseSnapshot({
+                base: nextSnapshot,
+                baseCommitSeq: ++nextBaseCommitSeq,
+                baseBudgetSeq: 0,
+              }),
+            };
+          }
+
+          if (verification.status === "failed") {
+            const epochAtFailure = geminiAuth.getCredentialEpoch();
+            const failure = classifyVerificationFailure(
+              verification.error,
+              "api-key",
+              verification.hasStoredCredential,
+            );
+            const nextSnapshot = stampSnapshot(
+              buildServerProvider({
+                presentation: GEMINI_PRESENTATION,
+                enabled: true,
+                checkedAt,
+                models: [],
+                probe: {
+                  installed: true,
+                  version: null,
+                  status: failure.status,
+                  auth: failure.auth,
+                  message: failure.message,
+                },
+              }),
+            );
+            return {
+              resolveAtCommit: () =>
+                geminiAuth.getCredentialEpoch() === epochAtFailure ? nextSnapshot : undefined,
+              onAccepted: syncBaseSnapshot({
+                base: nextSnapshot,
+                baseCommitSeq: ++nextBaseCommitSeq,
+                baseBudgetSeq: 0,
+              }),
+            };
+          }
+
+          const built = yield* buildVerifiedApiKeySnapshot(checkedAt, verification.connection);
+          return {
+            resolveAtCommit: () =>
+              geminiAuth.getCredentialEpoch() === verification.epoch ? built.snapshot : undefined,
             onAccepted: syncBaseSnapshot({
-              base: nextSnapshot,
+              base: built.snapshot,
               baseCommitSeq: ++nextBaseCommitSeq,
-              baseBudgetSeq: 0,
+              baseBudgetSeq: built.budgetSeqBeforeRead,
             }),
           };
         }
@@ -469,7 +706,7 @@ function makeGeminiDriver(): ProviderDriver<GeminiSettings, GeminiDriverEnv> {
           Effect.result,
         );
         if (projectResult._tag === "Failure") {
-          const failure = classifyVerificationFailure(projectResult.failure);
+          const failure = classifyVerificationFailure(projectResult.failure, "adc");
           const nextSnapshot = stampSnapshot(
             buildServerProvider({
               presentation: GEMINI_PRESENTATION,
@@ -504,7 +741,7 @@ function makeGeminiDriver(): ProviderDriver<GeminiSettings, GeminiDriverEnv> {
         for (const profile of GEMINI_MODEL_PROFILES) {
           const probe = yield* withOptionalTestTransport(
             countVertexTokens({
-              projectId,
+              auth: { mode: "adc", projectId },
               modelId: profile.id,
               body: { contents: [{ role: "user", parts: [{ text: "ping" }] }] },
             }),
@@ -525,7 +762,7 @@ function makeGeminiDriver(): ProviderDriver<GeminiSettings, GeminiDriverEnv> {
         // All-404 probes can indicate a missing project, so never mark authenticated without a success.
         if (verifiedProfiles.length === 0) {
           const failure = terminalError
-            ? classifyVerificationFailure(terminalError)
+            ? classifyVerificationFailure(terminalError, "adc")
             : {
                 status: "error" as const,
                 auth: { status: "unknown" as const, canLogout: false },
@@ -649,7 +886,9 @@ function makeGeminiDriver(): ProviderDriver<GeminiSettings, GeminiDriverEnv> {
         message,
       });
 
-      const authController: ProviderAuthController = {
+      const adcAuthController: ProviderAuthController = {
+        // Expose binding even in ADC mode so deleting an instance cleans up any prior encrypted key.
+        credentialBinding: geminiAuth.credentialBinding,
         start: Effect.fn("GeminiDriver.auth.start")(function* () {
           if (!managedSnapshot) {
             return idleAuthState();
@@ -699,7 +938,9 @@ function makeGeminiDriver(): ProviderDriver<GeminiSettings, GeminiDriverEnv> {
 
       const orchestrationAdapter = yield* makeGeminiAdapterV2({
         instanceId,
+        authMode,
         gcpProjectId: effectiveConfig.gcpProjectId,
+        ...(isApiKeyMode ? { auth: geminiAuth } : {}),
         ...(accounting ? { accounting } : {}),
       });
 
@@ -710,7 +951,7 @@ function makeGeminiDriver(): ProviderDriver<GeminiSettings, GeminiDriverEnv> {
         displayName,
         accentColor,
         enabled: effectiveConfig.enabled,
-        auth: authController,
+        auth: isApiKeyMode ? geminiAuth.controller : adcAuthController,
         snapshot,
         refreshModels: () =>
           snapshot.refresh.pipe(
@@ -725,7 +966,10 @@ function makeGeminiDriver(): ProviderDriver<GeminiSettings, GeminiDriverEnv> {
                 }),
             ),
           ),
-        invalidateCaches: Effect.void,
+        invalidateCaches: Effect.gen(function* () {
+          verifiedFromAuth = undefined;
+          yield* geminiAuth.clearVerifiedCache;
+        }),
         orchestrationAdapter,
         textGeneration: unsupportedTextGeneration,
       };

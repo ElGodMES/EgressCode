@@ -2877,10 +2877,41 @@ export const layerWsRpc = (
                 )
               : undefined;
             const nextPatch = { ...patch, ...(deviceHosts ? { deviceHosts } : {}) };
-            const settings = yield* providerInstanceMutation === undefined
-              ? serverSettings.updateSettings(nextPatch)
-              : serverSettings.updateProviderInstance(providerInstanceMutation, nextPatch);
-            return ServerSettings.redactServerSettingsForClient(settings, settingsClient);
+            const transition =
+              providerInstanceMutation === undefined
+                ? serverSettings.updateSettingsWithTransition
+                  ? yield* serverSettings.updateSettingsWithTransition(nextPatch)
+                  : {
+                      previous: undefined,
+                      next: yield* serverSettings.updateSettings(nextPatch),
+                    }
+                : serverSettings.updateProviderInstanceWithTransition
+                  ? yield* serverSettings.updateProviderInstanceWithTransition(
+                      providerInstanceMutation,
+                      nextPatch,
+                    )
+                  : {
+                      previous: undefined,
+                      next: yield* serverSettings.updateProviderInstance(
+                        providerInstanceMutation,
+                        nextPatch,
+                      ),
+                    };
+            const autoInstallInstanceId =
+              transition.previous !== undefined &&
+              (providerInstanceMutation !== undefined || nextPatch.providerInstances !== undefined)
+                ? ProviderInstallation.geminiAdcAutoInstallTarget(
+                    transition.previous,
+                    transition.next,
+                    providerInstanceMutation,
+                  )
+                : null;
+            if (autoInstallInstanceId !== null) {
+              yield* providerInstallation
+                .start({ instanceId: autoInstallInstanceId })
+                .pipe(Effect.ignore({ log: true }));
+            }
+            return ServerSettings.redactServerSettingsForClient(transition.next, settingsClient);
           }),
         [WS_METHODS.serverDiscoverSourceControl]: (_input) => sourceControlDiscovery.discover,
         [WS_METHODS.mcpServersDiscovery]: (_input) =>

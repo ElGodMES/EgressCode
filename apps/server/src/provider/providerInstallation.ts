@@ -1,12 +1,17 @@
 import {
   AntigravitySettings,
   CodexSettings,
+  GeminiSettings,
   ProviderDriverKind,
+  type ProviderInstanceConfig,
+  type ProviderInstanceMutation,
   type ProviderInstallCancelInput,
   type ProviderInstallState,
   type ProviderInstanceId,
   ProviderSetupError,
   type ProviderSetupInput,
+  resolveProviderInstanceEnabled,
+  type ServerSettings as ServerSettingsType,
 } from "@egresscode/contracts";
 import { resolveCommandPath } from "@egresscode/shared/shell";
 import * as Context from "effect/Context";
@@ -19,6 +24,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as CodexInstallation from "./CodexInstallation.ts";
+import * as GoogleCloudCliInstallation from "./GoogleCloudCliInstallation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as AntigravityInstallation from "./AntigravityInstallation.ts";
 import { deriveProviderInstanceConfigMap } from "./ProviderInstanceRegistryHydration.ts";
@@ -27,9 +33,50 @@ import * as ProviderRegistry from "./ProviderRegistry.ts";
 import { mergeProviderInstanceEnvironment } from "@egresscode/provider-core/server/instanceEnvironment";
 
 const ANTIGRAVITY = ProviderDriverKind.make("antigravity");
+const CODEX = ProviderDriverKind.make("codex");
+const GEMINI = ProviderDriverKind.make("gemini");
 const hasBinaryPath = Schema.is(Schema.Struct({ binaryPath: Schema.String }));
 const decodeCodexSettings = Schema.decodeUnknownEffect(CodexSettings);
 const decodeAntigravitySettings = Schema.decodeUnknownEffect(AntigravitySettings);
+const decodeGeminiSettings = Schema.decodeUnknownEffect(GeminiSettings);
+const decodeGeminiSettingsOption = Schema.decodeUnknownOption(GeminiSettings);
+
+function isEnabledGeminiAdc(instance: ProviderInstanceConfig | undefined): boolean {
+  if (instance === undefined || instance.driver !== GEMINI) return false;
+  if (!resolveProviderInstanceEnabled(instance)) return false;
+  const decoded = decodeGeminiSettingsOption(instance.config ?? {});
+  return Option.isSome(decoded) && decoded.value.authMode === "adc";
+}
+
+/**
+ * Returns a Gemini instance ID that explicitly transitioned into an enabled ADC setup
+ * between serialized persisted settings, or null when no auto-install should trigger.
+ */
+export function geminiAdcAutoInstallTarget(
+  previous: ServerSettingsType,
+  next: ServerSettingsType,
+  mutation?: ProviderInstanceMutation,
+): ProviderInstanceId | null {
+  if (mutation !== undefined && mutation.operation !== "remove") {
+    const id = mutation.instanceId;
+    if (
+      !isEnabledGeminiAdc(previous.providerInstances[id]) &&
+      isEnabledGeminiAdc(next.providerInstances[id])
+    ) {
+      return id;
+    }
+  }
+  for (const rawId of Object.keys(next.providerInstances)) {
+    const id = rawId as ProviderInstanceId;
+    if (
+      !isEnabledGeminiAdc(previous.providerInstances[id]) &&
+      isEnabledGeminiAdc(next.providerInstances[id])
+    ) {
+      return id;
+    }
+  }
+  return null;
+}
 
 export class ProviderInstallation extends Context.Service<
   ProviderInstallation,
@@ -52,6 +99,7 @@ export class ProviderInstallation extends Context.Service<
 const make = Effect.fn("makeProviderInstallation")(function* () {
   const antigravityInstallation = yield* AntigravityInstallation.AntigravityInstallation;
   const codexInstallation = yield* CodexInstallation.CodexInstallation;
+  const googleCloudCliInstallation = yield* GoogleCloudCliInstallation.GoogleCloudCliInstallation;
   const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
   const providers = yield* ProviderRegistry.ProviderRegistry;
   const settings = yield* ServerSettings.ServerSettingsService;
@@ -83,28 +131,57 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
     operation: string,
     managedOnly = false,
   ) {
-    const instance = yield* instances.getInstance(instanceId);
-    const isCodex = instance?.driverKind === ProviderDriverKind.make("codex");
-    if (instance?.driverKind !== ANTIGRAVITY && !isCodex) {
+    // Validate from committed settings first because registry hydration reconciles asynchronously.
+    const entries = yield* readEntries(instanceId, operation);
+    const committedEntry = entries[instanceId];
+    const resolvedDriver =
+      committedEntry?.driver ?? (yield* instances.getInstance(instanceId))?.driverKind;
+    const isGemini = committedEntry?.driver === GEMINI;
+    const isCodex = resolvedDriver === CODEX;
+    const isAntigravity = resolvedDriver === ANTIGRAVITY;
+    if (!isAntigravity && !isCodex && !isGemini) {
       return yield* new ProviderSetupError({
         instanceId,
         operation,
         detail: "Managed installation is not available for this provider instance.",
       });
     }
-    const installation = isCodex ? codexInstallation : antigravityInstallation;
-    const entries = yield* readEntries(instanceId, operation);
     const invalidConfig = () =>
       new ProviderSetupError({
         instanceId,
         operation,
         detail: "The provider instance configuration is invalid.",
       });
+    if (isGemini) {
+      const config = yield* decodeGeminiSettings(committedEntry.config ?? {}).pipe(
+        Effect.mapError(invalidConfig),
+      );
+      if (operation === "install") {
+        if (config.authMode !== "adc") {
+          return yield* new ProviderSetupError({
+            instanceId,
+            operation,
+            detail:
+              "Google Cloud CLI is only used for Google Cloud sign-in (ADC), not API key mode.",
+          });
+        }
+        if (!resolveProviderInstanceEnabled(committedEntry)) {
+          return yield* new ProviderSetupError({
+            instanceId,
+            operation,
+            detail:
+              "Enable this Gemini instance in Google Cloud sign-in (ADC) mode to install Google Cloud CLI.",
+          });
+        }
+      }
+      return { installation: googleCloudCliInstallation, driver: GEMINI };
+    }
+    const installation = isCodex ? codexInstallation : antigravityInstallation;
     const config = isCodex
-      ? yield* decodeCodexSettings(entries[instanceId]?.config ?? {}).pipe(
+      ? yield* decodeCodexSettings(committedEntry?.config ?? {}).pipe(
           Effect.mapError(invalidConfig),
         )
-      : yield* decodeAntigravitySettings(entries[instanceId]?.config ?? {}).pipe(
+      : yield* decodeAntigravitySettings(committedEntry?.config ?? {}).pipe(
           Effect.mapError(invalidConfig),
         );
     if (isCodex && (!("setupMode" in config) || config.setupMode !== "managed")) {
@@ -122,7 +199,7 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
           "This instance uses a custom executable. Clear its binary path to manage installation in Egress Code.",
       });
     }
-    return { installation, driver: instance.driverKind };
+    return { installation, driver: isCodex ? CODEX : ANTIGRAVITY };
   });
 
   const failure =
@@ -130,7 +207,8 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
     (
       error:
         | AntigravityInstallation.AntigravityInstallationError
-        | CodexInstallation.CodexInstallationError,
+        | CodexInstallation.CodexInstallationError
+        | GoogleCloudCliInstallation.GoogleCloudCliInstallationError,
     ) =>
       new ProviderSetupError({ instanceId, operation: error.operation, detail: error.detail });
 
@@ -201,14 +279,16 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
     Stream.unwrap(
       requireInstance(input.instanceId, "observe-install").pipe(
         Effect.tap(({ installation }) =>
-          settings.getSettings.pipe(
-            Effect.flatMap((current) =>
-              current.enableProviderUpdateChecks
-                ? Effect.forkDetach(installation.checkForUpdate)
-                : Effect.void,
-            ),
-            Effect.ignore,
-          ),
+          "checkForUpdate" in installation
+            ? settings.getSettings.pipe(
+                Effect.flatMap((current) =>
+                  current.enableProviderUpdateChecks
+                    ? Effect.forkDetach(installation.checkForUpdate)
+                    : Effect.void,
+                ),
+                Effect.ignore,
+              )
+            : Effect.void,
         ),
         Effect.map(({ installation }) => installation.changes),
       ),

@@ -106,3 +106,108 @@ it.effect("isolates provider bindings and preserves opaque credentials", () =>
     assert.isTrue(Option.isNone(yield* a.get));
   }).pipe(Effect.provide(NodeCrypto.layer)),
 );
+
+it.effect(
+  "encrypts Gemini records in an isolated namespace, rejects plaintext JSON and cross-driver OpenAI ciphertext, and preserves OpenAI compatibility",
+  () =>
+    Effect.gen(function* () {
+      const data = new Map<string, Uint8Array>();
+      const store = ServerSecretStore.ServerSecretStore.of({
+        get: (name) => Effect.sync(() => Option.fromUndefinedOr(data.get(name))),
+        set: (name, value) =>
+          Effect.sync(() => {
+            data.set(name, value);
+          }),
+        remove: (name) =>
+          Effect.sync(() => {
+            data.delete(name);
+          }),
+        create: () => Effect.die("unused"),
+        getOrCreateRandom: () => Effect.die("unused"),
+      });
+      let locked = false;
+      const sharedTestKey = async () => {
+        if (locked) throw new Error("locked");
+        return Buffer.alloc(32, 11);
+      };
+      const openGemini = (id: string) =>
+        ProviderCredentialStore.make("gemini", id, sharedTestKey).pipe(
+          Effect.provideService(ServerSecretStore.ServerSecretStore, store),
+        );
+      const openOpenAI = (id: string) =>
+        ProviderCredentialStore.make("openai", id, sharedTestKey).pipe(
+          Effect.provideService(ServerSecretStore.ServerSecretStore, store),
+        );
+
+      const geminiA = yield* openGemini("shared-instance");
+      const geminiB = yield* openGemini("other-instance");
+      const openAI = yield* openOpenAI("shared-instance");
+
+      // Separate storage keys per driver even with identical instance IDs.
+      assert.notStrictEqual(geminiA.binding.key, openAI.binding.key);
+      assert.notStrictEqual(geminiA.binding.key, geminiB.binding.key);
+
+      const geminiRaw = Buffer.from(
+        JSON.stringify({
+          version: 1,
+          apiKey: "AQ.gemini-secret-key-0001",
+          verifiedAt: "2026-12-16T00:00:00.000Z",
+          instanceId: "shared-instance",
+        }),
+      );
+      const openAIRaw = Buffer.from(
+        JSON.stringify({
+          version: 1,
+          apiKey: "sk-openai-secret-key-0001",
+          verifiedAt: "2026-12-16T00:00:00.000Z",
+        }),
+      );
+
+      yield* geminiA.set(geminiRaw);
+      yield* openAI.set(openAIRaw);
+
+      const geminiEncrypted = data.get(geminiA.binding.key)!;
+      const openAIEncrypted = data.get(openAI.binding.key)!;
+      assert.isFalse(Buffer.from(geminiEncrypted).includes("AQ.gemini-secret-key-0001"));
+      assert.isTrue(
+        Buffer.from(geminiEncrypted).subarray(0, 10).equals(Buffer.from("EC-Gemini\x01")),
+      );
+      assert.isTrue(
+        Buffer.from(openAIEncrypted).subarray(0, 10).equals(Buffer.from("EC-OpenAI\x01")),
+      );
+
+      assert.deepStrictEqual(Buffer.from(Option.getOrThrow(yield* geminiA.get)), geminiRaw);
+      assert.deepStrictEqual(Buffer.from(Option.getOrThrow(yield* openAI.get)), openAIRaw);
+
+      // Re-writing uses a fresh nonce.
+      yield* geminiA.set(geminiRaw);
+      assert.notDeepEqual(data.get(geminiA.binding.key), geminiEncrypted);
+
+      // Cross-instance and cross-driver ciphertext swaps fail AAD/magic verification.
+      data.set(geminiB.binding.key, geminiEncrypted);
+      assert.isTrue(yield* Effect.isFailure(geminiB.get));
+      data.set(geminiB.binding.key, openAIEncrypted);
+      assert.isTrue(yield* Effect.isFailure(geminiB.get));
+      data.set(openAI.binding.key, geminiEncrypted);
+      assert.isTrue(yield* Effect.isFailure(openAI.get));
+
+      // Gemini refuses unencrypted plaintext JSON (no legacy plaintext migration).
+      data.set(geminiB.binding.key, geminiRaw);
+      assert.isTrue(yield* Effect.isFailure(geminiB.get));
+
+      // Tampering with Gemini ciphertext fails decryption.
+      const tampered = Buffer.from(geminiEncrypted);
+      tampered[tampered.length - 1] = tampered[tampered.length - 1]! ^ 1;
+      data.set(geminiA.binding.key, tampered);
+      assert.isTrue(yield* Effect.isFailure(geminiA.get));
+
+      // Locked keyring fails get/set without overwriting ciphertext, while remove still recovers.
+      data.set(geminiA.binding.key, geminiEncrypted);
+      locked = true;
+      assert.isTrue(yield* Effect.isFailure(geminiA.get));
+      assert.isTrue(yield* Effect.isFailure(geminiA.set(geminiRaw)));
+      assert.strictEqual(data.get(geminiA.binding.key), geminiEncrypted);
+      yield* geminiA.remove;
+      assert.isTrue(Option.isNone(yield* geminiA.get));
+    }).pipe(Effect.provide(NodeCrypto.layer)),
+);

@@ -20,9 +20,21 @@ const mocks = vi.hoisted(() => ({
   updateSettings: vi.fn(),
   mutateProviderInstance: vi.fn(),
   refreshProviders: vi.fn(),
+  startProviderAuth: vi.fn(),
+  respondProviderAuth: vi.fn(),
+  cancelProviderAuth: vi.fn(),
+  logoutProviderAuth: vi.fn(),
+  startProviderInstall: vi.fn(),
+  cancelProviderInstall: vi.fn(),
+  removeProviderInstallation: vi.fn(),
   canUpdateSettings: true,
   canMutateProvider: true,
   canRefreshProviders: true,
+  canManageAuth: true,
+  canManageInstall: true,
+  authState: null as unknown,
+  installState: null as unknown,
+  prepared: null as unknown,
   dialogAlerts: [] as Array<{
     readonly title: string;
     readonly message: string;
@@ -138,6 +150,18 @@ vi.mock("../../components/ui/ListActionRow", () => ({
   ),
 }));
 
+vi.mock("../../state/session", () => ({
+  usePreparedConnection: () => Option.fromNullishOr(mocks.prepared),
+}));
+
+vi.mock("../../state/query", () => ({
+  useEnvironmentQuery: (query: { readonly __query?: string } | undefined) => ({
+    data: query?.__query === "install" ? mocks.installState : mocks.authState,
+    error: null,
+    isPending: false,
+  }),
+}));
+
 vi.mock("../../state/server", () => ({
   serverEnvironment: {
     updateSettings: {
@@ -149,6 +173,29 @@ vi.mock("../../state/server", () => ({
     refreshProviders: {
       permissionAtom: () => Atom.make(mocks.canRefreshProviders),
     },
+    providerAuthState: () => ({ __query: "auth" }),
+    startProviderAuth: {
+      permissionAtom: () => Atom.make(mocks.canManageAuth),
+    },
+    respondProviderAuth: {
+      permissionAtom: () => Atom.make(mocks.canManageAuth),
+    },
+    cancelProviderAuth: {
+      permissionAtom: () => Atom.make(mocks.canManageAuth),
+    },
+    logoutProviderAuth: {
+      permissionAtom: () => Atom.make(mocks.canManageAuth),
+    },
+    providerInstallState: () => ({ __query: "install" }),
+    startProviderInstall: {
+      permissionAtom: () => Atom.make(mocks.canManageInstall),
+    },
+    cancelProviderInstall: {
+      permissionAtom: () => Atom.make(mocks.canManageInstall),
+    },
+    removeProviderInstallation: {
+      permissionAtom: () => Atom.make(mocks.canManageInstall),
+    },
   },
 }));
 
@@ -156,6 +203,15 @@ vi.mock("../../state/use-atom-command", () => ({
   useAtomCommand: (cmd: unknown) => {
     if (cmd === serverEnvironment.updateSettings) return mocks.updateSettings;
     if (cmd === serverEnvironment.mutateProviderInstance) return mocks.mutateProviderInstance;
+    if (cmd === serverEnvironment.startProviderAuth) return mocks.startProviderAuth;
+    if (cmd === serverEnvironment.respondProviderAuth) return mocks.respondProviderAuth;
+    if (cmd === serverEnvironment.cancelProviderAuth) return mocks.cancelProviderAuth;
+    if (cmd === serverEnvironment.logoutProviderAuth) return mocks.logoutProviderAuth;
+    if (cmd === serverEnvironment.startProviderInstall) return mocks.startProviderInstall;
+    if (cmd === serverEnvironment.cancelProviderInstall) return mocks.cancelProviderInstall;
+    if (cmd === serverEnvironment.removeProviderInstallation) {
+      return mocks.removeProviderInstallation;
+    }
     return mocks.refreshProviders;
   },
 }));
@@ -297,6 +353,11 @@ describe("mobile GeminiProviderSettings", () => {
     mocks.canUpdateSettings = true;
     mocks.canMutateProvider = true;
     mocks.canRefreshProviders = true;
+    mocks.canManageAuth = true;
+    mocks.canManageInstall = true;
+    mocks.authState = null;
+    mocks.installState = null;
+    mocks.prepared = null;
     mocks.dialogAlerts = [];
     mocks.updateSettings.mockReset();
     mocks.updateSettings.mockResolvedValue({ _tag: "Success", value: undefined });
@@ -307,6 +368,20 @@ describe("mobile GeminiProviderSettings", () => {
       _tag: "Success",
       value: { providers: [makeGeminiProvider(makeBudget())] },
     });
+    mocks.startProviderAuth.mockReset();
+    mocks.startProviderAuth.mockResolvedValue({ _tag: "Success", value: undefined });
+    mocks.respondProviderAuth.mockReset();
+    mocks.respondProviderAuth.mockResolvedValue({ _tag: "Success", value: undefined });
+    mocks.cancelProviderAuth.mockReset();
+    mocks.cancelProviderAuth.mockResolvedValue({ _tag: "Success", value: undefined });
+    mocks.logoutProviderAuth.mockReset();
+    mocks.logoutProviderAuth.mockResolvedValue({ _tag: "Success", value: undefined });
+    mocks.startProviderInstall.mockReset();
+    mocks.startProviderInstall.mockResolvedValue({ _tag: "Success", value: undefined });
+    mocks.cancelProviderInstall.mockReset();
+    mocks.cancelProviderInstall.mockResolvedValue({ _tag: "Success", value: undefined });
+    mocks.removeProviderInstallation.mockReset();
+    mocks.removeProviderInstallation.mockResolvedValue({ _tag: "Success", value: undefined });
   });
 
   it("renders independent Gemini budget ignoring OpenAI and saves only geminiApiBudget", async () => {
@@ -442,9 +517,9 @@ describe("mobile GeminiProviderSettings", () => {
           instanceId: ProviderInstanceId.make("gemini"),
           instance: {
             driver: ProviderDriverKind.make("gemini"),
-            enabled: false,
+            enabled: true,
             displayName: "Gemini API",
-            config: { enabled: false },
+            config: { enabled: true, authMode: "api-key" },
           },
         },
       },
@@ -591,7 +666,7 @@ describe("mobile GeminiProviderSettings", () => {
             driver: ProviderDriverKind.make("gemini"),
             enabled: false,
             displayName: "Gemini Work",
-            config: { enabled: false, gcpProjectId: "updated-gcp-project" },
+            config: { enabled: false, authMode: "adc", gcpProjectId: "updated-gcp-project" },
           },
         },
       },

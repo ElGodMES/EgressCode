@@ -133,6 +133,7 @@ import * as NativeAppIconResolver from "./assets/NativeAppIconResolver.ts";
 import * as AntigravityInstallation from "./provider/AntigravityInstallation.ts";
 import * as ProviderInstallation from "./provider/providerInstallation.ts";
 import * as CodexInstallation from "./provider/CodexInstallation.ts";
+import * as GoogleCloudCliInstallation from "./provider/GoogleCloudCliInstallation.ts";
 import * as ProviderInstallationGate from "./provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.ts";
 import * as ProviderAdapterRegistry from "./orchestration-v2/ProviderAdapterRegistry.ts";
@@ -693,6 +694,7 @@ const layerProviderInstallationRefresh = Layer.effectDiscard(
   Effect.gen(function* () {
     const antigravity = yield* AntigravityInstallation.AntigravityInstallation;
     const codex = yield* CodexInstallation.CodexInstallation;
+    const googleCloudCli = yield* GoogleCloudCliInstallation.GoogleCloudCliInstallation;
     const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
     const providers = yield* ProviderRegistry.ProviderRegistry;
     yield* Stream.merge(
@@ -700,7 +702,10 @@ const layerProviderInstallationRefresh = Layer.effectDiscard(
         Stream.changesWith((a, b) => a.installedVersion === b.installedVersion),
         Stream.drop(1),
       ),
-      CodexInstallation.installationRefreshChanges(codex.changes),
+      Stream.merge(
+        CodexInstallation.installationRefreshChanges(codex.changes),
+        GoogleCloudCliInstallation.installationRefreshChanges(googleCloudCli.changes),
+      ),
     ).pipe(
       Stream.runForEach((state) =>
         instances.listInstances.pipe(
@@ -844,6 +849,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
         Layer.provide(layerServerSettings),
       ),
       CodexInstallation.CodexInstallation.layer,
+      GoogleCloudCliInstallation.GoogleCloudCliInstallation.layer,
     ),
   ),
 );

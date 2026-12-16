@@ -3638,3 +3638,61 @@ it.effect(
       ),
     ),
 );
+
+it.effect(
+  "reports serialized persisted settings transitions for provider mutations and fails cleanly on rejected writes",
+  () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const geminiId = ProviderInstanceId.make("gemini_adc");
+      const geminiDriver = ProviderDriverKind.make("gemini");
+
+      const first = yield* service.updateProviderInstanceWithTransition!({
+        operation: "create",
+        instanceId: geminiId,
+        instance: {
+          driver: geminiDriver,
+          enabled: true,
+          config: { authMode: "api-key" },
+        },
+      });
+      assert.isUndefined(first.previous.providerInstances[geminiId]);
+      assert.strictEqual(first.next.providerInstances[geminiId]?.enabled, true);
+
+      const second = yield* service.updateProviderInstanceWithTransition!({
+        operation: "upsert",
+        instanceId: geminiId,
+        instance: {
+          driver: geminiDriver,
+          enabled: true,
+          config: { authMode: "adc" },
+        },
+      });
+      assert.deepStrictEqual(second.previous.providerInstances[geminiId]?.config, {
+        authMode: "api-key",
+      });
+      assert.deepStrictEqual(second.next.providerInstances[geminiId]?.config, {
+        authMode: "adc",
+      });
+
+      // Duplicate create fails without returning a transition.
+      const duplicateErr = yield* Effect.flip(
+        service.updateProviderInstanceWithTransition!({
+          operation: "create",
+          instanceId: geminiId,
+          instance: {
+            driver: geminiDriver,
+            enabled: true,
+            config: { authMode: "adc" },
+          },
+        }),
+      );
+      assert.strictEqual(duplicateErr.operation, "create-provider-instance");
+    }).pipe(
+      Effect.provide(
+        layerServerSettings().pipe(
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+);

@@ -23,6 +23,7 @@ import {
   calculateGeminiReservationUpperBound,
   calculateGeminiUsageCost,
   formatGeminiBudgetPolicyFingerprint,
+  GEMINI_EXPRESS_MODEL_PROFILES,
   GEMINI_MODEL_PROFILES,
   GeminiAccounting,
   getGeminiModelProfile,
@@ -887,6 +888,148 @@ describe("GeminiAccounting durable reservation ledger", () => {
               ),
             ),
           ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "enforces separate Express key-mode catalog and tiered gemini-3.1-pro-preview rates at and above 200,000 input tokens",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-15T10:00:00.000Z"));
+        const accounting = yield* GeminiAccounting;
+
+        assert.deepStrictEqual(
+          GEMINI_EXPRESS_MODEL_PROFILES.map((profile) => profile.id),
+          ["gemini-3-flash-preview", "gemini-3.1-pro-preview"],
+        );
+
+        const expressFlash = getGeminiModelProfile("gemini-3-flash-preview", "api-key")!;
+        const expressPro = getGeminiModelProfile("gemini-3.1-pro-preview", "api-key")!;
+        assert.strictEqual(expressFlash.contextWindowTokens, 1_048_576);
+        assert.strictEqual(expressFlash.maxOutputTokens, 65_536);
+        assert.strictEqual(expressPro.contextWindowTokens, 1_048_576);
+        assert.strictEqual(expressPro.maxOutputTokens, 65_536);
+
+        // Mode-specific catalog isolation: ADC models rejected in key mode and Express models rejected in ADC mode.
+        assert.strictEqual(getGeminiModelProfile("gemini-3.1-flash-lite", "api-key"), undefined);
+        assert.strictEqual(getGeminiModelProfile("gemini-3.5-flash", "api-key"), undefined);
+        assert.strictEqual(getGeminiModelProfile("gemini-3-flash-preview", "adc"), undefined);
+        assert.strictEqual(getGeminiModelProfile("gemini-3.1-pro-preview", "adc"), undefined);
+
+        const wrongModeKey = yield* Effect.flip(
+          accounting.reserve({
+            requestId: "express-reject-adc-model",
+            instanceId: INSTANCE_A,
+            authMode: "api-key",
+            modelId: "gemini-3.1-flash-lite",
+            countedInputTokens: 100,
+          }),
+        );
+        assert.strictEqual(wrongModeKey.code, "unknown_model_pricing");
+
+        const wrongModeAdc = yield* Effect.flip(
+          accounting.reserve({
+            requestId: "adc-reject-express-model",
+            instanceId: INSTANCE_A,
+            authMode: "adc",
+            modelId: "gemini-3-flash-preview",
+            countedInputTokens: 100,
+          }),
+        );
+        assert.strictEqual(wrongModeAdc.code, "unknown_model_pricing");
+
+        // gemini-3-flash-preview rates: $0.50 / $0.05 / $3.00 per 1M tokens.
+        const expressFlashRates = snapshotGeminiModelRates(expressFlash, 1_000);
+        assert.strictEqual(expressFlashRates.inputMicroUsdPer1M, 500_000);
+        assert.strictEqual(expressFlashRates.cachedInputMicroUsdPer1M, 50_000);
+        assert.strictEqual(expressFlashRates.outputMicroUsdPer1M, 3_000_000);
+
+        // gemini-3.1-pro-preview at exactly 200,000 input tokens: $2.00 / $0.20 / $12.00 per 1M.
+        const proAtThresholdRates = snapshotGeminiModelRates(expressPro, 200_000);
+        assert.strictEqual(proAtThresholdRates.inputMicroUsdPer1M, 2_000_000);
+        assert.strictEqual(proAtThresholdRates.cachedInputMicroUsdPer1M, 200_000);
+        assert.strictEqual(proAtThresholdRates.outputMicroUsdPer1M, 12_000_000);
+
+        // gemini-3.1-pro-preview at 200,001 input tokens: $4.00 / $0.40 / $18.00 per 1M.
+        const proAboveThresholdRates = snapshotGeminiModelRates(expressPro, 200_001);
+        assert.strictEqual(proAboveThresholdRates.inputMicroUsdPer1M, 4_000_000);
+        assert.strictEqual(proAboveThresholdRates.cachedInputMicroUsdPer1M, 400_000);
+        assert.strictEqual(proAboveThresholdRates.outputMicroUsdPer1M, 18_000_000);
+
+        // Budget is $0.50 (500,000 micro-USD):
+        // - 200,000 input + 1,000 output at <=200k tier = 400,000 + 12,000 = 412,000 micro-USD (fits).
+        // - 200,001 input + 1,000 output at >200k tier = 800,004 + 18,000 = 818,004 micro-USD (blocked!).
+        const blockedAboveThreshold = yield* Effect.flip(
+          accounting.reserve({
+            requestId: "pro-above-200k-blocked",
+            instanceId: INSTANCE_A,
+            authMode: "api-key",
+            modelId: expressPro.id,
+            countedInputTokens: 200_001,
+            requestedMaxOutputTokens: 1_000,
+          }),
+        );
+        assert.strictEqual(blockedAboveThreshold.code, "spend_limit_exceeded");
+
+        const resAt200k = yield* accounting.reserve({
+          requestId: "pro-at-200k",
+          instanceId: INSTANCE_A,
+          authMode: "api-key",
+          modelId: expressPro.id,
+          countedInputTokens: 200_000,
+          requestedMaxOutputTokens: 1_000,
+        });
+        assert.strictEqual(resAt200k.reservedUpperBoundMicroUsd, 412_000);
+
+        // Settle at 200,000 input (100k cached, 100k uncached) + 500 candidates + 500 thoughts:
+        // 100k*$2 + 100k*$0.20 + 1k*$12 = 200,000 + 20,000 + 12,000 = 232,000 micro-USD.
+        yield* accounting.settle("pro-at-200k", {
+          kind: "settled",
+          responseId: "resp-pro-200k",
+          usage: {
+            inputTokens: 200_000,
+            cachedInputTokens: 100_000,
+            candidatesTokens: 500,
+            thoughtsTokens: 500,
+          },
+        });
+        const snapAfterAt200k = yield* accounting.snapshot();
+        assert.strictEqual(snapAfterAt200k.settledSpendMicroUsd, 232_000);
+
+        // No underpricing: if a reservation counted <=200k actually settles with >200k input tokens,
+        // the recorded longContext tier ($4/$0.40/$18) applies at settlement.
+        yield* accounting.reserve({
+          requestId: "pro-drift-above-200k",
+          instanceId: INSTANCE_A,
+          authMode: "api-key",
+          modelId: expressPro.id,
+          countedInputTokens: 100_000, // 200,000 + 12,000 = 212,000 fits remaining 268,000
+          requestedMaxOutputTokens: 1_000,
+        });
+        yield* accounting.settle("pro-drift-above-200k", {
+          kind: "settled",
+          responseId: "resp-pro-drift-200001",
+          usage: {
+            inputTokens: 200_001,
+            cachedInputTokens: 100_000,
+            candidatesTokens: 500,
+            thoughtsTokens: 500,
+          },
+        });
+        // 100,001*$4 + 100,000*$0.40 + 1,000*$18 = 400,004 + 40,000 + 18,000 = 458,004 micro-USD.
+        const snapAfterDrift = yield* accounting.snapshot();
+        assert.strictEqual(snapAfterDrift.settledSpendMicroUsd, 232_000 + 458_004);
+      }).pipe(
+        Effect.provide(
+          makeAccountingLayer({
+            geminiApiBudget: {
+              monthlySpendLimitMicroUsd: 500_000,
+              billingPeriodAnchorDay: 1,
+              maxConcurrentRequests: 2,
+              maxOutputTokens: 1_000,
+            },
+          }),
         ),
       ),
   );

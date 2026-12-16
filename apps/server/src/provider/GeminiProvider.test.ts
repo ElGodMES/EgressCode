@@ -2,6 +2,7 @@
 import * as NodeHttp from "node:http";
 
 import {
+  CheckpointId,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   MessageId,
@@ -31,6 +32,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as Scope from "effect/Scope";
@@ -45,8 +47,11 @@ import * as OpenAIAccountingServer from "../usage/OpenAIAccounting.ts";
 import { GeminiDriver } from "./Drivers/GeminiDriver.ts";
 import {
   buildVertexCountTokensUrl,
+  buildVertexExpressCountTokensUrl,
+  buildVertexExpressStreamGenerateContentUrl,
   buildVertexStreamGenerateContentUrl,
   GeminiTestTransport,
+  redactGeminiSecrets,
   type GeminiTestTransportService,
 } from "./GeminiVertexClient.ts";
 import { deriveProviderInstanceConfigMap } from "./ProviderInstanceRegistryHydration.ts";
@@ -356,7 +361,12 @@ describe("GeminiProvider (Vertex AI standalone provider)", () => {
           environment: [],
           config: GeminiDriver.defaultConfig(),
         }).pipe(
-          Effect.provide(TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer))),
+          Effect.provide(
+            Layer.mergeAll(
+              TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
+              NodeCrypto.layer,
+            ),
+          ),
           Effect.provideService(GeminiTestTransport, transport),
         );
 
@@ -393,6 +403,350 @@ describe("GeminiProvider (Vertex AI standalone provider)", () => {
           "gemini-unpriced-experimental",
         ).pipe(Effect.result);
         expect(badModel._tag).toBe("Failure");
+
+        const adcRejectsExpressModel = yield* buildVertexCountTokensUrl(
+          "my-gcp-project-1",
+          "gemini-3-flash-preview",
+        ).pipe(Effect.result);
+        expect(adcRejectsExpressModel._tag).toBe("Failure");
+
+        // Express mode URL builders target the fixed publisher endpoint with documented Express models only.
+        const expressCountUrl = yield* buildVertexExpressCountTokensUrl("gemini-3-flash-preview");
+        expect(expressCountUrl).toBe(
+          "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3-flash-preview:countTokens",
+        );
+        const expressStreamUrl =
+          yield* buildVertexExpressStreamGenerateContentUrl("gemini-3.1-pro-preview");
+        expect(expressStreamUrl).toBe(
+          "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.1-pro-preview:streamGenerateContent?alt=sse",
+        );
+        const badExpressModel = yield* buildVertexExpressCountTokensUrl(
+          "gemini-unpriced-experimental",
+        ).pipe(Effect.result);
+        expect(badExpressModel._tag).toBe("Failure");
+        const expressRejectsAdcModel = yield* buildVertexExpressStreamGenerateContentUrl(
+          "gemini-3.5-flash",
+        ).pipe(Effect.result);
+        expect(expressRejectsAdcModel._tag).toBe("Failure");
+      }),
+  );
+
+  effectIt.effect(
+    "supports encrypted API key mode without ADC or project ID, enforces zero-cap and independent spend gate, streams SSE, rejects stale sessions after rotation, and handles removal",
+    () =>
+      Effect.gen(function* () {
+        let adcCalls = 0;
+        let streamCallCount = 0;
+        let nextCountTokens = 64;
+        const observedRequests: Array<{
+          readonly url: string;
+          readonly headers: Headers;
+          readonly redirect: RequestInit["redirect"];
+        }> = [];
+        const validKeys = new Set(["AQ.express-key-one-123456", "AQ.express-key-two-654321"]);
+
+        const transport: GeminiTestTransportService = {
+          getAccessToken: () => {
+            adcCalls += 1;
+            throw new Error("ADC must never be invoked in API key mode");
+          },
+          fetch: async (input, init) => {
+            const url = String(input);
+            const headers = new Headers(init?.headers);
+            observedRequests.push({ url, headers, redirect: init?.redirect });
+            const key = headers.get("x-goog-api-key") ?? "";
+            if (!validKeys.has(key)) {
+              return new Response(JSON.stringify({ error: { message: `Invalid key ${key}` } }), {
+                status: 401,
+              });
+            }
+            if (url.endsWith(":countTokens")) {
+              if (
+                url.includes("/models/gemini-3-flash-preview:countTokens") ||
+                url.includes("/models/gemini-3.1-pro-preview:countTokens")
+              ) {
+                return new Response(JSON.stringify({ totalTokens: nextCountTokens }), {
+                  status: 200,
+                });
+              }
+              return new Response(JSON.stringify({ error: { message: "Not found" } }), {
+                status: 404,
+              });
+            }
+            if (url.includes(":streamGenerateContent?alt=sse")) {
+              streamCallCount += 1;
+              const promptTokens = nextCountTokens;
+              return new Response(
+                makeSseStream([
+                  {
+                    responseId: `resp_apikey_${streamCallCount}`,
+                    candidates: [
+                      {
+                        content: { role: "model", parts: [{ text: "Hello via API key!" }] },
+                        finishReason: "STOP",
+                      },
+                    ],
+                    usageMetadata: {
+                      promptTokenCount: promptTokens,
+                      cachedContentTokenCount: 0,
+                      candidatesTokenCount: 100,
+                      thoughtsTokenCount: 0,
+                    },
+                  },
+                ]),
+                { status: 200, headers: { "Content-Type": "text/event-stream" } },
+              );
+            }
+            return new Response("not found", { status: 404 });
+          },
+        };
+
+        const settingsLayer = makeSettingsLayer({
+          ...DEFAULT_SERVER_SETTINGS,
+          geminiApiBudget: {
+            monthlySpendLimitMicroUsd: 0,
+            billingPeriodAnchorDay: 1,
+            maxConcurrentRequests: 1,
+            maxOutputTokens: 1_024,
+          },
+          openaiApiBudget: {
+            monthlySpendLimitMicroUsd: 10_000_000,
+            billingPeriodAnchorDay: 1,
+            maxConcurrentRequests: 2,
+            maxOutputTokens: 4_096,
+          },
+        });
+        const baseLayer = Layer.mergeAll(
+          Sqlite.layerMemory,
+          settingsLayer,
+          NodeCrypto.layer,
+          NodeServices.layer,
+          TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
+        );
+        const fullLayer = Layer.mergeAll(
+          GeminiAccountingServer.layerLive,
+          OpenAIAccountingServer.layerWithOptions(),
+        ).pipe(Layer.provideMerge(baseLayer));
+
+        yield* Effect.gen(function* () {
+          const settings = yield* ServerSettingsService;
+          const geminiAccounting = yield* GeminiAccountingServer.GeminiAccounting;
+          const openAiAccounting = yield* OpenAIAccounting;
+          const instanceId = ProviderInstanceId.make("gemini-express");
+
+          const instance = yield* GeminiDriver.create({
+            instanceId,
+            displayName: "Gemini Express",
+            enabled: true,
+            environment: [],
+            config: { enabled: true, authMode: "api-key", gcpProjectId: "" },
+          });
+
+          // Initial unauthenticated snapshot allows auth interaction and does not require a project ID.
+          const unauthSnap = yield* instance.snapshot.refresh;
+          expect(unauthSnap.status).toBe("warning");
+          expect(unauthSnap.auth.status).toBe("unauthenticated");
+          expect(unauthSnap.auth.canLogout).toBe(false);
+          expect(unauthSnap.setup?.canAuthenticate).toBe(true);
+          expect(adcCalls).toBe(0);
+
+          // Connect key via credentials interaction flow.
+          const submitApiKey = (sessionId: string, apiKey: string) =>
+            Effect.gen(function* () {
+              const started = yield* instance.auth!.start(sessionId, Effect.void, "gemini-api-key");
+              const prompt =
+                started.interaction?.type === "credentials"
+                  ? started
+                  : Option.getOrThrow(
+                      yield* instance.auth!.subscribe(sessionId).pipe(
+                        Stream.filter(
+                          (state) =>
+                            state.interaction?.type === "credentials" ||
+                            state.phase === "failed" ||
+                            state.phase === "succeeded",
+                        ),
+                        Stream.runHead,
+                      ),
+                    );
+              expect(prompt.interaction?.type).toBe("credentials");
+              yield* instance.auth!.respond!(sessionId, {
+                instanceId,
+                flowId: prompt.flowId!,
+                interactionId: prompt.interaction!.id,
+                response: {
+                  type: "credentials",
+                  values: { apiKey },
+                },
+              });
+              return Option.getOrThrow(
+                yield* instance.auth!.subscribe(sessionId).pipe(
+                  Stream.filter(
+                    (state) =>
+                      state.phase === "succeeded" ||
+                      state.phase === "failed" ||
+                      state.phase === "cancelled",
+                  ),
+                  Stream.runHead,
+                ),
+              );
+            });
+          const connectResult = yield* submitApiKey("auth-sess-1", "AQ.express-key-one-123456");
+          expect(connectResult.phase).toBe("succeeded");
+
+          // Immediate guarded turn execution right after auth succeeds (before any extra refresh).
+          const runtime = yield* instance.orchestrationAdapter.openSession({
+            providerSessionId: ProviderSessionId.make("sess:gemini-apikey-1"),
+            threadId: ThreadId.make("thread:gemini-apikey-1"),
+            modelSelection: { instanceId, model: "gemini-3.1-pro-preview" },
+            runtimePolicy: {
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              cwd: "/workspace",
+            },
+          });
+          const providerThread = yield* runtime.ensureThread({
+            threadId: ThreadId.make("thread:gemini-apikey-1"),
+            modelSelection: { instanceId, model: "gemini-3.1-pro-preview" },
+            runtimePolicy: {
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              cwd: "/workspace",
+            },
+          });
+
+          // 0. Unsupported ADC-only model ID is rejected in API key mode before any network request.
+          const countBeforeReject = observedRequests.length;
+          const badModelFiber = yield* Effect.forkChild(collectUntilTerminal(runtime));
+          yield* runtime.startTurn(
+            makeTurnInput({
+              threadId: ThreadId.make("thread:gemini-apikey-1"),
+              providerThread,
+              instanceId,
+              model: "gemini-3.5-flash",
+              text: "Unsupported route ID in key mode",
+              runId: RunId.make("run:apikey-bad-model"),
+              attemptId: RunAttemptId.make("attempt:apikey-bad-model"),
+              runOrdinal: 1,
+            }),
+          );
+          const badModelEvents = yield* Fiber.join(badModelFiber);
+          const badModelTerminal = badModelEvents.find((e) => e.type === "turn.terminal");
+          expect(
+            badModelTerminal?.type === "turn.terminal" &&
+              badModelTerminal.status === "failed" &&
+              badModelTerminal.failure.code,
+          ).toBe("unknown_model_pricing");
+          expect(observedRequests.length).toBe(countBeforeReject);
+
+          // 1. $0 cap blocks streamGenerateContent even in API key mode.
+          const zeroCapFiber = yield* Effect.forkChild(collectUntilTerminal(runtime));
+          yield* runtime.startTurn(
+            makeTurnInput({
+              threadId: ThreadId.make("thread:gemini-apikey-1"),
+              providerThread,
+              instanceId,
+              model: "gemini-3.1-pro-preview",
+              text: "Blocked by zero cap",
+              runId: RunId.make("run:apikey-zero"),
+              attemptId: RunAttemptId.make("attempt:apikey-zero"),
+              runOrdinal: 2,
+            }),
+          );
+          const zeroEvents = yield* Fiber.join(zeroCapFiber);
+          const zeroTerminal = zeroEvents.find((e) => e.type === "turn.terminal");
+          expect(
+            zeroTerminal?.type === "turn.terminal" &&
+              zeroTerminal.status === "failed" &&
+              zeroTerminal.failure.code,
+          ).toBe("budget_unconfigured_zero_cap");
+          expect(streamCallCount).toBe(0);
+
+          const readySnap = yield* instance.snapshot.refresh;
+          expect(readySnap.status).toBe("ready");
+          expect(readySnap.auth.status).toBe("authenticated");
+          expect(readySnap.auth.type).toBe("api-key");
+          expect(readySnap.auth.canLogout).toBe(true);
+          expect(readySnap.models.map((m) => m.slug)).toEqual([
+            "gemini-3-flash-preview",
+            "gemini-3.1-pro-preview",
+          ]);
+          expect(readySnap.usageLimits?.localBudget?.monthlySpendLimitMicroUsd).toBe(0);
+
+          // 2. Raise Gemini cap and stream a >200k turn on gemini-3.1-pro-preview via Express endpoint.
+          yield* settings.updateSettings({
+            geminiApiBudget: { monthlySpendLimitMicroUsd: 5_000_000 },
+          });
+          nextCountTokens = 200_001;
+          const turnFiber = yield* Effect.forkChild(collectUntilTerminal(runtime));
+          yield* runtime.startTurn(
+            makeTurnInput({
+              threadId: ThreadId.make("thread:gemini-apikey-1"),
+              providerThread,
+              instanceId,
+              model: "gemini-3.1-pro-preview",
+              text: "Hello API key",
+              runId: RunId.make("run:apikey-1"),
+              attemptId: RunAttemptId.make("attempt:apikey-1"),
+              runOrdinal: 3,
+            }),
+          );
+          const turnEvents = yield* Fiber.join(turnFiber);
+          const turnTerminal = turnEvents.find((e) => e.type === "turn.terminal");
+          expect(turnTerminal?.type === "turn.terminal" && turnTerminal.status).toBe("completed");
+          expect(streamCallCount).toBe(1);
+          expect(adcCalls).toBe(0);
+
+          const streamReq = observedRequests.find((r) =>
+            r.url.includes(":streamGenerateContent?alt=sse"),
+          );
+          expect(streamReq?.url).toBe(
+            "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.1-pro-preview:streamGenerateContent?alt=sse",
+          );
+          expect(streamReq?.headers.get("x-goog-api-key")).toBe("AQ.express-key-one-123456");
+          expect(streamReq?.headers.get("authorization")).toBeNull();
+          expect(streamReq?.headers.get("x-goog-user-project")).toBeNull();
+          expect(streamReq?.redirect).toBe("error");
+
+          // Independent Gemini spend settled at >200k Pro tier: 200,001*$4 + 100*$18 = 800,004 + 1,800 = 801,804 micro-USD.
+          const geminiSnap = yield* geminiAccounting.snapshot({ scope: "application" });
+          expect(geminiSnap.settledSpendMicroUsd).toBe(801_804);
+          const openAiSnap = yield* openAiAccounting.snapshot({ scope: "application" });
+          expect(openAiSnap.settledSpendMicroUsd).toBe(0);
+
+          // 3. Rotating key rejects turns on the stale session opened under the old credential epoch.
+          nextCountTokens = 64;
+          const rotateResult = yield* submitApiKey("auth-sess-rotate", "AQ.express-key-two-654321");
+          expect(rotateResult.phase).toBe("succeeded");
+          const staleTurnFiber = yield* Effect.forkChild(collectUntilTerminal(runtime));
+          yield* runtime.startTurn(
+            makeTurnInput({
+              threadId: ThreadId.make("thread:gemini-apikey-1"),
+              providerThread,
+              instanceId,
+              model: "gemini-3.1-pro-preview",
+              text: "Should fail on stale session",
+              runId: RunId.make("run:apikey-stale"),
+              attemptId: RunAttemptId.make("attempt:apikey-stale"),
+              runOrdinal: 4,
+            }),
+          );
+          const staleEvents = yield* Fiber.join(staleTurnFiber);
+          const staleTerminal = staleEvents.find((e) => e.type === "turn.terminal");
+          expect(
+            staleTerminal?.type === "turn.terminal" &&
+              staleTerminal.status === "failed" &&
+              staleTerminal.failure.code,
+          ).toBe("unauthorized");
+          expect(streamCallCount).toBe(1);
+
+          // 4. Logout clears credential and returns snapshot to unauthenticated.
+          yield* instance.auth!.logout(Effect.void);
+          const afterLogoutSnap = yield* instance.snapshot.refresh;
+          expect(afterLogoutSnap.auth.status).toBe("unauthenticated");
+          expect(afterLogoutSnap.auth.canLogout).toBe(false);
+          expect(afterLogoutSnap.models).toEqual([]);
+          expect(adcCalls).toBe(0);
+        }).pipe(Effect.provide(fullLayer), Effect.provideService(GeminiTestTransport, transport));
       }),
   );
 
@@ -434,7 +788,10 @@ describe("GeminiProvider (Vertex AI standalone provider)", () => {
             Layer.provide(Sqlite.layerMemory),
             Layer.provide(NodeCrypto.layer),
           ),
-          TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
+          Layer.mergeAll(
+            TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
+            NodeCrypto.layer,
+          ),
         );
 
         const snap = yield* Effect.gen(function* () {
@@ -443,7 +800,7 @@ describe("GeminiProvider (Vertex AI standalone provider)", () => {
             displayName: "Gemini Prod",
             enabled: true,
             environment: [],
-            config: { enabled: true, gcpProjectId: "acme-prod-123" },
+            config: { enabled: true, authMode: "adc", gcpProjectId: "acme-prod-123" },
           });
           return yield* instance.snapshot.refresh;
         }).pipe(
@@ -494,7 +851,7 @@ describe("GeminiProvider (Vertex AI standalone provider)", () => {
             displayName: undefined,
             enabled: true,
             environment: [],
-            config: { enabled: true, gcpProjectId: "acme-prod-123" },
+            config: { enabled: true, authMode: "adc", gcpProjectId: "acme-prod-123" },
           });
           return yield* instance.snapshot.refresh;
         }).pipe(
@@ -619,7 +976,10 @@ describe("GeminiProvider (Vertex AI standalone provider)", () => {
           settingsLayer,
           NodeCrypto.layer,
           NodeServices.layer,
-          TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
+          Layer.mergeAll(
+            TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
+            NodeCrypto.layer,
+          ),
         );
         const accountingLayer = Layer.mergeAll(
           GeminiAccountingServer.layerLive,
@@ -637,7 +997,7 @@ describe("GeminiProvider (Vertex AI standalone provider)", () => {
             displayName: undefined,
             enabled: true,
             environment: [],
-            config: { enabled: true, gcpProjectId: "billing-proj-99" },
+            config: { enabled: true, authMode: "adc", gcpProjectId: "billing-proj-99" },
           });
 
           const runtime = yield* instance.orchestrationAdapter.openSession({
@@ -889,7 +1249,10 @@ describe("GeminiProvider (Vertex AI standalone provider)", () => {
           NodeCrypto.layer,
           NodeServices.layer,
           McpProviderSessions.layer,
-          TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
+          Layer.mergeAll(
+            TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
+            NodeCrypto.layer,
+          ),
         );
         const layer = GeminiAccountingServer.layerLive.pipe(Layer.provideMerge(baseLayer));
 
@@ -914,7 +1277,7 @@ describe("GeminiProvider (Vertex AI standalone provider)", () => {
             displayName: undefined,
             enabled: true,
             environment: [],
-            config: { enabled: true, gcpProjectId: "coding-proj-42" },
+            config: { enabled: true, authMode: "adc", gcpProjectId: "coding-proj-42" },
           });
           const runtime = yield* instance.orchestrationAdapter.openSession({
             providerSessionId: ProviderSessionId.make("sess:gemini-tool"),
@@ -1102,7 +1465,10 @@ describe("GeminiProvider (Vertex AI standalone provider)", () => {
           settingsLayer,
           NodeCrypto.layer,
           NodeServices.layer,
-          TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
+          Layer.mergeAll(
+            TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
+            NodeCrypto.layer,
+          ),
         );
         const layer = GeminiAccountingServer.layerLive.pipe(Layer.provideMerge(baseLayer));
 
@@ -1116,7 +1482,7 @@ describe("GeminiProvider (Vertex AI standalone provider)", () => {
             displayName: undefined,
             enabled: true,
             environment: [],
-            config: { enabled: true, gcpProjectId: "cancel-proj-1" },
+            config: { enabled: true, authMode: "adc", gcpProjectId: "cancel-proj-1" },
           });
           const runtime = yield* instance.orchestrationAdapter.openSession({
             providerSessionId: ProviderSessionId.make("sess:gemini-cancel"),
@@ -1258,7 +1624,10 @@ describe("GeminiProvider (Vertex AI standalone provider)", () => {
             Layer.provide(Sqlite.layerMemory),
             Layer.provide(NodeCrypto.layer),
           ),
-          TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
+          Layer.mergeAll(
+            TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
+            NodeCrypto.layer,
+          ),
         );
 
         const result = yield* Effect.gen(function* () {
@@ -1267,7 +1636,7 @@ describe("GeminiProvider (Vertex AI standalone provider)", () => {
             displayName: undefined,
             enabled: true,
             environment: [],
-            config: { enabled: true, gcpProjectId: "missing-gcp-proj-404" },
+            config: { enabled: true, authMode: "adc", gcpProjectId: "missing-gcp-proj-404" },
           });
           const snap = yield* instance.snapshot.refresh;
           expect(instance.auth).toBeDefined();
@@ -1342,7 +1711,10 @@ describe("GeminiProvider (Vertex AI standalone provider)", () => {
           settingsLayer,
           NodeCrypto.layer,
           NodeServices.layer,
-          TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
+          Layer.mergeAll(
+            TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
+            NodeCrypto.layer,
+          ),
         );
         const realAccountingLayer = GeminiAccountingServer.layerLive.pipe(
           Layer.provideMerge(baseLayer),
@@ -1377,7 +1749,7 @@ describe("GeminiProvider (Vertex AI standalone provider)", () => {
             displayName: undefined,
             enabled: true,
             environment: [],
-            config: { enabled: true, gcpProjectId: "boundary-proj-1" },
+            config: { enabled: true, authMode: "adc", gcpProjectId: "boundary-proj-1" },
           }).pipe(
             Effect.provideService(GeminiAccountingServer.GeminiAccounting, wrappedAccounting),
           );
@@ -1779,7 +2151,10 @@ describe("GeminiProvider (Vertex AI standalone provider)", () => {
           NodeCrypto.layer,
           NodeServices.layer,
           McpProviderSessions.layer,
-          TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
+          Layer.mergeAll(
+            TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
+            NodeCrypto.layer,
+          ),
         );
         const layer = GeminiAccountingServer.layerLive.pipe(Layer.provideMerge(baseLayer));
 
@@ -1804,7 +2179,7 @@ describe("GeminiProvider (Vertex AI standalone provider)", () => {
             displayName: undefined,
             enabled: true,
             environment: [],
-            config: { enabled: true, gcpProjectId: "finish-proj-1" },
+            config: { enabled: true, authMode: "adc", gcpProjectId: "finish-proj-1" },
           });
           const runtime = yield* instance.orchestrationAdapter.openSession({
             providerSessionId: ProviderSessionId.make("sess:gemini-finish"),
@@ -2045,7 +2420,10 @@ describe("GeminiProvider (Vertex AI standalone provider)", () => {
           settingsLayer,
           NodeCrypto.layer,
           NodeServices.layer,
-          TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
+          Layer.mergeAll(
+            TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
+            NodeCrypto.layer,
+          ),
         );
         const layer = GeminiAccountingServer.layerLive.pipe(Layer.provideMerge(baseLayer));
 
@@ -2072,7 +2450,7 @@ describe("GeminiProvider (Vertex AI standalone provider)", () => {
             displayName: undefined,
             enabled: true,
             environment: [],
-            config: { enabled: true, gcpProjectId: "presend-proj-1" },
+            config: { enabled: true, authMode: "adc", gcpProjectId: "presend-proj-1" },
           }).pipe(
             Effect.provideService(GeminiAccountingServer.GeminiAccounting, wrappedAccounting),
           );
@@ -2261,6 +2639,935 @@ describe("GeminiProvider (Vertex AI standalone provider)", () => {
           expect(snapAfterSentIncomplete.activeReservedMicroUsd).toBe(0);
           expect(snapAfterSentIncomplete.unresolvedRequestCount).toBe(1);
           expect(snapAfterSentIncomplete.unresolvedHoldMicroUsd).toBeGreaterThan(0);
+        }).pipe(Effect.provide(layer), Effect.provideService(GeminiTestTransport, transport));
+      }),
+  );
+
+  effectIt.live(
+    "delivers bounded, redacted MCP outputs beyond 500 chars through count, generate, and tool rows while capping diagnostics",
+    () =>
+      Effect.gen(function* () {
+        const sessionApiKey = "custom-session-secret-key-987654";
+        const mcpBareSecret = "ec-mcp-tail-secret-999";
+        const mcpAuthHeader = `Bearer ${mcpBareSecret}`;
+        const tailOauthSecret = "ya29.tail-oauth-secret-123456";
+        const tailAiKey = "AIzaSyTailSecretKey1234567890";
+        const overflowOauthSecret = "ya29.overflow-secret-999999";
+
+        const mediumPayload = [
+          "A".repeat(700),
+          "TAIL_MARKER_BEYOND_500",
+          `oauth=${tailOauthSecret}`,
+          `aikey=${tailAiKey}`,
+          `header=${mcpAuthHeader}`,
+          `bare=${mcpBareSecret}`,
+          `session=${sessionApiKey}`,
+          "END_MARKER_1200",
+        ].join("\n");
+
+        const hugePayload = [
+          "B".repeat(47_970),
+          "HEAD_NEAR_LIMIT",
+          sessionApiKey,
+          "C".repeat(4_000),
+          "OVERFLOW_TAIL_MARKER",
+          overflowOauthSecret,
+        ].join("\n");
+
+        const fakeMcp = yield* startFakeMcpServer((_name, args) => {
+          if (args.path === "src/medium.ts") return mediumPayload;
+          if (args.path === "src/huge.ts") return hugePayload;
+          return "unexpected";
+        });
+
+        const countRequests: Array<Record<string, unknown>> = [];
+        const streamRequests: Array<Record<string, unknown>> = [];
+        let streamRound = 0;
+
+        const transport: GeminiTestTransportService = {
+          fetch: async (input, init) => {
+            const url = String(input);
+            const headers = new Headers(init?.headers);
+            const key = headers.get("x-goog-api-key") ?? "";
+            if (key !== sessionApiKey) {
+              return new Response(JSON.stringify({ error: { message: "bad key" } }), {
+                status: 401,
+              });
+            }
+            const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+            if (url.endsWith(":countTokens")) {
+              countRequests.push(parsed);
+              return new Response(JSON.stringify({ totalTokens: 250 }), { status: 200 });
+            }
+            if (url.includes(":streamGenerateContent?alt=sse")) {
+              streamRound += 1;
+              streamRequests.push(parsed);
+              if (streamRound === 1) {
+                return new Response(
+                  makeSseStream([
+                    {
+                      responseId: "resp_mcp_len_1",
+                      candidates: [
+                        {
+                          content: {
+                            role: "model",
+                            parts: [
+                              {
+                                functionCall: {
+                                  id: "fc_med",
+                                  name: "ec_ws_read",
+                                  args: { path: "src/medium.ts" },
+                                },
+                              },
+                            ],
+                          },
+                          finishReason: "STOP",
+                        },
+                      ],
+                      usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 20 },
+                    },
+                  ]),
+                  { status: 200, headers: { "Content-Type": "text/event-stream" } },
+                );
+              }
+              if (streamRound === 2) {
+                return new Response(
+                  makeSseStream([
+                    {
+                      responseId: "resp_mcp_len_2",
+                      candidates: [
+                        {
+                          content: {
+                            role: "model",
+                            parts: [
+                              {
+                                functionCall: {
+                                  id: "fc_huge",
+                                  name: "ec_ws_read",
+                                  args: { path: "src/huge.ts" },
+                                },
+                              },
+                            ],
+                          },
+                          finishReason: "STOP",
+                        },
+                      ],
+                      usageMetadata: { promptTokenCount: 400, candidatesTokenCount: 20 },
+                    },
+                  ]),
+                  { status: 200, headers: { "Content-Type": "text/event-stream" } },
+                );
+              }
+              if (streamRound === 3) {
+                return new Response(
+                  makeSseStream([
+                    {
+                      responseId: "resp_mcp_len_3",
+                      candidates: [
+                        {
+                          content: {
+                            role: "model",
+                            parts: [{ text: "Read both medium and huge files." }],
+                          },
+                          finishReason: "STOP",
+                        },
+                      ],
+                      usageMetadata: { promptTokenCount: 900, candidatesTokenCount: 25 },
+                    },
+                  ]),
+                  { status: 200, headers: { "Content-Type": "text/event-stream" } },
+                );
+              }
+              return new Response(
+                JSON.stringify({
+                  error: {
+                    message: `${"E".repeat(650)} ${sessionApiKey} ${tailOauthSecret}`,
+                  },
+                }),
+                { status: 500 },
+              );
+            }
+            return new Response("not found", { status: 404 });
+          },
+        };
+
+        const settingsLayer = makeSettingsLayer({
+          ...DEFAULT_SERVER_SETTINGS,
+          geminiApiBudget: {
+            monthlySpendLimitMicroUsd: 50_000_000,
+            billingPeriodAnchorDay: 1,
+            maxConcurrentRequests: 2,
+            maxOutputTokens: 4_096,
+          },
+        });
+        const baseLayer = Layer.mergeAll(
+          Sqlite.layerMemory,
+          settingsLayer,
+          NodeCrypto.layer,
+          NodeServices.layer,
+          McpProviderSessions.layer,
+          Layer.mergeAll(
+            TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
+            NodeCrypto.layer,
+          ),
+        );
+        const layer = GeminiAccountingServer.layerLive.pipe(Layer.provideMerge(baseLayer));
+
+        yield* Effect.gen(function* () {
+          const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+          const instanceId = ProviderInstanceId.make("gemini-mcp-bounds");
+          const threadId = ThreadId.make("thread:gemini-mcp-bounds");
+
+          yield* mcpSessions.set({
+            environmentId: EnvironmentId.make("env-local"),
+            threadId,
+            providerInstanceId: instanceId,
+            providerSessionId: ProviderSessionId.make("sess:gemini-mcp-bounds"),
+            endpoint: fakeMcp.url,
+            authorizationHeader: mcpAuthHeader,
+            browserToolsAvailable: false,
+          });
+
+          const instance = yield* GeminiDriver.create({
+            instanceId,
+            displayName: "Gemini MCP Bounds",
+            enabled: true,
+            environment: [],
+            config: { enabled: true, authMode: "api-key", gcpProjectId: "" },
+          });
+
+          const started = yield* instance.auth!.start(
+            "auth-mcp-bounds",
+            Effect.void,
+            "gemini-api-key",
+          );
+          const prompt =
+            started.interaction?.type === "credentials"
+              ? started
+              : Option.getOrThrow(
+                  yield* instance.auth!.subscribe("auth-mcp-bounds").pipe(
+                    Stream.filter(
+                      (state) =>
+                        state.interaction?.type === "credentials" ||
+                        state.phase === "failed" ||
+                        state.phase === "succeeded",
+                    ),
+                    Stream.runHead,
+                  ),
+                );
+          yield* instance.auth!.respond!("auth-mcp-bounds", {
+            instanceId,
+            flowId: prompt.flowId!,
+            interactionId: prompt.interaction!.id,
+            response: { type: "credentials", values: { apiKey: sessionApiKey } },
+          });
+          const authDone = Option.getOrThrow(
+            yield* instance.auth!.subscribe("auth-mcp-bounds").pipe(
+              Stream.filter((state) => state.phase === "succeeded" || state.phase === "failed"),
+              Stream.runHead,
+            ),
+          );
+          expect(authDone.phase).toBe("succeeded");
+
+          const runtime = yield* instance.orchestrationAdapter.openSession({
+            providerSessionId: ProviderSessionId.make("sess:gemini-mcp-bounds"),
+            threadId,
+            modelSelection: { instanceId, model: "gemini-3.1-pro-preview" },
+            runtimePolicy: {
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              cwd: "/workspace",
+            },
+          });
+          const providerThread = yield* runtime.ensureThread({
+            threadId,
+            modelSelection: { instanceId, model: "gemini-3.1-pro-preview" },
+            runtimePolicy: {
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              cwd: "/workspace",
+            },
+          });
+
+          const eventsFiber = yield* Effect.forkChild(collectUntilTerminal(runtime));
+          yield* runtime.startTurn(
+            makeTurnInput({
+              threadId,
+              providerThread,
+              instanceId,
+              model: "gemini-3.1-pro-preview",
+              text: "Read src/medium.ts then src/huge.ts",
+              runId: RunId.make("run:mcp-bounds-1"),
+              attemptId: RunAttemptId.make("attempt:mcp-bounds-1"),
+              runOrdinal: 1,
+            }),
+          );
+          const events = yield* Fiber.join(eventsFiber);
+          const terminal = events.find((e) => e.type === "turn.terminal");
+          expect(terminal?.type === "turn.terminal" && terminal.status).toBe("completed");
+
+          const completedToolRows = events.flatMap((e) =>
+            e.type === "turn_item.updated" &&
+            e.turnItem.type === "dynamic_tool" &&
+            e.turnItem.status === "completed"
+              ? [e.turnItem]
+              : [],
+          );
+          expect(completedToolRows).toHaveLength(2);
+
+          const turnCounts = countRequests.filter((body) => body.systemInstruction !== undefined);
+          expect(turnCounts).toHaveLength(3);
+          expect(streamRequests).toHaveLength(3);
+
+          const extractFunctionResponseOutput = (
+            req: Record<string, unknown>,
+            contentIdx: number,
+          ): string => {
+            const contents = req.contents as Array<{
+              readonly parts: ReadonlyArray<{
+                readonly functionResponse?: { readonly response?: { readonly output?: string } };
+              }>;
+            }>;
+            return contents[contentIdx]?.parts[0]?.functionResponse?.response?.output ?? "";
+          };
+
+          const mediumCountOutput = extractFunctionResponseOutput(turnCounts[1]!, 2);
+          const mediumStreamOutput = extractFunctionResponseOutput(streamRequests[1]!, 2);
+          const mediumRowOutput = completedToolRows[0]!.output ?? "";
+
+          expect(mediumCountOutput).toBe(mediumStreamOutput);
+          expect(mediumRowOutput).toBe(mediumStreamOutput);
+          expect(mediumStreamOutput.length).toBeGreaterThan(500);
+          expect(mediumStreamOutput.length).toBeLessThanOrEqual(48_000);
+          expect(mediumStreamOutput).toContain("TAIL_MARKER_BEYOND_500");
+          expect(mediumStreamOutput).toContain("END_MARKER_1200");
+          expect(mediumStreamOutput).not.toContain("\n...[output truncated]");
+          expect(mediumStreamOutput).not.toContain(tailOauthSecret);
+          expect(mediumStreamOutput).not.toContain(tailAiKey);
+          expect(mediumStreamOutput).not.toContain(mcpBareSecret);
+          expect(mediumStreamOutput).not.toContain(sessionApiKey);
+          expect(mediumStreamOutput).toContain("[REDACTED_TOKEN]");
+          expect(mediumStreamOutput).toContain("[REDACTED_KEY]");
+          expect(mediumStreamOutput).toContain("[REDACTED]");
+
+          const hugeCountOutput = extractFunctionResponseOutput(turnCounts[2]!, 4);
+          const hugeStreamOutput = extractFunctionResponseOutput(streamRequests[2]!, 4);
+          const hugeRowOutput = completedToolRows[1]!.output ?? "";
+
+          expect(hugeCountOutput).toBe(hugeStreamOutput);
+          expect(hugeRowOutput).toBe(hugeStreamOutput);
+          expect(hugeStreamOutput.endsWith("\n...[output truncated]")).toBe(true);
+          expect(hugeStreamOutput.slice(0, -"\n...[output truncated]".length).length).toBe(48_000);
+          expect(hugeStreamOutput).toContain("HEAD_NEAR_LIMIT");
+          expect(hugeStreamOutput).not.toContain("OVERFLOW_TAIL_MARKER");
+          expect(hugeStreamOutput).not.toContain(sessionApiKey);
+          expect(hugeStreamOutput).not.toContain("custom-session-secret");
+          expect(hugeStreamOutput).not.toContain(overflowOauthSecret);
+
+          // Diagnostic wrapper stays capped at 500 chars both directly and on upstream errors.
+          const diagSample = redactGeminiSecrets(`${"D".repeat(700)} ${sessionApiKey}`, [
+            sessionApiKey,
+          ]);
+          expect(diagSample.length).toBe(500);
+          expect(diagSample).not.toContain(sessionApiKey);
+
+          const diagErrFiber = yield* Effect.forkChild(collectUntilTerminal(runtime));
+          yield* runtime.startTurn(
+            makeTurnInput({
+              threadId,
+              providerThread,
+              instanceId,
+              model: "gemini-3.1-pro-preview",
+              text: "Trigger long upstream error",
+              runId: RunId.make("run:mcp-bounds-2"),
+              attemptId: RunAttemptId.make("attempt:mcp-bounds-2"),
+              runOrdinal: 2,
+            }),
+          );
+          const diagErrEvents = yield* Fiber.join(diagErrFiber);
+          const diagErrTerminal = diagErrEvents.find((e) => e.type === "turn.terminal");
+          expect(diagErrTerminal?.type === "turn.terminal" && diagErrTerminal.status).toBe(
+            "failed",
+          );
+          if (diagErrTerminal?.type === "turn.terminal" && diagErrTerminal.status === "failed") {
+            expect(diagErrTerminal.failure.message.length).toBeLessThanOrEqual(500);
+            expect(diagErrTerminal.failure.message).not.toContain(sessionApiKey);
+            expect(diagErrTerminal.failure.message).not.toContain(tailOauthSecret);
+          }
+        }).pipe(Effect.provide(layer), Effect.provideService(GeminiTestTransport, transport));
+      }),
+  );
+
+  effectIt.live(
+    "recovers original user task and constraints exactly once across Continue, repeated exhaustion, and resubmission while isolating rollback, other failures, and sibling threads",
+    () =>
+      Effect.gen(function* () {
+        const fakeMcp = yield* startFakeMcpServer(
+          (_name, args) => `read ok ${String(args.path ?? "")}`,
+        );
+
+        type RequestPlan =
+          | { readonly mode: "loop_forever"; readonly prefix: string }
+          | { readonly mode: "complete_once"; readonly replyText: string }
+          | { readonly mode: "upstream_500" };
+
+        let activePlan: RequestPlan = { mode: "complete_once", replyText: "unused" };
+        let planStep = 0;
+
+        const countRequests: Array<Record<string, unknown>> = [];
+        const streamRequests: Array<Record<string, unknown>> = [];
+
+        const transport: GeminiTestTransportService = {
+          getAccessToken: () => "ya29.round-limit-token",
+          fetch: async (input, init) => {
+            const url = String(input);
+            const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+            if (url.endsWith(":countTokens")) {
+              if (parsed.systemInstruction !== undefined) {
+                countRequests.push(parsed);
+              }
+              return new Response(JSON.stringify({ totalTokens: 150 }), { status: 200 });
+            }
+            if (url.includes(":streamGenerateContent?alt=sse")) {
+              streamRequests.push(parsed);
+              planStep += 1;
+              if (activePlan.mode === "upstream_500") {
+                return new Response(JSON.stringify({ error: { message: "transient 500" } }), {
+                  status: 500,
+                });
+              }
+              if (activePlan.mode === "loop_forever") {
+                return new Response(
+                  makeSseStream([
+                    {
+                      responseId: `resp_${activePlan.prefix}_${planStep}`,
+                      candidates: [
+                        {
+                          content: {
+                            role: "model",
+                            parts: [
+                              {
+                                thought: true,
+                                text: `failed thought ${activePlan.prefix} #${planStep}`,
+                                thoughtSignature: `sig_${activePlan.prefix}_${planStep}`,
+                              },
+                              {
+                                functionCall: {
+                                  id: `fc_${activePlan.prefix}_${planStep}`,
+                                  name: "ec_ws_read",
+                                  args: { path: `src/step_${planStep}.ts` },
+                                },
+                                thoughtSignature: `sig_fc_${activePlan.prefix}_${planStep}`,
+                              },
+                            ],
+                          },
+                          finishReason: "STOP",
+                        },
+                      ],
+                      usageMetadata: {
+                        promptTokenCount: 100,
+                        candidatesTokenCount: 15,
+                        thoughtsTokenCount: 5,
+                      },
+                    },
+                  ]),
+                  { status: 200, headers: { "Content-Type": "text/event-stream" } },
+                );
+              }
+              return new Response(
+                makeSseStream([
+                  {
+                    responseId: `resp_done_${streamRequests.length}`,
+                    candidates: [
+                      {
+                        content: {
+                          role: "model",
+                          parts: [{ text: activePlan.replyText }],
+                        },
+                        finishReason: "STOP",
+                      },
+                    ],
+                    usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 15 },
+                  },
+                ]),
+                { status: 200, headers: { "Content-Type": "text/event-stream" } },
+              );
+            }
+            return new Response("not found", { status: 404 });
+          },
+        };
+
+        const settingsLayer = makeSettingsLayer({
+          ...DEFAULT_SERVER_SETTINGS,
+          geminiApiBudget: {
+            monthlySpendLimitMicroUsd: 50_000_000,
+            billingPeriodAnchorDay: 1,
+            maxConcurrentRequests: 4,
+            maxOutputTokens: 4_096,
+          },
+        });
+        const baseLayer = Layer.mergeAll(
+          Sqlite.layerMemory,
+          settingsLayer,
+          NodeCrypto.layer,
+          NodeServices.layer,
+          McpProviderSessions.layer,
+          Layer.mergeAll(
+            TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
+            NodeCrypto.layer,
+          ),
+        );
+        const layer = GeminiAccountingServer.layerLive.pipe(Layer.provideMerge(baseLayer));
+
+        const countOccurrences = (haystack: string, needle: string): number =>
+          needle.length === 0 ? 0 : haystack.split(needle).length - 1;
+
+        const serializeContents = (req: Record<string, unknown>): string =>
+          JSON.stringify(req.contents ?? []);
+
+        yield* Effect.gen(function* () {
+          const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+          const instanceId = ProviderInstanceId.make("gemini-round-limit");
+          const threadAId = ThreadId.make("thread:gemini-round-limit-a");
+          const threadBId = ThreadId.make("thread:gemini-round-limit-b");
+
+          for (const [tid, sid] of [
+            [threadAId, ProviderSessionId.make("sess:gemini-round-limit-a")],
+            [threadBId, ProviderSessionId.make("sess:gemini-round-limit-b")],
+          ] as const) {
+            yield* mcpSessions.set({
+              environmentId: EnvironmentId.make("env-local"),
+              threadId: tid,
+              providerInstanceId: instanceId,
+              providerSessionId: sid,
+              endpoint: fakeMcp.url,
+              authorizationHeader: "Bearer ec-mcp-round-secret",
+              browserToolsAvailable: false,
+            });
+          }
+
+          const instance = yield* GeminiDriver.create({
+            instanceId,
+            displayName: "Gemini Round Limit",
+            enabled: true,
+            environment: [],
+            config: { enabled: true, authMode: "adc", gcpProjectId: "round-proj-1" },
+          });
+
+          const runtime = yield* instance.orchestrationAdapter.openSession({
+            providerSessionId: ProviderSessionId.make("sess:gemini-round-limit-a"),
+            threadId: threadAId,
+            modelSelection: { instanceId, model: "gemini-3.1-flash-lite" },
+            runtimePolicy: {
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              cwd: "/workspace",
+            },
+          });
+          const runtimeB = yield* instance.orchestrationAdapter.openSession({
+            providerSessionId: ProviderSessionId.make("sess:gemini-round-limit-b"),
+            threadId: threadBId,
+            modelSelection: { instanceId, model: "gemini-3.1-flash-lite" },
+            runtimePolicy: {
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              cwd: "/workspace",
+            },
+          });
+          const threadA = yield* runtime.ensureThread({
+            threadId: threadAId,
+            modelSelection: { instanceId, model: "gemini-3.1-flash-lite" },
+            runtimePolicy: {
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              cwd: "/workspace",
+            },
+          });
+          const threadB = yield* runtimeB.ensureThread({
+            threadId: threadBId,
+            modelSelection: { instanceId, model: "gemini-3.1-flash-lite" },
+            runtimePolicy: {
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              cwd: "/workspace",
+            },
+          });
+
+          const runTurn = (opts: {
+            readonly sessionRuntime?: typeof runtime;
+            readonly threadId: ThreadId;
+            readonly providerThread: typeof threadA;
+            readonly text: string;
+            readonly tag: string;
+            readonly ordinal: number;
+            readonly plan: RequestPlan;
+          }) =>
+            Effect.gen(function* () {
+              const targetRuntime = opts.sessionRuntime ?? runtime;
+              activePlan = opts.plan;
+              planStep = 0;
+              const startCount = countRequests.length;
+              const startStream = streamRequests.length;
+              const eventsFiber = yield* Effect.forkChild(collectUntilTerminal(targetRuntime));
+              yield* targetRuntime.startTurn(
+                makeTurnInput({
+                  threadId: opts.threadId,
+                  providerThread: opts.providerThread,
+                  instanceId,
+                  model: "gemini-3.1-flash-lite",
+                  text: opts.text,
+                  runId: RunId.make(`run:${opts.tag}`),
+                  attemptId: RunAttemptId.make(`attempt:${opts.tag}`),
+                  runOrdinal: opts.ordinal,
+                }),
+              );
+              const events = yield* Fiber.join(eventsFiber);
+              const terminal = events.find((e) => e.type === "turn.terminal");
+              const lastTurnUpdate = [...events]
+                .reverse()
+                .find(
+                  (
+                    e,
+                  ): e is Extract<
+                    ProviderAdapter.ProviderAdapterV2Event,
+                    { type: "provider_turn.updated" }
+                  > => e.type === "provider_turn.updated",
+                );
+              return {
+                events,
+                terminal,
+                providerTurn: lastTurnUpdate?.providerTurn,
+                turnCounts: countRequests.slice(startCount),
+                turnStreams: streamRequests.slice(startStream),
+              };
+            });
+
+          const originalTask =
+            "Audit auth.ts and list security findings. Constraint: read-only, do not edit any files.";
+
+          // 1. Real 25-round exhaustion on Thread A.
+          const turn1 = yield* runTurn({
+            threadId: threadAId,
+            providerThread: threadA,
+            text: originalTask,
+            tag: "rl-1",
+            ordinal: 1,
+            plan: { mode: "loop_forever", prefix: "t1" },
+          });
+          expect(turn1.turnCounts).toHaveLength(25);
+          expect(turn1.turnStreams).toHaveLength(25);
+          expect(turn1.terminal?.type === "turn.terminal" && turn1.terminal.status).toBe("failed");
+          if (turn1.terminal?.type === "turn.terminal" && turn1.terminal.status === "failed") {
+            expect(turn1.terminal.failure.message).toContain("25 tool rounds");
+          }
+
+          // 2. Sibling Thread B must not receive Thread A's recovered task.
+          const siblingTurn = yield* runTurn({
+            sessionRuntime: runtimeB,
+            threadId: threadBId,
+            providerThread: threadB,
+            text: "Continue",
+            tag: "rl-sibling",
+            ordinal: 1,
+            plan: { mode: "complete_once", replyText: "Thread B done." },
+          });
+          expect(
+            siblingTurn.terminal?.type === "turn.terminal" && siblingTurn.terminal.status,
+          ).toBe("completed");
+          expect(serializeContents(siblingTurn.turnStreams[0]!)).not.toContain(originalTask);
+          expect(siblingTurn.turnStreams[0]!.contents).toEqual([
+            { role: "user", parts: [{ text: "Continue" }] },
+          ]);
+
+          // 3. Repeated exhaustion on Thread A with "Continue" still hits 25 rounds and preserves task once.
+          const turn2 = yield* runTurn({
+            threadId: threadAId,
+            providerThread: threadA,
+            text: "Continue",
+            tag: "rl-2",
+            ordinal: 2,
+            plan: { mode: "loop_forever", prefix: "t2" },
+          });
+          expect(turn2.turnCounts).toHaveLength(25);
+          expect(turn2.turnStreams).toHaveLength(25);
+          expect(turn2.terminal?.type === "turn.terminal" && turn2.terminal.status).toBe("failed");
+          const turn2FirstCount = serializeContents(turn2.turnCounts[0]!);
+          const turn2FirstStream = serializeContents(turn2.turnStreams[0]!);
+          expect(turn2FirstCount).toBe(turn2FirstStream);
+          expect(countOccurrences(turn2FirstStream, originalTask)).toBe(1);
+          expect(countOccurrences(turn2FirstStream, "Continue")).toBe(1);
+          expect(turn2FirstStream).not.toContain("functionCall");
+          expect(turn2FirstStream).not.toContain("functionResponse");
+          expect(turn2FirstStream).not.toContain("failed thought");
+          expect(turn2FirstStream).not.toContain("thoughtSignature");
+          expect(
+            (turn2.turnStreams[0]!.contents as ReadonlyArray<{ readonly role: string }>).map(
+              (c) => c.role,
+            ),
+          ).toEqual(["user"]);
+
+          // 4. Next "Continue" recovers originalTask exactly once (no nesting) and succeeds.
+          const turn3 = yield* runTurn({
+            threadId: threadAId,
+            providerThread: threadA,
+            text: "Continue",
+            tag: "rl-3",
+            ordinal: 3,
+            plan: { mode: "complete_once", replyText: "Audit complete with no edits." },
+          });
+          expect(turn3.terminal?.type === "turn.terminal" && turn3.terminal.status).toBe(
+            "completed",
+          );
+          const turn3FirstStream = serializeContents(turn3.turnStreams[0]!);
+          expect(serializeContents(turn3.turnCounts[0]!)).toBe(turn3FirstStream);
+          expect(countOccurrences(turn3FirstStream, originalTask)).toBe(1);
+          expect(countOccurrences(turn3FirstStream, "Continue")).toBe(1);
+          expect(turn3FirstStream).not.toContain("functionCall");
+          expect(turn3FirstStream).not.toContain("functionResponse");
+          expect(turn3FirstStream).not.toContain("failed thought");
+
+          // 5. After success, pending recovery is consumed; follow-up carries task only once in committed history.
+          const turn4 = yield* runTurn({
+            threadId: threadAId,
+            providerThread: threadA,
+            text: "Summarize the top risk.",
+            tag: "rl-4",
+            ordinal: 4,
+            plan: { mode: "complete_once", replyText: "Top risk summarized." },
+          });
+          expect(turn4.terminal?.type === "turn.terminal" && turn4.terminal.status).toBe(
+            "completed",
+          );
+          const turn4Contents = turn4.turnStreams[0]!.contents as ReadonlyArray<{
+            readonly role: string;
+            readonly parts: ReadonlyArray<{ readonly text?: string }>;
+          }>;
+          expect(turn4Contents.map((c) => c.role)).toEqual(["user", "model", "user"]);
+          expect(countOccurrences(serializeContents(turn4.turnStreams[0]!), originalTask)).toBe(1);
+          expect(turn4Contents[2]!.parts[0]!.text).toBe("Summarize the top risk.");
+
+          // 6. Resubmitting the exact same task after a round-limit failure must not duplicate it.
+          const resubTask = "Verify schema constraints strictly. Constraint: zero regressions.";
+          const turn5 = yield* runTurn({
+            threadId: threadAId,
+            providerThread: threadA,
+            text: resubTask,
+            tag: "rl-5",
+            ordinal: 5,
+            plan: { mode: "loop_forever", prefix: "t5" },
+          });
+          expect(turn5.turnStreams).toHaveLength(25);
+          expect(turn5.terminal?.type === "turn.terminal" && turn5.terminal.status).toBe("failed");
+
+          const turn6 = yield* runTurn({
+            threadId: threadAId,
+            providerThread: threadA,
+            text: resubTask,
+            tag: "rl-6",
+            ordinal: 6,
+            plan: { mode: "complete_once", replyText: "Schema constraints verified." },
+          });
+          expect(turn6.terminal?.type === "turn.terminal" && turn6.terminal.status).toBe(
+            "completed",
+          );
+          const turn6Contents = turn6.turnStreams[0]!.contents as ReadonlyArray<{
+            readonly role: string;
+            readonly parts: ReadonlyArray<{ readonly text?: string }>;
+          }>;
+          expect(countOccurrences(serializeContents(turn6.turnStreams[0]!), resubTask)).toBe(1);
+          expect(turn6Contents[turn6Contents.length - 1]!.parts[0]!.text).toBe(resubTask);
+
+          // 7. Rollback (both provider_turn and thread_start) clears pending round-limit recovery.
+          const rolledBackTask = "Uncommitted task before rollback. Constraint: discard on undo.";
+          const turn7 = yield* runTurn({
+            threadId: threadAId,
+            providerThread: threadA,
+            text: rolledBackTask,
+            tag: "rl-7",
+            ordinal: 7,
+            plan: { mode: "loop_forever", prefix: "t7" },
+          });
+          expect(turn7.turnStreams).toHaveLength(25);
+          expect(turn7.terminal?.type === "turn.terminal" && turn7.terminal.status).toBe("failed");
+
+          expect(turn6.providerTurn).toBeDefined();
+          yield* runtime.rollbackThread({
+            providerThread: threadA,
+            target: {
+              type: "provider_turn",
+              checkpointId: CheckpointId.make("chk:rl-6"),
+              appRunOrdinal: 6,
+              providerTurn: turn6.providerTurn!,
+            },
+            providerThreadTurns: [turn6.providerTurn!],
+          });
+
+          const turn8 = yield* runTurn({
+            threadId: threadAId,
+            providerThread: threadA,
+            text: "Continue",
+            tag: "rl-8",
+            ordinal: 8,
+            plan: { mode: "complete_once", replyText: "Continued after provider_turn rollback." },
+          });
+          expect(turn8.terminal?.type === "turn.terminal" && turn8.terminal.status).toBe(
+            "completed",
+          );
+          expect(countOccurrences(serializeContents(turn8.turnStreams[0]!), rolledBackTask)).toBe(
+            0,
+          );
+
+          const rolledBackStartTask = "Task before thread_start rollback.";
+          const turn9 = yield* runTurn({
+            threadId: threadAId,
+            providerThread: threadA,
+            text: rolledBackStartTask,
+            tag: "rl-9",
+            ordinal: 9,
+            plan: { mode: "loop_forever", prefix: "t9" },
+          });
+          expect(turn9.turnStreams).toHaveLength(25);
+          expect(turn9.terminal?.type === "turn.terminal" && turn9.terminal.status).toBe("failed");
+
+          yield* runtime.rollbackThread({
+            providerThread: threadA,
+            target: {
+              type: "thread_start",
+              checkpointId: CheckpointId.make("chk:rl-start"),
+              appRunOrdinal: 0,
+            },
+            providerThreadTurns: [],
+          });
+
+          const turn10 = yield* runTurn({
+            threadId: threadAId,
+            providerThread: threadA,
+            text: "Continue",
+            tag: "rl-10",
+            ordinal: 10,
+            plan: { mode: "complete_once", replyText: "Fresh thread start." },
+          });
+          expect(turn10.terminal?.type === "turn.terminal" && turn10.terminal.status).toBe(
+            "completed",
+          );
+          expect(turn10.turnStreams[0]!.contents).toEqual([
+            { role: "user", parts: [{ text: "Continue" }] },
+          ]);
+
+          // 8. Non-round-limit failure (upstream 500) must not arm round-limit recovery.
+          const transientTask = "Transient upstream 500 task should stay isolated.";
+          const turn11 = yield* runTurn({
+            threadId: threadAId,
+            providerThread: threadA,
+            text: transientTask,
+            tag: "rl-11",
+            ordinal: 11,
+            plan: { mode: "upstream_500" },
+          });
+          expect(turn11.terminal?.type === "turn.terminal" && turn11.terminal.status).toBe(
+            "failed",
+          );
+
+          const turn12 = yield* runTurn({
+            threadId: threadAId,
+            providerThread: threadA,
+            text: "Continue",
+            tag: "rl-12",
+            ordinal: 12,
+            plan: { mode: "complete_once", replyText: "Isolated after upstream 500." },
+          });
+          expect(turn12.terminal?.type === "turn.terminal" && turn12.terminal.status).toBe(
+            "completed",
+          );
+          expect(countOccurrences(serializeContents(turn12.turnStreams[0]!), transientTask)).toBe(
+            0,
+          );
+
+          // 9. Redirection across repeated 25-round limits preserves A and B chronologically without synthetic instructions.
+          const taskA = "Edit src/auth.ts to refactor token refresh.";
+          const redirectB =
+            "Stop editing src/auth.ts. ONLY summarize README.md and never edit any files.";
+          const turn13 = yield* runTurn({
+            threadId: threadAId,
+            providerThread: threadA,
+            text: taskA,
+            tag: "rl-13",
+            ordinal: 13,
+            plan: { mode: "loop_forever", prefix: "t13" },
+          });
+          expect(turn13.turnCounts).toHaveLength(25);
+          expect(turn13.turnStreams).toHaveLength(25);
+          expect(turn13.terminal?.type === "turn.terminal" && turn13.terminal.status).toBe(
+            "failed",
+          );
+
+          const turn14 = yield* runTurn({
+            threadId: threadAId,
+            providerThread: threadA,
+            text: redirectB,
+            tag: "rl-14",
+            ordinal: 14,
+            plan: { mode: "loop_forever", prefix: "t14" },
+          });
+          expect(turn14.turnCounts).toHaveLength(25);
+          expect(turn14.turnStreams).toHaveLength(25);
+          expect(turn14.terminal?.type === "turn.terminal" && turn14.terminal.status).toBe(
+            "failed",
+          );
+          const turn14FirstStream = serializeContents(turn14.turnStreams[0]!);
+          expect(serializeContents(turn14.turnCounts[0]!)).toBe(turn14FirstStream);
+          expect(countOccurrences(turn14FirstStream, taskA)).toBe(1);
+          expect(countOccurrences(turn14FirstStream, redirectB)).toBe(1);
+          expect(turn14FirstStream.indexOf(taskA)).toBeLessThan(
+            turn14FirstStream.indexOf(redirectB),
+          );
+          const turn14Contents = turn14.turnStreams[0]!.contents as ReadonlyArray<{
+            readonly role: string;
+            readonly parts: ReadonlyArray<{ readonly text?: string }>;
+          }>;
+          const turn14LastUser = turn14Contents[turn14Contents.length - 1]!;
+          expect(turn14LastUser.role).toBe("user");
+          expect(turn14LastUser.parts.map((part) => part.text)).toEqual([taskA, redirectB]);
+          expect(turn14FirstStream).not.toContain("Original user request to continue");
+          expect(turn14FirstStream).not.toContain("Previous attempt hit the tool-round limit");
+          expect(turn14FirstStream).not.toContain("functionCall");
+          expect(turn14FirstStream).not.toContain("failed thought");
+
+          const turn15 = yield* runTurn({
+            threadId: threadAId,
+            providerThread: threadA,
+            text: "Continue",
+            tag: "rl-15",
+            ordinal: 15,
+            plan: { mode: "complete_once", replyText: "README summarized without edits." },
+          });
+          expect(turn15.terminal?.type === "turn.terminal" && turn15.terminal.status).toBe(
+            "completed",
+          );
+          const turn15FirstStream = serializeContents(turn15.turnStreams[0]!);
+          expect(serializeContents(turn15.turnCounts[0]!)).toBe(turn15FirstStream);
+          expect(countOccurrences(turn15FirstStream, taskA)).toBe(1);
+          expect(countOccurrences(turn15FirstStream, redirectB)).toBe(1);
+          expect(turn15FirstStream.indexOf(taskA)).toBeLessThan(
+            turn15FirstStream.indexOf(redirectB),
+          );
+          const turn15Contents = turn15.turnStreams[0]!.contents as ReadonlyArray<{
+            readonly role: string;
+            readonly parts: ReadonlyArray<{ readonly text?: string }>;
+          }>;
+          const turn15LastUser = turn15Contents[turn15Contents.length - 1]!;
+          expect(turn15LastUser.role).toBe("user");
+          expect(turn15LastUser.parts.map((part) => part.text)).toEqual([
+            taskA,
+            redirectB,
+            "Continue",
+          ]);
+          expect(turn15FirstStream).not.toContain("Original user request to continue");
+          expect(turn15FirstStream).not.toContain("Previous attempt hit the tool-round limit");
+          expect(turn15FirstStream).not.toContain("functionCall");
+          expect(turn15FirstStream).not.toContain("functionResponse");
+          expect(turn15FirstStream).not.toContain("failed thought");
+          expect(turn15FirstStream).not.toContain("thoughtSignature");
         }).pipe(Effect.provide(layer), Effect.provideService(GeminiTestTransport, transport));
       }),
   );

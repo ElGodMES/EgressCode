@@ -1,9 +1,13 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
+  DEFAULT_SERVER_SETTINGS,
   ProviderDriverKind,
   ProviderInstanceId,
+  type ProviderInstanceConfig,
+  type ProviderInstanceMutation,
   type ProviderInstallState,
+  type ServerSettings as ServerSettingsType,
 } from "@egresscode/contracts";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import * as Effect from "effect/Effect";
@@ -17,6 +21,7 @@ import * as Stream from "effect/Stream";
 
 import * as ServerSettings from "../serverSettings.ts";
 import * as CodexInstallation from "./CodexInstallation.ts";
+import * as GoogleCloudCliInstallation from "./GoogleCloudCliInstallation.ts";
 import * as AntigravityInstallation from "./AntigravityInstallation.ts";
 import { ProviderDriverError } from "@egresscode/provider-core/server/errors";
 import type { ProviderInstance } from "@egresscode/provider-core/server/driver";
@@ -26,6 +31,8 @@ import * as ProviderRegistry from "./ProviderRegistry.ts";
 
 const instanceId = ProviderInstanceId.make("antigravity");
 const driver = ProviderDriverKind.make("antigravity");
+const geminiDriver = ProviderDriverKind.make("gemini");
+const geminiInstanceId = ProviderInstanceId.make("gemini");
 const state: ProviderInstallState = {
   driver,
   operationId: null,
@@ -36,6 +43,10 @@ const state: ProviderInstallState = {
   installedVersion: null,
   canRemove: false,
   message: null,
+};
+const geminiState: ProviderInstallState = {
+  ...state,
+  driver: geminiDriver,
 };
 
 function instance(kind = driver, id = instanceId): ProviderInstance {
@@ -112,6 +123,26 @@ const makeHarness = Effect.fn("providerInstallation.test.makeHarness")(function*
         Effect.sync(() => {
           protectedPaths = paths ?? [];
           calls.push("codex-remove");
+        }),
+    }),
+    Layer.mock(GoogleCloudCliInstallation.GoogleCloudCliInstallation)({
+      managedDirectory: "/unused-managed-gcloud",
+      loginCommand: Effect.succeed("gcloud auth application-default login"),
+      start: Effect.sync(() => {
+        calls.push("gemini-start");
+        return { ...geminiState, operationId: "gcloud-1", phase: "downloading" as const };
+      }),
+      cancel: () =>
+        Effect.sync(() => {
+          calls.push("gemini-cancel");
+          return { ...geminiState, operationId: "gcloud-1", phase: "cancelled" as const };
+        }),
+      state: Effect.succeed(geminiState),
+      changes: Stream.succeed(geminiState),
+      remove: (paths) =>
+        Effect.sync(() => {
+          protectedPaths = paths ?? [];
+          calls.push("gemini-remove");
         }),
     }),
     Layer.mock(AntigravityInstallation.AntigravityInstallation)({
@@ -327,5 +358,205 @@ describe("provider installation routing", () => {
       assert.include(harness.protectedPaths(), executable);
       assert.deepEqual(harness.calls, ["remove", "refresh"]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  const settingsWithInstances = (
+    providerInstances: Readonly<Record<string, ProviderInstanceConfig>>,
+  ): ServerSettingsType => ({
+    ...DEFAULT_SERVER_SETTINGS,
+    providerInstances: providerInstances as ServerSettingsType["providerInstances"],
+  });
+
+  const workGeminiId = ProviderInstanceId.make("gemini_work");
+
+  it.effect.each([
+    {
+      label: "explicit create of enabled Gemini ADC triggers auto-install",
+      previous: {},
+      next: {
+        [workGeminiId]: { driver: geminiDriver, enabled: true, config: { authMode: "adc" } },
+      },
+      mutation: {
+        operation: "create",
+        instanceId: workGeminiId,
+        instance: { driver: geminiDriver, enabled: true, config: { authMode: "adc" } },
+      } satisfies ProviderInstanceMutation,
+      expected: workGeminiId,
+    },
+    {
+      label: "enabling default Gemini with default authMode (adc) triggers auto-install",
+      previous: {},
+      next: { [geminiInstanceId]: { driver: geminiDriver, enabled: true, config: {} } },
+      mutation: undefined,
+      expected: geminiInstanceId,
+    },
+    {
+      label: "re-enabling disabled Gemini ADC triggers auto-install",
+      previous: {
+        [geminiInstanceId]: { driver: geminiDriver, enabled: false, config: { authMode: "adc" } },
+      },
+      next: {
+        [geminiInstanceId]: { driver: geminiDriver, enabled: true, config: { authMode: "adc" } },
+      },
+      mutation: undefined,
+      expected: geminiInstanceId,
+    },
+    {
+      label: "switching enabled Gemini from api-key to adc triggers auto-install",
+      previous: {
+        [geminiInstanceId]: {
+          driver: geminiDriver,
+          enabled: true,
+          config: { authMode: "api-key" },
+        },
+      },
+      next: {
+        [geminiInstanceId]: { driver: geminiDriver, enabled: true, config: { authMode: "adc" } },
+      },
+      mutation: undefined,
+      expected: geminiInstanceId,
+    },
+    {
+      label: "key-only Gemini setup never triggers auto-install",
+      previous: {},
+      next: {
+        [workGeminiId]: { driver: geminiDriver, enabled: true, config: { authMode: "api-key" } },
+      },
+      mutation: {
+        operation: "create",
+        instanceId: workGeminiId,
+        instance: { driver: geminiDriver, enabled: true, config: { authMode: "api-key" } },
+      } satisfies ProviderInstanceMutation,
+      expected: null,
+    },
+    {
+      label: "switching disabled Gemini from api-key to adc does not trigger auto-install",
+      previous: {
+        [geminiInstanceId]: {
+          driver: geminiDriver,
+          enabled: false,
+          config: { authMode: "api-key" },
+        },
+      },
+      next: {
+        [geminiInstanceId]: { driver: geminiDriver, enabled: false, config: { authMode: "adc" } },
+      },
+      mutation: undefined,
+      expected: null,
+    },
+    {
+      label: "ordinary edit on already-enabled Gemini ADC preserves setup without auto-install",
+      previous: {
+        [geminiInstanceId]: {
+          driver: geminiDriver,
+          enabled: true,
+          config: { authMode: "adc", gcpProjectId: "" },
+        },
+      },
+      next: {
+        [geminiInstanceId]: {
+          driver: geminiDriver,
+          enabled: true,
+          config: { authMode: "adc", gcpProjectId: "my-gcp-project" },
+        },
+      },
+      mutation: undefined,
+      expected: null,
+    },
+    {
+      label: "removing or disabling Gemini ADC does not trigger auto-install",
+      previous: {
+        [geminiInstanceId]: { driver: geminiDriver, enabled: true, config: { authMode: "adc" } },
+      },
+      next: {},
+      mutation: {
+        operation: "remove",
+        instanceId: geminiInstanceId,
+      } satisfies ProviderInstanceMutation,
+      expected: null,
+    },
+  ])("$label", ({ previous, next, mutation, expected }) =>
+    Effect.sync(() => {
+      assert.strictEqual(
+        ProviderInstallation.geminiAdcAutoInstallTarget(
+          settingsWithInstances(previous),
+          settingsWithInstances(next),
+          mutation,
+        ),
+        expected,
+      );
+    }),
+  );
+
+  it.effect(
+    "validates Gemini ADC destination from committed settings before registry hydration finishes",
+    () =>
+      Effect.gen(function* () {
+        // ProviderInstanceRegistry does NOT contain workGeminiId yet (simulating async hydration).
+        const harness = yield* makeHarness({
+          settings: {
+            providerInstances: {
+              [workGeminiId]: {
+                driver: geminiDriver,
+                enabled: true,
+                config: { authMode: "adc" },
+              },
+            },
+          },
+        });
+        const started = yield* harness.router.start({ instanceId: workGeminiId });
+        assert.strictEqual(started.driver, geminiDriver);
+        assert.strictEqual(started.phase, "downloading");
+
+        const observed = yield* Stream.runCollect(
+          harness.router.subscribe({ instanceId: workGeminiId }),
+        );
+        assert.deepEqual(Array.from(observed), [geminiState]);
+
+        const cancelled = yield* harness.router.cancel({
+          instanceId: workGeminiId,
+          operationId: "gcloud-1",
+        });
+        assert.strictEqual(cancelled.phase, "cancelled");
+
+        yield* harness.router.remove({ instanceId: workGeminiId });
+        assert.deepEqual(harness.calls, ["gemini-start", "gemini-cancel", "gemini-remove"]);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "rejects Gemini CLI installation start for api-key mode and disabled ADC while allowing observe/cancel/remove",
+    () =>
+      Effect.gen(function* () {
+        const keyId = ProviderInstanceId.make("gemini_key");
+        const disabledId = ProviderInstanceId.make("gemini_disabled");
+        const harness = yield* makeHarness({
+          settings: {
+            providerInstances: {
+              [keyId]: {
+                driver: geminiDriver,
+                enabled: true,
+                config: { authMode: "api-key" },
+              },
+              [disabledId]: {
+                driver: geminiDriver,
+                enabled: false,
+                config: { authMode: "adc" },
+              },
+            },
+          },
+        });
+        const keyErr = yield* Effect.flip(harness.router.start({ instanceId: keyId }));
+        assert.include(keyErr.detail, "API key mode");
+
+        const disabledErr = yield* Effect.flip(harness.router.start({ instanceId: disabledId }));
+        assert.include(disabledErr.detail, "Enable this Gemini instance");
+
+        // Passive subscribe and cleanup/cancel remain allowed for key or disabled instances.
+        const observed = yield* Stream.runCollect(harness.router.subscribe({ instanceId: keyId }));
+        assert.deepEqual(Array.from(observed), [geminiState]);
+        yield* harness.router.remove({ instanceId: keyId });
+        assert.deepEqual(harness.calls, ["gemini-remove"]);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

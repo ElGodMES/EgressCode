@@ -111,6 +111,7 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string> = new Map([
   ["Auto-compact after", msg("Auto-compact after")],
   ["Compact idle threads", msg("Compact idle threads")],
   ["Sign-in method", msg("Sign-in method")],
+  ["Authentication mode", msg("Authentication mode")],
   ["API key", msg("API key")],
   ["GCP project", msg("GCP project")],
   ["GCP location", msg("GCP location")],
@@ -184,6 +185,20 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string> = new Map([
       "Required Google Cloud project ID billed through global Vertex AI using server-side Application Default Credentials.",
     ),
   ],
+  [
+    "Use Google Cloud Application Default Credentials (requires a project ID) or a Google Cloud Vertex AI API key (stored encrypted on the host).",
+    msg(
+      "Use Google Cloud Application Default Credentials (requires a project ID) or a Google Cloud Vertex AI API key (stored encrypted on the host).",
+    ),
+  ],
+  [
+    "Required for Google Cloud Application Default Credentials mode. Not used in API key mode.",
+    msg(
+      "Required for Google Cloud Application Default Credentials mode. Not used in API key mode.",
+    ),
+  ],
+  ["Google Cloud ADC (Vertex AI project)", msg("Google Cloud ADC (Vertex AI project)")],
+  ["Google Cloud API key (Vertex AI express)", msg("Google Cloud API key (Vertex AI express)")],
   [
     "Custom ACP executable. Leave empty to select automatically.",
     msg("Custom ACP executable. Leave empty to select automatically."),
@@ -274,6 +289,8 @@ export function deriveProviderSettingsFields(
   const isLocalAcp =
     definition.driverKind === "acpRegistry" &&
     readProviderConfigString(value, "source") === "local";
+  const isGeminiApiKeyMode =
+    definition.driverKind === "gemini" && readProviderConfigString(value, "authMode") === "api-key";
   const schemaAnnotation = readProviderSettingsFormSchemaAnnotation(definition);
   const orderedKeys = new Map(
     (schemaAnnotation.order ?? []).map((key, index) => [key, index] as const),
@@ -293,6 +310,7 @@ export function deriveProviderSettingsFields(
       const formAnnotation = readProviderSettingsFormAnnotation(fieldSchema);
       if (formAnnotation.hidden) return [];
       if (isLocalAcp && key !== "source" && key !== "commandPath") return [];
+      if (isGeminiApiKeyMode && key === "gcpProjectId") return [];
 
       const annotatedTitle = readFieldAnnotationString(fieldSchema, "title");
       const annotatedDescription = readFieldAnnotationString(fieldSchema, "description");

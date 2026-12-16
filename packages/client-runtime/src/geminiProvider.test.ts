@@ -7,14 +7,20 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  classifyGeminiAuthError,
   classifyGeminiProviderStatus,
+  extractGeminiAdcLoginGuidance,
+  extractGeminiAuthMode,
   extractGeminiProjectId,
+  formatGeminiInstallStatus,
+  geminiAuthErrorMessage,
   geminiBudgetNotices,
   geminiProviderStatusMessage,
   planGeminiAccountSave,
   resolveGeminiProviderStatus,
   resolveGeminiRefreshStatus,
   selectEnvironmentGeminiLocalBudget,
+  validateGeminiApiKeyInput,
   validateGeminiProjectIdInput,
 } from "./geminiProvider.ts";
 
@@ -210,30 +216,62 @@ describe("geminiProvider client-runtime helpers", () => {
   });
 
   it("plans Gemini add, edit, clear-project, and managed-policy mutations cleanly", () => {
-    const created = planGeminiAccountSave({
+    // New Gemini accounts default to projectless Google Cloud API key mode and never persist apiKey in config.
+    const createdDefaultKey = planGeminiAccountSave({
       providerInstances: {},
       policy: null,
       instanceId: null,
       draft: { name: "Gemini API", gcpProjectId: "my-gcp-project", enabled: false },
     });
-    expect("mutation" in created && created.mutation).toEqual({
+    expect("mutation" in createdDefaultKey && createdDefaultKey.mutation).toEqual({
       operation: "create",
       instanceId: ProviderInstanceId.make("gemini"),
       instance: {
         driver: ProviderDriverKind.make("gemini"),
         enabled: false,
         displayName: "Gemini API",
-        config: { enabled: false, gcpProjectId: "my-gcp-project" },
+        config: { enabled: false, authMode: "api-key" },
+      },
+    });
+    expect(
+      "mutation" in createdDefaultKey &&
+        createdDefaultKey.mutation.operation === "create" &&
+        typeof createdDefaultKey.mutation.instance.config === "object" &&
+        createdDefaultKey.mutation.instance.config !== null &&
+        "apiKey" in createdDefaultKey.mutation.instance.config,
+    ).toBe(false);
+
+    // Explicit ADC creation preserves validated gcpProjectId and records authMode: "adc".
+    const createdAdc = planGeminiAccountSave({
+      providerInstances: {},
+      policy: null,
+      instanceId: null,
+      draft: {
+        name: "Gemini API",
+        authMode: "adc",
+        gcpProjectId: "my-gcp-project",
+        enabled: false,
+      },
+    });
+    expect("mutation" in createdAdc && createdAdc.mutation).toEqual({
+      operation: "create",
+      instanceId: ProviderInstanceId.make("gemini"),
+      instance: {
+        driver: ProviderDriverKind.make("gemini"),
+        enabled: false,
+        displayName: "Gemini API",
+        config: { enabled: false, authMode: "adc", gcpProjectId: "my-gcp-project" },
       },
     });
 
+    // Updating a legacy ADC instance (without explicit authMode) preserves ADC mode, strips stray apiKey, and allows clearing project ID.
     const cleared = planGeminiAccountSave({
       providerInstances: {
         [ProviderInstanceId.make("gemini")]: {
           driver: ProviderDriverKind.make("gemini"),
           enabled: true,
           displayName: "Gemini Work",
-          config: { enabled: true, gcpProjectId: "my-gcp-project" },
+          config: { enabled: true, gcpProjectId: "my-gcp-project", apiKey: "should-strip" },
         },
       },
       policy: null,
@@ -247,15 +285,16 @@ describe("geminiProvider client-runtime helpers", () => {
         driver: ProviderDriverKind.make("gemini"),
         enabled: true,
         displayName: "Gemini Work",
-        config: { enabled: true },
+        config: { enabled: true, authMode: "adc" },
       },
     });
 
+    // Invalid project IDs are rejected in ADC mode.
     const invalid = planGeminiAccountSave({
       providerInstances: {},
       policy: null,
       instanceId: null,
-      draft: { name: "Gemini API", gcpProjectId: "BAD_PROJECT", enabled: false },
+      draft: { name: "Gemini API", authMode: "adc", gcpProjectId: "BAD_PROJECT", enabled: false },
     });
     expect("error" in invalid).toBe(true);
   });
@@ -355,6 +394,7 @@ describe("geminiProvider client-runtime helpers", () => {
       }),
     ).toEqual({
       kind: "ready",
+      authMode: "adc",
       projectId: "project-a",
       enabled: true,
       isSnapshotCurrent: true,
@@ -370,6 +410,7 @@ describe("geminiProvider client-runtime helpers", () => {
     });
     expect(staleForB).toEqual({
       kind: "verifying",
+      authMode: "adc",
       projectId: "project-b",
       enabled: true,
       isSnapshotCurrent: false,
@@ -384,6 +425,7 @@ describe("geminiProvider client-runtime helpers", () => {
       }),
     ).toEqual({
       kind: "error",
+      authMode: "adc",
       projectId: "project-b",
       enabled: true,
       isSnapshotCurrent: false,
@@ -400,6 +442,7 @@ describe("geminiProvider client-runtime helpers", () => {
       }),
     ).toEqual({
       kind: "ready",
+      authMode: "adc",
       projectId: "project-b",
       enabled: true,
       isSnapshotCurrent: true,
@@ -416,6 +459,7 @@ describe("geminiProvider client-runtime helpers", () => {
       }),
     ).toEqual({
       kind: "verifying",
+      authMode: "adc",
       projectId: "project-a",
       enabled: true,
       isSnapshotCurrent: false,
@@ -436,6 +480,7 @@ describe("geminiProvider client-runtime helpers", () => {
       }),
     ).toEqual({
       kind: "missing_project",
+      authMode: "adc",
       projectId: "",
       enabled: true,
       isSnapshotCurrent: false,
@@ -526,6 +571,7 @@ describe("geminiProvider client-runtime helpers", () => {
       }),
     ).toEqual({
       kind: "access_denied",
+      authMode: "adc",
       projectId: "project-b",
       enabled: true,
       isSnapshotCurrent: true,
@@ -544,6 +590,7 @@ describe("geminiProvider client-runtime helpers", () => {
       }),
     ).toEqual({
       kind: "no_verified_models",
+      authMode: "adc",
       projectId: "project-b",
       enabled: true,
       isSnapshotCurrent: true,
@@ -604,6 +651,7 @@ describe("geminiProvider client-runtime helpers", () => {
       }),
     ).toEqual({
       kind: "ready",
+      authMode: "adc",
       projectId: "project-a",
       enabled: true,
       isSnapshotCurrent: true,
@@ -621,6 +669,7 @@ describe("geminiProvider client-runtime helpers", () => {
       }),
     ).toEqual({
       kind: "verifying",
+      authMode: "adc",
       projectId: "project-b",
       enabled: true,
       isSnapshotCurrent: false,
@@ -636,6 +685,7 @@ describe("geminiProvider client-runtime helpers", () => {
       }),
     ).toEqual({
       kind: "missing_project",
+      authMode: "adc",
       projectId: "",
       enabled: true,
       isSnapshotCurrent: false,
@@ -651,6 +701,7 @@ describe("geminiProvider client-runtime helpers", () => {
       }),
     ).toEqual({
       kind: "disabled",
+      authMode: "adc",
       projectId: "project-a",
       enabled: false,
       isSnapshotCurrent: false,
@@ -668,6 +719,7 @@ describe("geminiProvider client-runtime helpers", () => {
       }),
     ).toEqual({
       kind: "verifying",
+      authMode: "adc",
       projectId: "project-b",
       enabled: true,
       isSnapshotCurrent: false,
@@ -683,6 +735,7 @@ describe("geminiProvider client-runtime helpers", () => {
       }),
     ).toEqual({
       kind: "error",
+      authMode: "adc",
       projectId: "project-b",
       enabled: true,
       isSnapshotCurrent: false,
@@ -698,6 +751,7 @@ describe("geminiProvider client-runtime helpers", () => {
       }),
     ).toEqual({
       kind: "missing_project",
+      authMode: "adc",
       projectId: "",
       enabled: true,
       isSnapshotCurrent: false,
@@ -760,11 +814,254 @@ describe("geminiProvider client-runtime helpers", () => {
       }),
     ).toEqual({
       kind: "verifying",
+      authMode: "adc",
       projectId: "project-b",
       enabled: true,
       isSnapshotCurrent: false,
       isVerified: false,
       verifiedModels: [],
     });
+  });
+
+  it("validates Google Cloud API key inputs and extracts auth mode defaults safely", () => {
+    expect(validateGeminiApiKeyInput("   ")).toEqual({ ok: false, error: "empty" });
+    expect(validateGeminiApiKeyInput("short")).toEqual({ ok: false, error: "invalid_format" });
+    expect(validateGeminiApiKeyInput("AQ.Ab8RN6L invalid")).toEqual({
+      ok: false,
+      error: "invalid_format",
+    });
+    expect(validateGeminiApiKeyInput("https://example.com/key")).toEqual({
+      ok: false,
+      error: "invalid_format",
+    });
+    expect(validateGeminiApiKeyInput('{"key":"value"}')).toEqual({
+      ok: false,
+      error: "invalid_format",
+    });
+    expect(validateGeminiApiKeyInput("Bearer AQ.Ab8RN6L12345")).toEqual({
+      ok: false,
+      error: "invalid_format",
+    });
+    expect(validateGeminiApiKeyInput("  AQ.Ab8RN6L-valid_key.1234  ")).toEqual({
+      ok: true,
+      apiKey: "AQ.Ab8RN6L-valid_key.1234",
+    });
+
+    expect(extractGeminiAuthMode(undefined)).toBe("adc");
+    expect(extractGeminiAuthMode({ gcpProjectId: "my-project" })).toBe("adc");
+    expect(extractGeminiAuthMode({ authMode: "api-key" })).toBe("api-key");
+  });
+
+  it("resolves Gemini API key status, suppresses cross-mode stale snapshots, and classifies errors", () => {
+    const geminiId = ProviderInstanceId.make("gemini");
+    const apiKeyConfig = {
+      driver: ProviderDriverKind.make("gemini"),
+      enabled: true,
+      config: { enabled: true, authMode: "api-key" },
+    };
+    const adcConfig = {
+      driver: ProviderDriverKind.make("gemini"),
+      enabled: true,
+      config: { enabled: true, authMode: "adc", gcpProjectId: "project-a" },
+    };
+    const readyKeyProvider = makeProvider({
+      instanceId: geminiId,
+      auth: {
+        status: "authenticated",
+        type: "api-key",
+        label: "Google Cloud API key",
+        canLogout: true,
+      },
+      setup: { canAuthenticate: true, canInstall: false },
+      models: [
+        {
+          slug: "gemini-3.5-pro",
+          name: "Gemini 3.5 Pro",
+          isCustom: false,
+          capabilities: null,
+        },
+      ],
+    });
+    const staleAdcProvider = makeProvider({
+      instanceId: geminiId,
+      auth: {
+        status: "authenticated",
+        type: "adc",
+        workspaceId: "project-a",
+        canLogout: false,
+      },
+      models: [
+        {
+          slug: "gemini-3.1-flash-lite",
+          name: "Gemini 3.1 Flash-Lite",
+          isCustom: false,
+          capabilities: null,
+        },
+      ],
+    });
+
+    expect(
+      resolveGeminiProviderStatus({
+        provider: readyKeyProvider,
+        expectedInstanceId: geminiId,
+        configuredInstance: apiKeyConfig,
+      }),
+    ).toEqual({
+      kind: "ready",
+      authMode: "api-key",
+      projectId: "",
+      enabled: true,
+      isSnapshotCurrent: true,
+      isVerified: true,
+      verifiedModels: ["gemini-3.5-pro"],
+    });
+
+    // Stale ADC snapshot must never show verified for a saved api-key instance (and vice versa).
+    expect(
+      resolveGeminiProviderStatus({
+        provider: staleAdcProvider,
+        expectedInstanceId: geminiId,
+        configuredInstance: apiKeyConfig,
+      }),
+    ).toEqual({
+      kind: "verifying",
+      authMode: "api-key",
+      projectId: "",
+      enabled: true,
+      isSnapshotCurrent: false,
+      isVerified: false,
+      verifiedModels: [],
+    });
+    expect(
+      resolveGeminiRefreshStatus({
+        provider: staleAdcProvider,
+        expectedInstanceId: geminiId,
+        configuredInstance: apiKeyConfig,
+      }),
+    ).toEqual({
+      kind: "error",
+      authMode: "api-key",
+      projectId: "",
+      enabled: true,
+      isSnapshotCurrent: false,
+      isVerified: false,
+      verifiedModels: [],
+    });
+    expect(
+      resolveGeminiProviderStatus({
+        provider: readyKeyProvider,
+        expectedInstanceId: geminiId,
+        configuredInstance: adcConfig,
+      }),
+    ).toEqual({
+      kind: "verifying",
+      authMode: "adc",
+      projectId: "project-a",
+      enabled: true,
+      isSnapshotCurrent: false,
+      isVerified: false,
+      verifiedModels: [],
+    });
+
+    // Missing, invalid, corrupt, and empty-model API key statuses.
+    expect(
+      resolveGeminiProviderStatus({
+        provider: makeProvider({
+          instanceId: geminiId,
+          auth: { status: "unauthenticated", type: "api-key", canLogout: false },
+          setup: { canAuthenticate: true, canInstall: false },
+          models: [],
+          message: "Add a Google Cloud API key to use Gemini API.",
+        }),
+        expectedInstanceId: geminiId,
+        configuredInstance: apiKeyConfig,
+      }),
+    ).toMatchObject({ kind: "missing_api_key", authMode: "api-key", isVerified: false });
+    expect(
+      resolveGeminiProviderStatus({
+        provider: makeProvider({
+          instanceId: geminiId,
+          auth: { status: "unauthenticated", type: "api-key", canLogout: true },
+          setup: { canAuthenticate: true, canInstall: false },
+          models: [],
+          message: "401 API_KEY_INVALID",
+        }),
+        expectedInstanceId: geminiId,
+        configuredInstance: apiKeyConfig,
+      }),
+    ).toMatchObject({ kind: "invalid_api_key", authMode: "api-key", isVerified: false });
+    expect(
+      resolveGeminiProviderStatus({
+        provider: makeProvider({
+          instanceId: geminiId,
+          auth: { status: "unauthenticated", type: "api-key", canLogout: true },
+          setup: { canAuthenticate: true, canInstall: false },
+          models: [],
+          message: "Stored credentials are unreadable",
+        }),
+        expectedInstanceId: geminiId,
+        configuredInstance: apiKeyConfig,
+      }),
+    ).toMatchObject({ kind: "corrupt_credentials", authMode: "api-key", isVerified: false });
+    expect(
+      resolveGeminiProviderStatus({
+        provider: makeProvider({
+          instanceId: geminiId,
+          auth: { status: "authenticated", type: "api-key", canLogout: true },
+          setup: { canAuthenticate: true, canInstall: false },
+          models: [],
+        }),
+        expectedInstanceId: geminiId,
+        configuredInstance: apiKeyConfig,
+      }),
+    ).toMatchObject({ kind: "no_verified_models", authMode: "api-key", isVerified: false });
+
+    expect(
+      geminiProviderStatusMessage("ready", {
+        environmentLabel: "Mac Studio",
+        authMode: "api-key",
+        modelCount: 2,
+      }),
+    ).toBe("Verified on Mac Studio with a Google Cloud API key (2 models).");
+    expect(classifyGeminiAuthError("Unprotected HTTP transport")).toBe("unprotected_transport");
+    expect(classifyGeminiAuthError("401 API key not valid")).toBe("key_rejected");
+    expect(geminiAuthErrorMessage("key_rejected")).toContain("Vertex AI express");
+
+    // Host-quoted managed CLI guidance and install status formatting.
+    expect(
+      extractGeminiAdcLoginGuidance({
+        driver: ProviderDriverKind.make("gemini"),
+        operationId: null,
+        phase: "succeeded",
+        downloadedBytes: 0,
+        totalBytes: null,
+        version: "510.0.0",
+        installedVersion: "510.0.0",
+        executablePath: "C:\\Program Files\\Egress Code\\gcloud.cmd",
+        source: "managed",
+        canRemove: true,
+        message: null,
+      }),
+    ).toBe(
+      "Run & 'C:\\Program Files\\Egress Code\\gcloud.cmd' auth application-default login to sign in with Google Cloud.",
+    );
+    expect(
+      formatGeminiInstallStatus(
+        {
+          driver: ProviderDriverKind.make("gemini"),
+          operationId: "install-op-1",
+          phase: "downloading",
+          downloadedBytes: 12_500_000,
+          totalBytes: 50_000_000,
+          version: "510.0.0",
+          installedVersion: null,
+          executablePath: null,
+          source: "managed",
+          canRemove: false,
+          message: null,
+        },
+        "Mac Studio",
+      ),
+    ).toBe("Downloading Google Cloud CLI (12.5 MB of 50.0 MB)...");
   });
 });

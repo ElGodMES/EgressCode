@@ -4,7 +4,11 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
-import { GEMINI_GCP_PROJECT_ID_PATTERN, ProviderDriverKind } from "@egresscode/contracts";
+import {
+  GEMINI_GCP_PROJECT_ID_PATTERN,
+  ProviderDriverKind,
+  type GeminiAuthMode,
+} from "@egresscode/contracts";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -28,6 +32,9 @@ const ADC_OAUTH_TIMEOUT_MS = 15_000;
 export const GeminiClientErrorKind = Schema.Literals([
   "missing_project_id",
   "invalid_project_id",
+  "invalid_api_key",
+  "storage_error",
+  "corrupt_credentials",
   "adc_unavailable",
   "unauthorized",
   "forbidden",
@@ -58,8 +65,27 @@ export class GeminiClientError extends Schema.TaggedError<GeminiClientError>()(
 
 export const isGeminiClientError = Schema.is(GeminiClientError);
 
-export function redactGeminiSecrets(text: string): string {
-  return text
+export type GeminiVertexAuth =
+  | { readonly mode: "adc"; readonly projectId: string }
+  | { readonly mode: "api-key"; readonly apiKey: string };
+
+export function redactGeminiSecretsFull(
+  text: string,
+  knownSecrets?: ReadonlyArray<string>,
+): string {
+  let sanitized = text;
+  if (knownSecrets) {
+    for (const secret of knownSecrets) {
+      const trimmed = secret.trim();
+      if (trimmed.length === 0) continue;
+      sanitized = sanitized.split(trimmed).join("[REDACTED_KEY]");
+      const encoded = encodeURIComponent(trimmed);
+      if (encoded !== trimmed) {
+        sanitized = sanitized.split(encoded).join("[REDACTED_KEY]");
+      }
+    }
+  }
+  return sanitized
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [REDACTED]")
     .replace(/\bya29\.[A-Za-z0-9._~+/=-]{8,}/g, "[REDACTED_TOKEN]")
     .replace(/\b1\/\/[A-Za-z0-9._~+/=-]{8,}/g, "[REDACTED_REFRESH_TOKEN]")
@@ -67,8 +93,45 @@ export function redactGeminiSecrets(text: string): string {
       /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
       "[REDACTED_KEY]",
     )
-    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED_KEY]")
-    .slice(0, 500);
+    .replace(/\bAIza[0-9A-Za-z_-]{12,}\b/g, "[REDACTED_KEY]")
+    .replace(/\bAQ\.[0-9A-Za-z._-]{8,}\b/g, "[REDACTED_KEY]")
+    .replace(/(x-goog-api-key\s*[:=]\s*)[^\s,;'"`]+/gi, "$1[REDACTED_KEY]")
+    .replace(/([?&]key=)[^&\s'"`]+/gi, "$1[REDACTED_KEY]");
+}
+
+export function redactGeminiSecrets(text: string, knownSecrets?: ReadonlyArray<string>): string {
+  return redactGeminiSecretsFull(text, knownSecrets).slice(0, 500);
+}
+
+export function validateGeminiApiKeyFormat(
+  raw: string | null | undefined,
+): Effect.Effect<string, GeminiClientError> {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (trimmed.length === 0) {
+    return Effect.fail(
+      new GeminiClientError({
+        kind: "invalid_api_key",
+        detail: "Enter a Google Cloud API key.",
+      }),
+    );
+  }
+  if (
+    trimmed.length < 10 ||
+    /[\s\r\n\0]/.test(trimmed) ||
+    !/^[\x21-\x7e]+$/.test(trimmed) ||
+    trimmed.includes("://") ||
+    trimmed.startsWith("{") ||
+    /^bearer\b/i.test(trimmed)
+  ) {
+    return Effect.fail(
+      new GeminiClientError({
+        kind: "invalid_api_key",
+        detail:
+          "Google Cloud API key format is invalid. Paste only the raw API key without spaces, headers, or URLs.",
+      }),
+    );
+  }
+  return Effect.succeed(trimmed);
 }
 
 export function validateGeminiProjectId(
@@ -99,7 +162,7 @@ export function validateGeminiProjectId(
 export const buildVertexCountTokensUrl = Effect.fn("GeminiVertexClient.buildVertexCountTokensUrl")(
   function* (projectId: string, modelId: string): Effect.fn.Return<string, GeminiClientError> {
     const validProject = yield* validateGeminiProjectId(projectId);
-    const profile = getGeminiModelProfile(modelId);
+    const profile = getGeminiModelProfile(modelId, "adc");
     if (!profile) {
       return yield* new GeminiClientError({
         kind: "invalid_request",
@@ -114,7 +177,7 @@ export const buildVertexStreamGenerateContentUrl = Effect.fn(
   "GeminiVertexClient.buildVertexStreamGenerateContentUrl",
 )(function* (projectId: string, modelId: string): Effect.fn.Return<string, GeminiClientError> {
   const validProject = yield* validateGeminiProjectId(projectId);
-  const profile = getGeminiModelProfile(modelId);
+  const profile = getGeminiModelProfile(modelId, "adc");
   if (!profile) {
     return yield* new GeminiClientError({
       kind: "invalid_request",
@@ -122,6 +185,32 @@ export const buildVertexStreamGenerateContentUrl = Effect.fn(
     });
   }
   return `${GEMINI_VERTEX_GLOBAL_ORIGIN}/v1/projects/${encodeURIComponent(validProject)}/locations/${GEMINI_VERTEX_GLOBAL_LOCATION}/publishers/google/models/${encodeURIComponent(profile.id)}:streamGenerateContent?alt=sse`;
+});
+
+export const buildVertexExpressCountTokensUrl = Effect.fn(
+  "GeminiVertexClient.buildVertexExpressCountTokensUrl",
+)(function* (modelId: string): Effect.fn.Return<string, GeminiClientError> {
+  const profile = getGeminiModelProfile(modelId, "api-key");
+  if (!profile) {
+    return yield* new GeminiClientError({
+      kind: "invalid_request",
+      detail: `Gemini model '${modelId}' is not in the supported Vertex AI express mode catalog.`,
+    });
+  }
+  return `${GEMINI_VERTEX_GLOBAL_ORIGIN}/v1/publishers/google/models/${encodeURIComponent(profile.id)}:countTokens`;
+});
+
+export const buildVertexExpressStreamGenerateContentUrl = Effect.fn(
+  "GeminiVertexClient.buildVertexExpressStreamGenerateContentUrl",
+)(function* (modelId: string): Effect.fn.Return<string, GeminiClientError> {
+  const profile = getGeminiModelProfile(modelId, "api-key");
+  if (!profile) {
+    return yield* new GeminiClientError({
+      kind: "invalid_request",
+      detail: `Gemini model '${modelId}' is not in the supported Vertex AI express mode catalog.`,
+    });
+  }
+  return `${GEMINI_VERTEX_GLOBAL_ORIGIN}/v1/publishers/google/models/${encodeURIComponent(profile.id)}:streamGenerateContent?alt=sse`;
 });
 
 export interface GeminiFunctionCall {
@@ -747,7 +836,12 @@ function isAbortCause(cause: unknown): boolean {
   return false;
 }
 
-function classifyVertexHttpError(status: number, bodyText: string): GeminiClientError {
+function classifyVertexHttpError(
+  status: number,
+  bodyText: string,
+  authMode: GeminiAuthMode = "adc",
+  knownSecrets?: ReadonlyArray<string>,
+): GeminiClientError {
   let parsedMessage = "";
   try {
     const parsed = JSON.parse(bodyText) as {
@@ -759,26 +853,55 @@ function classifyVertexHttpError(status: number, bodyText: string): GeminiClient
   } catch {
     parsedMessage = bodyText.trim();
   }
-  const safeMessage = redactGeminiSecrets(parsedMessage);
+  const safeMessage = redactGeminiSecrets(parsedMessage, knownSecrets);
 
-  if (status === 401) {
+  if (status >= 300 && status < 400) {
+    return new GeminiClientError({
+      kind: "protocol_error",
+      status,
+      detail: "Vertex AI returned an unexpected redirect; refusing to follow redirects.",
+    });
+  }
+  if (
+    status === 400 &&
+    authMode === "api-key" &&
+    /(api[_\s-]?key.*(invalid|not valid|expired|missing)|invalid[_\s-]?api[_\s-]?key)/i.test(
+      safeMessage,
+    )
+  ) {
     return new GeminiClientError({
       kind: "unauthorized",
       status,
       detail:
         safeMessage.length > 0
-          ? `Vertex AI rejected Google ADC credentials (401): ${safeMessage}`
-          : "Vertex AI rejected Google Application Default Credentials (401).",
+          ? `Vertex AI rejected the Google Cloud API key (400): ${safeMessage}`
+          : "Vertex AI rejected the Google Cloud API key (400).",
+    });
+  }
+  if (status === 401) {
+    const prefix =
+      authMode === "api-key"
+        ? "Vertex AI rejected the Google Cloud API key (401)"
+        : "Vertex AI rejected Google ADC credentials (401)";
+    return new GeminiClientError({
+      kind: "unauthorized",
+      status,
+      detail: safeMessage.length > 0 ? `${prefix}: ${safeMessage}` : `${prefix}.`,
     });
   }
   if (status === 403) {
+    const prefix =
+      authMode === "api-key"
+        ? "Vertex AI API key access is forbidden (403)"
+        : "Vertex AI access forbidden for this Google Cloud project (403)";
+    const fallback =
+      authMode === "api-key"
+        ? "Vertex AI API key access is forbidden (403). Check API key restrictions and Vertex AI express mode access."
+        : "Vertex AI access is forbidden for this Google Cloud project (403). Check IAM permissions and Vertex AI API enablement.";
     return new GeminiClientError({
       kind: "forbidden",
       status,
-      detail:
-        safeMessage.length > 0
-          ? `Vertex AI access forbidden for this Google Cloud project (403): ${safeMessage}`
-          : "Vertex AI access is forbidden for this Google Cloud project (403). Check IAM permissions and Vertex AI API enablement.",
+      detail: safeMessage.length > 0 ? `${prefix}: ${safeMessage}` : fallback,
     });
   }
   if (status === 404) {
@@ -823,16 +946,72 @@ function classifyVertexHttpError(status: number, bodyText: string): GeminiClient
   });
 }
 
+const resolveVertexRequestTransport = Effect.fn("GeminiVertexClient.resolveVertexRequestTransport")(
+  function* (input: {
+    readonly auth: GeminiVertexAuth;
+    readonly modelId: string;
+    readonly operation: "countTokens" | "streamGenerateContent";
+    readonly signal?: AbortSignal | undefined;
+  }): Effect.fn.Return<
+    {
+      readonly url: string;
+      readonly headers: Record<string, string>;
+      readonly knownSecrets: ReadonlyArray<string>;
+      readonly authMode: GeminiAuthMode;
+    },
+    GeminiClientError
+  > {
+    if (input.auth.mode === "api-key") {
+      const apiKey = yield* validateGeminiApiKeyFormat(input.auth.apiKey);
+      const url =
+        input.operation === "countTokens"
+          ? yield* buildVertexExpressCountTokensUrl(input.modelId)
+          : yield* buildVertexExpressStreamGenerateContentUrl(input.modelId);
+      return {
+        url,
+        headers: {
+          "Content-Type": "application/json",
+          ...(input.operation === "streamGenerateContent" ? { Accept: "text/event-stream" } : {}),
+          "x-goog-api-key": apiKey,
+        },
+        knownSecrets: [apiKey],
+        authMode: "api-key",
+      };
+    }
+
+    const validProject = yield* validateGeminiProjectId(input.auth.projectId);
+    const url =
+      input.operation === "countTokens"
+        ? yield* buildVertexCountTokensUrl(validProject, input.modelId)
+        : yield* buildVertexStreamGenerateContentUrl(validProject, input.modelId);
+    const accessToken = yield* acquireAdcAccessToken({
+      projectId: validProject,
+      signal: input.signal,
+    });
+    return {
+      url,
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+        ...(input.operation === "streamGenerateContent" ? { Accept: "text/event-stream" } : {}),
+        "x-goog-user-project": validProject,
+      },
+      knownSecrets: [accessToken],
+      authMode: "adc",
+    };
+  },
+);
+
 export const countVertexTokens = Effect.fn("GeminiVertexClient.countTokens")(function* (input: {
-  readonly projectId: string;
+  readonly auth: GeminiVertexAuth;
   readonly modelId: string;
   readonly body: GeminiCountTokensRequestBody;
   readonly signal?: AbortSignal | undefined;
 }): Effect.fn.Return<{ readonly totalTokens: number }, GeminiClientError> {
-  const url = yield* buildVertexCountTokensUrl(input.projectId, input.modelId);
-  const validProject = yield* validateGeminiProjectId(input.projectId);
-  const accessToken = yield* acquireAdcAccessToken({
-    projectId: validProject,
+  const resolved = yield* resolveVertexRequestTransport({
+    auth: input.auth,
+    modelId: input.modelId,
+    operation: "countTokens",
     signal: input.signal,
   });
   const transport = Option.getOrUndefined(yield* Effect.serviceOption(GeminiTestTransport));
@@ -840,13 +1019,10 @@ export const countVertexTokens = Effect.fn("GeminiVertexClient.countTokens")(fun
 
   const response = yield* Effect.tryPromise({
     try: () =>
-      fetchFn(url, {
+      fetchFn(resolved.url, {
         method: "POST",
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          "Content-Type": "application/json",
-          "x-goog-user-project": validProject,
-        },
+        redirect: "error",
+        headers: resolved.headers,
         body: stringifyJsonPayload(input.body),
         ...(input.signal ? { signal: input.signal } : {}),
       }),
@@ -859,10 +1035,20 @@ export const countVertexTokens = Effect.fn("GeminiVertexClient.countTokens")(fun
               cause instanceof Error
                 ? `Could not reach Vertex AI countTokens: ${cause.message}`
                 : "Could not reach Vertex AI countTokens.",
+              resolved.knownSecrets,
             ),
         cause,
       }),
   });
+
+  if (response.status >= 300 && response.status < 400) {
+    return yield* classifyVertexHttpError(
+      response.status,
+      "",
+      resolved.authMode,
+      resolved.knownSecrets,
+    );
+  }
 
   const text = yield* Effect.tryPromise({
     try: () => response.text(),
@@ -875,7 +1061,12 @@ export const countVertexTokens = Effect.fn("GeminiVertexClient.countTokens")(fun
   });
 
   if (!response.ok) {
-    return yield* classifyVertexHttpError(response.status, text);
+    return yield* classifyVertexHttpError(
+      response.status,
+      text,
+      resolved.authMode,
+      resolved.knownSecrets,
+    );
   }
 
   const parsedResult = parseJsonObjectSafe(text);
@@ -919,7 +1110,7 @@ function parseSseDataEvent(eventBlock: string): string | null {
 
 export const streamVertexGenerateContent = Effect.fn("GeminiVertexClient.streamGenerateContent")(
   function* (input: {
-    readonly projectId: string;
+    readonly auth: GeminiVertexAuth;
     readonly modelId: string;
     readonly body: GeminiGenerateContentRequestBody;
     readonly signal?: AbortSignal | undefined;
@@ -939,8 +1130,6 @@ export const streamVertexGenerateContent = Effect.fn("GeminiVertexClient.streamG
         });
       }
 
-      const url = yield* buildVertexStreamGenerateContentUrl(input.projectId, input.modelId);
-      const validProject = yield* validateGeminiProjectId(input.projectId);
       const serializedBody = yield* Effect.try({
         try: () => stringifyJsonPayload(input.body),
         catch: (cause) =>
@@ -950,8 +1139,10 @@ export const streamVertexGenerateContent = Effect.fn("GeminiVertexClient.streamG
             cause,
           }),
       });
-      const accessToken = yield* acquireAdcAccessToken({
-        projectId: validProject,
+      const resolved = yield* resolveVertexRequestTransport({
+        auth: input.auth,
+        modelId: input.modelId,
+        operation: "streamGenerateContent",
         signal: requestSignal,
       });
       const transport = Option.getOrUndefined(yield* Effect.serviceOption(GeminiTestTransport));
@@ -975,19 +1166,15 @@ export const streamVertexGenerateContent = Effect.fn("GeminiVertexClient.streamG
           }
           const requestInit: RequestInit = {
             method: "POST",
-            headers: {
-              Authorization: `Bearer ${accessToken}`,
-              "Content-Type": "application/json",
-              Accept: "text/event-stream",
-              "x-goog-user-project": validProject,
-            },
+            redirect: "error",
+            headers: resolved.headers,
             body: serializedBody,
             signal: requestSignal,
           };
           input.onDispatch?.();
           let fetchPromise: Promise<Response>;
           try {
-            fetchPromise = Promise.resolve(fetchFn(url, requestInit));
+            fetchPromise = Promise.resolve(fetchFn(resolved.url, requestInit));
           } catch (err) {
             fiberSignal.removeEventListener("abort", abortRequest);
             throw err;
@@ -1007,14 +1194,29 @@ export const streamVertexGenerateContent = Effect.fn("GeminiVertexClient.streamG
                       cause instanceof Error
                         ? `Could not reach Vertex AI generation endpoint: ${cause.message}`
                         : "Could not reach Vertex AI generation endpoint.",
+                      resolved.knownSecrets,
                     ),
                 cause,
               }),
       });
 
+      if (response.status >= 300 && response.status < 400) {
+        return yield* classifyVertexHttpError(
+          response.status,
+          "",
+          resolved.authMode,
+          resolved.knownSecrets,
+        );
+      }
+
       if (!response.ok) {
         const errorText = yield* Effect.promise(() => response.text().catch(() => ""));
-        return yield* classifyVertexHttpError(response.status, errorText);
+        return yield* classifyVertexHttpError(
+          response.status,
+          errorText,
+          resolved.authMode,
+          resolved.knownSecrets,
+        );
       }
 
       if (!response.body) {
@@ -1054,7 +1256,12 @@ export const streamVertexGenerateContent = Effect.fn("GeminiVertexClient.streamG
             }
             if (parsed.error) {
               const code = typeof parsed.error.code === "number" ? parsed.error.code : 500;
-              throw classifyVertexHttpError(code, JSON.stringify({ error: parsed.error }));
+              throw classifyVertexHttpError(
+                code,
+                JSON.stringify({ error: parsed.error }),
+                resolved.authMode,
+                resolved.knownSecrets,
+              );
             }
             if (typeof parsed.responseId === "string" && parsed.responseId.trim().length > 0) {
               responseId = parsed.responseId.trim();
@@ -1132,6 +1339,7 @@ export const streamVertexGenerateContent = Effect.fn("GeminiVertexClient.streamG
                       cause instanceof Error
                         ? `Vertex AI stream failed: ${cause.message}`
                         : "Vertex AI stream failed.",
+                      resolved.knownSecrets,
                     ),
                 cause,
               }),

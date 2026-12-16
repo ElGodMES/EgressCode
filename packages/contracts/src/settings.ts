@@ -941,6 +941,13 @@ export const AntigravitySettings = makeProviderSettingsSchema(
 );
 export type AntigravitySettings = typeof AntigravitySettings.Type;
 
+const GEMINI_AUTH_MODES = [
+  { value: "adc", label: "Google Cloud ADC (Vertex AI project)" },
+  { value: "api-key", label: "Google Cloud API key (Vertex AI express)" },
+] as const satisfies ReadonlyArray<ProviderSettingsFormOption>;
+export const GeminiAuthMode = Schema.Literals(["adc", "api-key"]);
+export type GeminiAuthMode = typeof GeminiAuthMode.Type;
+
 export const GEMINI_GCP_PROJECT_ID_PATTERN = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
 
 export const GeminiGcpProjectId = TrimmedString.check(
@@ -956,12 +963,24 @@ export const GeminiSettings = makeProviderSettingsSchema(
       Schema.withDecodingDefault(Effect.succeed(false)),
       Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
     ),
+    authMode: GeminiAuthMode.pipe(
+      Schema.withDecodingDefault(Effect.succeed("adc" as const)),
+      Schema.annotateKey({
+        title: "Authentication mode",
+        description:
+          "Use Google Cloud Application Default Credentials (requires a project ID) or a Google Cloud Vertex AI API key (stored encrypted on the host).",
+        providerSettingsForm: {
+          control: "select",
+          options: GEMINI_AUTH_MODES,
+        },
+      }),
+    ),
     gcpProjectId: GeminiGcpProjectId.pipe(
       Schema.withDecodingDefault(Effect.succeed("")),
       Schema.annotateKey({
         title: "Google Cloud project ID",
         description:
-          "Required Google Cloud project ID billed through global Vertex AI using server-side Application Default Credentials.",
+          "Required for Google Cloud Application Default Credentials mode. Not used in API key mode.",
         providerSettingsForm: {
           placeholder: "my-gcp-project",
           clearWhenEmpty: "omit",
@@ -969,7 +988,7 @@ export const GeminiSettings = makeProviderSettingsSchema(
       }),
     ),
   },
-  { order: ["gcpProjectId"] },
+  { order: ["authMode", "gcpProjectId"] },
 );
 export type GeminiSettings = typeof GeminiSettings.Type;
 

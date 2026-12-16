@@ -3,17 +3,28 @@ import { thrownErrorMessage } from "@egresscode/client-runtime/errors";
 import {
   assessOpenAIKeyTransport,
   canLogoutProviderAccount,
+  classifyGeminiAuthError,
   classifyOpenAIAuthError,
   classifyOpenAIProviderStatus,
   extractOpenAIConnectionTarget,
   formatOpenAITargetScope,
+  GEMINI_API_KEY_MAX_LENGTH,
+  GEMINI_API_KEY_METHOD_ID,
+  GEMINI_API_KEYS_DOCS_URL,
+  geminiAuthErrorMessage,
+  geminiProviderStatusMessage,
   OPENAI_API_KEY_MAX_LENGTH,
   openAIActiveConnectionKey,
   openAIAuthErrorMessage,
   openAIProviderStatusMessage,
+  resolveGeminiProviderStatus,
+  resolveGeminiRefreshStatus,
+  validateGeminiApiKeyInput,
   validateOpenAIApiKeyInput,
+  type GeminiAuthErrorCode,
   type OpenAIAuthErrorCode,
 } from "@egresscode/client-runtime/openai-provider";
+import { resolveProviderInstanceEnabled } from "@egresscode/contracts";
 import { m } from "~/i18n/messages";
 import {
   isAtomCommandInterrupted,
@@ -645,18 +656,709 @@ function OpenAIAuthenticationSection({
   );
 }
 
-export function ProviderAuthenticationSection({
+function GeminiAuthenticationSection({
   environmentId,
   environmentLabel,
   instanceId,
   provider,
   readOnly,
+  autoStart = false,
 }: {
   readonly environmentId: EnvironmentId;
   readonly environmentLabel: string;
   readonly instanceId: ProviderInstanceId;
   readonly provider: ServerProvider;
   readonly readOnly: boolean;
+  readonly autoStart?: boolean | undefined;
+}) {
+  const gt = useGT();
+  const messages = useMessages();
+  const target = { environmentId, input: { instanceId } };
+  const query = useEnvironmentQuery(serverEnvironment.providerAuthState(target), messages);
+  const { presentation } = useEnvironmentPresentation(environmentId);
+  const prepared = usePreparedConnection(environmentId);
+  const configuredInstance = useEnvironmentSettings(environmentId, (settings) => {
+    const instances = settings.providerInstances;
+    return instances && Object.hasOwn(instances, instanceId) ? instances[instanceId] : undefined;
+  });
+  const commands = { reportFailure: false, reportDefect: false };
+  const start = useAtomCommand(serverEnvironment.startProviderAuth, commands);
+  const respond = useAtomCommand(serverEnvironment.respondProviderAuth, commands);
+  const cancel = useAtomCommand(serverEnvironment.cancelProviderAuth, commands);
+  const logout = useAtomCommand(serverEnvironment.logoutProviderAuth, commands);
+  const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, commands);
+
+  const canStart = useAtomValue(serverEnvironment.startProviderAuth.permissionAtom(environmentId));
+  const canRespond = useAtomValue(
+    serverEnvironment.respondProviderAuth.permissionAtom(environmentId),
+  );
+  const canCancel = useAtomValue(
+    serverEnvironment.cancelProviderAuth.permissionAtom(environmentId),
+  );
+  const canLogoutPermission = useAtomValue(
+    serverEnvironment.logoutProviderAuth.permissionAtom(environmentId),
+  );
+  const canRefresh = useAtomValue(serverEnvironment.refreshProviders.permissionAtom(environmentId));
+
+  const apiKeyInputRef = useRef<HTMLInputElement | null>(null);
+  const primaryActionRef = useRef<HTMLButtonElement | null>(null);
+  const pendingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const sessionEpochRef = useRef(0);
+  const autoStartedTargetRef = useRef<string | null>(null);
+
+  const [pending, setPending] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [errorState, setErrorState] = useState<{
+    readonly boundary: string;
+    readonly code: GeminiAuthErrorCode;
+  } | null>(null);
+  const [testFeedbackState, setTestFeedbackState] = useState<{
+    readonly boundary: string;
+    readonly tone: "status" | "alert";
+    readonly text: string;
+  } | null>(null);
+
+  const auth = query.data;
+  const interaction = auth?.interaction;
+  const activeFlowId = auth?.flowId ?? null;
+  const activeInteractionId = interaction?.id ?? null;
+  const active =
+    auth?.phase === "starting" || auth?.phase === "waiting" || auth?.phase === "verifying";
+
+  const resolvedStatus = resolveGeminiProviderStatus({
+    provider,
+    expectedInstanceId: instanceId,
+    ...(configuredInstance !== undefined
+      ? { configuredInstance }
+      : { configuredAuthMode: "api-key" }),
+    authState: auth,
+  });
+  const effectiveEnabled =
+    configuredInstance !== undefined
+      ? resolveProviderInstanceEnabled(configuredInstance) && provider.enabled
+      : provider.enabled;
+  const signedIn =
+    resolvedStatus.isVerified ||
+    (provider.auth.status === "authenticated" && provider.auth.type === "api-key") ||
+    (provider.auth.status === "unknown" && auth?.phase === "succeeded");
+  const hasRemovableKey =
+    provider.auth.canLogout === true || signedIn || resolvedStatus.kind === "corrupt_credentials";
+
+  const isConnected = presentation?.connection.phase === "connected";
+  const activeConnection = isConnected && prepared._tag === "Some" ? prepared.value : null;
+  const transport = assessOpenAIKeyTransport(presentation?.entry, activeConnection, {
+    connected: isConnected,
+  });
+  const activeConnectionKey = openAIActiveConnectionKey(isConnected, activeConnection);
+
+  const statusDescription = geminiProviderStatusMessage(
+    resolvedStatus.kind,
+    {
+      environmentLabel,
+      authMode: "api-key",
+      modelCount: resolvedStatus.verifiedModels.length,
+    },
+    messages,
+  );
+  const canManageAuth = !readOnly && canStart && canRespond;
+  const canRemoveKey =
+    !readOnly && !active && canLogoutPermission && hasRemovableKey && auth !== null;
+  const canTestConnection =
+    !active && !pending && !testing && canRefresh && effectiveEnabled && signedIn;
+  const controlsDisabled = readOnly || pending || testing || query.error !== null;
+
+  const latestSnapshot = {
+    environmentId,
+    instanceId,
+    readOnly,
+    providerEnabled: effectiveEnabled,
+    canStart,
+    canRespond,
+    canCancel,
+    canRemoveKey,
+    controlsDisabled,
+    isConnected,
+    entry: presentation?.entry,
+    activeConnection,
+    activeConnectionKey,
+    activeFlowId,
+    activeInteractionId,
+    interactionType: interaction?.type ?? null,
+    hasAuth: auth !== null,
+  };
+  const latestRef = useRef(latestSnapshot);
+  // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- keeps latest render snapshot available to async confirm and submit handlers
+  useLayoutEffect(() => {
+    latestRef.current = latestSnapshot;
+  });
+
+  function recheckLiveTransport() {
+    const latest = latestRef.current;
+    if (!latest.isConnected || latest.activeConnection === null) {
+      return assessOpenAIKeyTransport(latest.entry, null, { connected: false });
+    }
+    const livePrepared = readPreparedConnection(latest.environmentId);
+    if (livePrepared === null) {
+      return assessOpenAIKeyTransport(latest.entry, null, { connected: false });
+    }
+    if (openAIActiveConnectionKey(true, livePrepared) !== latest.activeConnectionKey) {
+      return assessOpenAIKeyTransport(latest.entry, null, { connected: false });
+    }
+    return assessOpenAIKeyTransport(latest.entry, livePrepared, {
+      connected: latest.isConnected,
+    });
+  }
+
+  function clearNativeInputSynchronously() {
+    if (apiKeyInputRef.current) {
+      apiKeyInputRef.current.value = "";
+    }
+  }
+
+  const credentialsKey = `${activeFlowId ?? ""}:${activeInteractionId ?? ""}`;
+  const sessionBoundaryKey = `${environmentId}:${instanceId}:${credentialsKey}:${activeConnectionKey}:${transport.allowed ? "1" : "0"}`;
+  const lastBoundaryKeyRef = useRef<string | null>(null);
+  const errorCode = errorState?.boundary === sessionBoundaryKey ? errorState.code : null;
+  const testFeedback =
+    testFeedbackState?.boundary === sessionBoundaryKey ? testFeedbackState : null;
+  const setErrorCode = (code: GeminiAuthErrorCode | null) =>
+    setErrorState(code === null ? null : { boundary: sessionBoundaryKey, code });
+  const setTestFeedback = (
+    feedback: { readonly tone: "status" | "alert"; readonly text: string } | null,
+  ) =>
+    setTestFeedbackState(feedback === null ? null : { boundary: sessionBoundaryKey, ...feedback });
+  const shouldFocusInput =
+    interaction?.type === "credentials" && !controlsDisabled && transport.allowed && canManageAuth;
+
+  // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- clears the uncontrolled password DOM node on unmount, route changes, and interaction switches
+  useEffect(() => {
+    mountedRef.current = true;
+    lastBoundaryKeyRef.current = sessionBoundaryKey;
+    const input = apiKeyInputRef.current;
+    if (input) {
+      input.value = "";
+    }
+    sessionEpochRef.current += 1;
+    return () => {
+      mountedRef.current = false;
+      sessionEpochRef.current += 1;
+      if (apiKeyInputRef.current) {
+        apiKeyInputRef.current.value = "";
+      }
+    };
+  }, [sessionBoundaryKey]);
+
+  // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- moves DOM focus into the uncontrolled password field when credentials entry opens
+  useEffect(() => {
+    if (shouldFocusInput && credentialsKey.length > 0) {
+      apiKeyInputRef.current?.focus();
+    }
+  }, [shouldFocusInput, credentialsKey]);
+
+  async function runGuarded(command: () => Promise<AtomCommandResult<unknown, unknown>>) {
+    if (pendingRef.current) return false;
+    pendingRef.current = true;
+    const epoch = sessionEpochRef.current;
+    setPending(true);
+    setErrorCode(null);
+    setTestFeedback(null);
+    return await runWithFinalizer(
+      command,
+      (result) => {
+        if (!mountedRef.current || epoch !== sessionEpochRef.current) {
+          return false;
+        }
+        if (result._tag === "Success") {
+          return true;
+        }
+        if (isAtomCommandInterrupted(result)) {
+          setErrorCode("interrupted");
+        } else {
+          setErrorCode(classifyGeminiAuthError(squashAtomCommandFailure(result)));
+        }
+        return false;
+      },
+      (err) => {
+        if (mountedRef.current && epoch === sessionEpochRef.current) {
+          setErrorCode(classifyGeminiAuthError(err));
+        }
+        return false;
+      },
+      () => {
+        pendingRef.current = false;
+        if (mountedRef.current) {
+          setPending(false);
+        }
+      },
+    );
+  }
+
+  const autoStartKey = `${environmentId}:${instanceId}`;
+  // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- opens the masked Google Cloud API key input once when entering the post-create wizard step
+  useEffect(() => {
+    if (
+      !autoStart ||
+      autoStartedTargetRef.current === autoStartKey ||
+      readOnly ||
+      !canStart ||
+      !canRespond ||
+      !effectiveEnabled ||
+      !auth ||
+      auth.phase !== "idle" ||
+      signedIn ||
+      !transport.allowed ||
+      query.error !== null ||
+      pendingRef.current
+    ) {
+      return;
+    }
+    autoStartedTargetRef.current = autoStartKey;
+    pendingRef.current = true;
+    const epoch = sessionEpochRef.current;
+    void start({
+      environmentId,
+      input: { instanceId, methodId: GEMINI_API_KEY_METHOD_ID },
+    })
+      .then((result) => {
+        if (!mountedRef.current || epoch !== sessionEpochRef.current) return;
+        if (result._tag !== "Success") {
+          setErrorState({
+            boundary: sessionBoundaryKey,
+            code: isAtomCommandInterrupted(result)
+              ? "interrupted"
+              : classifyGeminiAuthError(squashAtomCommandFailure(result)),
+          });
+        }
+      })
+      .catch((err) => {
+        if (mountedRef.current && epoch === sessionEpochRef.current) {
+          setErrorState({
+            boundary: sessionBoundaryKey,
+            code: classifyGeminiAuthError(err),
+          });
+        }
+      })
+      .finally(() => {
+        pendingRef.current = false;
+      });
+  }, [
+    autoStart,
+    autoStartKey,
+    readOnly,
+    canStart,
+    canRespond,
+    effectiveEnabled,
+    auth,
+    signedIn,
+    transport.allowed,
+    query.error,
+    environmentId,
+    instanceId,
+    sessionBoundaryKey,
+    start,
+  ]);
+
+  async function handleStartOrChange() {
+    const initial = latestRef.current;
+    if (
+      !initial.canStart ||
+      initial.controlsDisabled ||
+      !initial.providerEnabled ||
+      !initial.hasAuth
+    ) {
+      return;
+    }
+    if (!recheckLiveTransport().allowed) {
+      setErrorCode("unprotected_transport");
+      return;
+    }
+    const startEpoch = sessionEpochRef.current;
+    const startEnvironmentId = initial.environmentId;
+    const startInstanceId = initial.instanceId;
+    const startRouteKey = initial.activeConnectionKey;
+    if (signedIn) {
+      const confirmed = await ensureLocalApi().dialogs.confirm(
+        gt(
+          "Replace the Google Cloud API key on {environment}? Your current key stays saved if verification of the new key fails.",
+          { environment: environmentLabel },
+        ),
+      );
+      if (!confirmed || !mountedRef.current) return;
+    }
+    const current = latestRef.current;
+    if (!recheckLiveTransport().allowed) {
+      setErrorCode("unprotected_transport");
+      return;
+    }
+    if (
+      sessionEpochRef.current !== startEpoch ||
+      current.environmentId !== startEnvironmentId ||
+      current.instanceId !== startInstanceId ||
+      current.activeConnectionKey !== startRouteKey
+    ) {
+      setErrorCode("stale_session");
+      return;
+    }
+    if (current.controlsDisabled || !current.providerEnabled || !current.hasAuth) return;
+    if (!current.canStart || current.readOnly) {
+      setErrorCode("permission_denied");
+      return;
+    }
+    await runGuarded(() =>
+      start({
+        environmentId: current.environmentId,
+        input: { instanceId: current.instanceId, methodId: GEMINI_API_KEY_METHOD_ID },
+      }),
+    );
+  }
+
+  async function handleCancel() {
+    clearNativeInputSynchronously();
+    const current = latestRef.current;
+    if (!current.activeFlowId || !current.canCancel) {
+      primaryActionRef.current?.focus();
+      return;
+    }
+    const flowId = current.activeFlowId;
+    await runGuarded(() =>
+      cancel({
+        environmentId: current.environmentId,
+        input: { instanceId: current.instanceId, flowId },
+      }),
+    );
+    if (mountedRef.current) {
+      primaryActionRef.current?.focus();
+    }
+  }
+
+  async function handleSubmitApiKey(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const rawValue = apiKeyInputRef.current?.value ?? "";
+    clearNativeInputSynchronously();
+
+    const current = latestRef.current;
+    if (!mountedRef.current || pendingRef.current || current.controlsDisabled) return;
+    if (!current.canRespond || current.readOnly) {
+      setErrorCode("permission_denied");
+      return;
+    }
+    if (!recheckLiveTransport().allowed) {
+      setErrorCode("unprotected_transport");
+      return;
+    }
+    if (
+      current.environmentId !== environmentId ||
+      current.instanceId !== instanceId ||
+      current.activeFlowId !== activeFlowId ||
+      current.activeInteractionId !== activeInteractionId ||
+      current.activeConnectionKey !== activeConnectionKey ||
+      !current.activeFlowId ||
+      !current.activeInteractionId ||
+      current.interactionType !== "credentials"
+    ) {
+      setErrorCode("stale_session");
+      return;
+    }
+
+    const validated = validateGeminiApiKeyInput(rawValue);
+    if (!validated.ok) {
+      setErrorCode("invalid_key_format");
+      return;
+    }
+
+    if (!recheckLiveTransport().allowed) {
+      setErrorCode("unprotected_transport");
+      return;
+    }
+
+    const flowId = current.activeFlowId;
+    const interactionId = current.activeInteractionId;
+    const apiKey = validated.apiKey;
+    const ok = await runGuarded(() =>
+      respond({
+        environmentId: current.environmentId,
+        input: {
+          instanceId: current.instanceId,
+          flowId,
+          interactionId,
+          response: { type: "credentials", values: { apiKey } },
+        },
+      }),
+    );
+    if (ok && mountedRef.current) {
+      primaryActionRef.current?.focus();
+    }
+  }
+
+  async function handleRemoveKey() {
+    const initial = latestRef.current;
+    if (!initial.canRemoveKey || initial.controlsDisabled) return;
+    const removeEpoch = sessionEpochRef.current;
+    const removeEnvironmentId = initial.environmentId;
+    const removeInstanceId = initial.instanceId;
+    const confirmed = await ensureLocalApi().dialogs.confirm(
+      gt(
+        "Remove the Google Cloud API key for {provider} on {environment}? Verified express models will clear. Thread history is kept.",
+        {
+          provider: provider.displayName ?? "Gemini API",
+          environment: environmentLabel,
+        },
+      ),
+    );
+    if (!confirmed || !mountedRef.current) return;
+    const current = latestRef.current;
+    if (
+      sessionEpochRef.current !== removeEpoch ||
+      current.environmentId !== removeEnvironmentId ||
+      current.instanceId !== removeInstanceId
+    ) {
+      setErrorCode("stale_session");
+      return;
+    }
+    if (!current.canRemoveKey || current.controlsDisabled) return;
+    clearNativeInputSynchronously();
+    await runGuarded(() =>
+      logout({
+        environmentId: current.environmentId,
+        input: { instanceId: current.instanceId },
+      }),
+    );
+  }
+
+  async function handleTestConnection() {
+    if (!canTestConnection || pendingRef.current) return;
+    pendingRef.current = true;
+    const epoch = sessionEpochRef.current;
+    setTesting(true);
+    setErrorCode(null);
+    setTestFeedback(null);
+    await runWithFinalizer(
+      () => refreshProviders({ environmentId, input: { instanceId } }),
+      (result) => {
+        if (!mountedRef.current || epoch !== sessionEpochRef.current) return;
+        if (result._tag !== "Success") {
+          setErrorCode(classifyGeminiAuthError(squashAtomCommandFailure(result)));
+          return;
+        }
+        const updated = result.value.providers.find((entry) => entry.instanceId === instanceId);
+        const updatedStatus = resolveGeminiRefreshStatus({
+          provider: updated,
+          expectedInstanceId: instanceId,
+          ...(configuredInstance !== undefined
+            ? { configuredInstance }
+            : { configuredAuthMode: "api-key" }),
+        });
+        setTestFeedback({
+          tone: updatedStatus.kind === "ready" ? "status" : "alert",
+          text: geminiProviderStatusMessage(
+            updatedStatus.kind,
+            {
+              environmentLabel,
+              authMode: "api-key",
+              modelCount: updatedStatus.verifiedModels.length,
+            },
+            messages,
+          ),
+        });
+      },
+      (err) => {
+        if (mountedRef.current && epoch === sessionEpochRef.current) {
+          setErrorCode(classifyGeminiAuthError(err));
+        }
+      },
+      () => {
+        pendingRef.current = false;
+        if (mountedRef.current) {
+          setTesting(false);
+        }
+      },
+    );
+  }
+
+  const displayedError =
+    errorCode !== null
+      ? geminiAuthErrorMessage(errorCode, messages)
+      : query.error !== null
+        ? geminiAuthErrorMessage("unreachable", messages)
+        : auth?.phase === "failed"
+          ? geminiAuthErrorMessage(classifyGeminiAuthError(auth.message ?? ""), messages)
+          : null;
+
+  return (
+    <SettingsRow
+      title={gt("Google Cloud API key")}
+      description={
+        <span className="grid gap-1">
+          <span role="status">{statusDescription}</span>
+          <span className="text-xs text-muted-foreground">
+            <T>
+              Uses Google Cloud Vertex AI express mode on <Var>{environmentLabel}</Var> with no
+              project ID or Google Cloud CLI required. Stored encrypted on the host.{" "}
+              <a
+                href={GEMINI_API_KEYS_DOCS_URL}
+                target="_blank"
+                rel="noreferrer"
+                className="underline hover:text-foreground"
+              >
+                Google Cloud API key docs
+              </a>
+            </T>
+          </span>
+          {resolvedStatus.verifiedModels.length > 0 ? (
+            <span className="text-xs text-muted-foreground">
+              {gt("Verified models: {models}", {
+                models: resolvedStatus.verifiedModels.join(", "),
+              })}
+            </span>
+          ) : null}
+        </span>
+      }
+      control={
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          {active && activeFlowId ? (
+            <Button
+              size="sm"
+              variant="ghost-muted"
+              aria-label={gt("Cancel API key entry")}
+              disabled={controlsDisabled || !canCancel}
+              onClick={() => void handleCancel()}
+            >
+              <T>Cancel</T>
+            </Button>
+          ) : (
+            <Button
+              ref={primaryActionRef}
+              size="sm"
+              variant="outline"
+              disabled={
+                controlsDisabled || !canStart || !effectiveEnabled || !auth || !transport.allowed
+              }
+              onClick={() => void handleStartOrChange()}
+            >
+              {signedIn ? gt("Change API key") : gt("Add API key")}
+            </Button>
+          )}
+          {!active && signedIn ? (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={!canTestConnection}
+              onClick={() => void handleTestConnection()}
+            >
+              {testing ? gt("Testing...") : gt("Test access")}
+            </Button>
+          ) : null}
+          {canRemoveKey ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={controlsDisabled}
+              onClick={() => void handleRemoveKey()}
+            >
+              <T>Remove key</T>
+            </Button>
+          ) : null}
+        </div>
+      }
+    >
+      {!transport.allowed ? (
+        <p role="alert" className="py-2 text-xs text-destructive">
+          {geminiAuthErrorMessage("unprotected_transport", messages)}
+        </p>
+      ) : null}
+      {interaction?.type === "credentials" && transport.allowed ? (
+        <form
+          className="grid gap-2 py-2 text-sm leading-normal"
+          onSubmit={(event) => void handleSubmitApiKey(event)}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.preventDefault();
+              void handleCancel();
+            }
+          }}
+        >
+          <p className="text-xs text-muted-foreground">
+            {gt(
+              "Paste a Google Cloud API key for Vertex AI express mode on {environment}. Verified before saving and never kept in browser storage or drafts.",
+              { environment: environmentLabel },
+            )}
+          </p>
+          <label htmlFor={`gemini-api-key-${instanceId}`} className="grid gap-1">
+            <span>
+              <T>Google Cloud API key</T>
+            </span>
+            <Input
+              ref={apiKeyInputRef}
+              id={`gemini-api-key-${instanceId}`}
+              name="apiKey"
+              nativeInput
+              size="sm"
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+              defaultValue=""
+              disabled={controlsDisabled || !canRespond}
+              maxLength={GEMINI_API_KEY_MAX_LENGTH}
+              placeholder={gt("Paste Google Cloud API key")}
+            />
+          </label>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="submit"
+              size="sm"
+              variant="outline"
+              disabled={controlsDisabled || !canRespond}
+            >
+              {pending ? gt("Verifying...") : gt("Verify and save")}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost-muted"
+              disabled={controlsDisabled || !canCancel}
+              onClick={() => void handleCancel()}
+            >
+              <T>Cancel</T>
+            </Button>
+          </div>
+        </form>
+      ) : null}
+      {testFeedback ? (
+        <p
+          role={testFeedback.tone}
+          className={
+            testFeedback.tone === "alert"
+              ? "py-2 text-xs text-destructive"
+              : "py-2 text-xs text-muted-foreground"
+          }
+        >
+          {testFeedback.text}
+        </p>
+      ) : null}
+      {displayedError ? (
+        <p role="alert" className="py-2 text-xs text-destructive">
+          {displayedError}
+        </p>
+      ) : null}
+    </SettingsRow>
+  );
+}
+
+export function ProviderAuthenticationSection({
+  environmentId,
+  environmentLabel,
+  instanceId,
+  provider,
+  readOnly,
+  autoStart,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly environmentLabel: string;
+  readonly instanceId: ProviderInstanceId;
+  readonly provider: ServerProvider;
+  readonly readOnly: boolean;
+  readonly autoStart?: boolean | undefined;
 }) {
   if (provider.driver === "openai") {
     return (
@@ -667,6 +1369,19 @@ export function ProviderAuthenticationSection({
         instanceId={instanceId}
         provider={provider}
         readOnly={readOnly}
+      />
+    );
+  }
+  if (provider.driver === "gemini") {
+    return (
+      <GeminiAuthenticationSection
+        key={`${environmentId}:${instanceId}`}
+        environmentId={environmentId}
+        environmentLabel={environmentLabel}
+        instanceId={instanceId}
+        provider={provider}
+        readOnly={readOnly}
+        autoStart={autoStart}
       />
     );
   }

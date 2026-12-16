@@ -1845,10 +1845,11 @@ describe("standalone Gemini API budget settings", () => {
     ).toThrow();
   });
 
-  it("defaults GeminiSettings to disabled with an empty project ID and validates GCP project IDs", () => {
+  it("defaults GeminiSettings to disabled ADC mode with an empty project ID and supports API key mode without storing secrets", () => {
     const decodeGeminiSettings = Schema.decodeUnknownSync(GeminiSettings);
     expect(decodeGeminiSettings({})).toEqual({
       enabled: false,
+      authMode: "adc",
       gcpProjectId: "",
     });
     expect(
@@ -1858,9 +1859,29 @@ describe("standalone Gemini API budget settings", () => {
       }),
     ).toEqual({
       enabled: true,
+      authMode: "adc",
       gcpProjectId: "my-gcp-project-42",
     });
+    expect(
+      decodeGeminiSettings({
+        enabled: true,
+        authMode: "api-key",
+      }),
+    ).toEqual({
+      enabled: true,
+      authMode: "api-key",
+      gcpProjectId: "",
+    });
 
+    // Unknown secret fields must never persist in GeminiSettings.
+    const withUnknownSecret = decodeGeminiSettings({
+      enabled: true,
+      authMode: "api-key",
+      apiKey: "AIzaSyShouldNotPersist1234567890",
+    });
+    expect("apiKey" in withUnknownSecret).toBe(false);
+
+    expect(() => decodeGeminiSettings({ authMode: "oauth" })).toThrow();
     expect(() => decodeGeminiSettings({ gcpProjectId: "My-Uppercase" })).toThrow();
     expect(() => decodeGeminiSettings({ gcpProjectId: "short" })).toThrow();
     expect(() => decodeGeminiSettings({ gcpProjectId: "trailing-dash-" })).toThrow();

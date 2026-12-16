@@ -1,6 +1,8 @@
 import {
+  AuthOrchestrationReadScope,
   AuthProvidersManageScope,
   type AuthSessionState,
+  clientRpcRequiredScopes,
   EnvironmentId,
   ProviderDriverKind,
   ServerSelfUpdateError,
@@ -1714,17 +1716,36 @@ describe("provider setup commands", () => {
             Effect.as(installState(instanceId)),
           ),
       } as unknown as WsRpcProtocolClient;
+      const prepared: PreparedConnection = {
+        environmentId: TARGET.environmentId,
+        label: TARGET.label,
+        httpBaseUrl: "https://environment.example.test",
+        socketUrl: "wss://environment.example.test/ws",
+        httpAuthorization: { _tag: "Bearer", token: "bearer-token" },
+        target: TARGET,
+      };
+      const authSession: AuthSessionState = {
+        authenticated: true,
+        auth: {
+          policy: "remote-reachable",
+          bootstrapMethods: [],
+          sessionMethods: [],
+          sessionCookieName: "ec_session",
+        },
+        scopes: [AuthProvidersManageScope],
+        permissions: [AuthProvidersManageScope],
+      };
       const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
         target: TARGET,
         state: yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE),
         session: yield* SubscriptionRef.make(Option.some(session(client))),
-        prepared: yield* SubscriptionRef.make(Option.none<PreparedConnection>()),
+        prepared: yield* SubscriptionRef.make(Option.some(prepared)),
         connect: Effect.void,
         disconnect: Effect.void,
         retryNow: Effect.void,
       } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
       const runtime = Atom.runtime(
-        Layer.merge(
+        Layer.mergeAll(
           Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, {
             run: (_environmentId, effect) =>
               Effect.provideService(
@@ -1732,7 +1753,14 @@ describe("provider setup commands", () => {
                 EnvironmentSupervisor.EnvironmentSupervisor,
                 supervisor,
               ),
+            followStream: (_environmentId, stream) =>
+              Stream.provideService(
+                stream,
+                EnvironmentSupervisor.EnvironmentSupervisor,
+                supervisor,
+              ),
           } as EnvironmentRegistry.EnvironmentRegistry["Service"]),
+          RpcHttp.layerRemoteHttpClient(async () => Response.json(authSession)),
           Layer.succeed(
             Persistence.EnvironmentCacheStore,
             {} as Persistence.EnvironmentCacheStore["Service"],
@@ -1770,6 +1798,135 @@ describe("provider setup commands", () => {
       });
       expect(yield* Queue.takeAll(requested)).toEqual(["antigravity"]);
     }),
+  );
+
+  it.effect(
+    "enforces AuthProvidersManageScope on provider installation mutations and maps subscribe to read scope",
+    () =>
+      Effect.gen(function* () {
+        expect(clientRpcRequiredScopes(WS_METHODS.providerInstallStart, {})).toEqual([
+          AuthProvidersManageScope,
+        ]);
+        expect(clientRpcRequiredScopes(WS_METHODS.providerInstallCancel, {})).toEqual([
+          AuthProvidersManageScope,
+        ]);
+        expect(clientRpcRequiredScopes(WS_METHODS.providerInstallRemove, {})).toEqual([
+          AuthProvidersManageScope,
+        ]);
+        expect(clientRpcRequiredScopes(WS_METHODS.providerInstallSubscribe, {})).toEqual([
+          AuthOrchestrationReadScope,
+        ]);
+
+        let rpcCalls = 0;
+        const client = {
+          [WS_METHODS.providerInstallStart]: () =>
+            Effect.sync(() => {
+              rpcCalls += 1;
+              return {
+                driver: ProviderDriverKind.make("gemini"),
+                operationId: null,
+                phase: "idle",
+                downloadedBytes: 0,
+                totalBytes: null,
+                version: null,
+                installedVersion: null,
+                canRemove: false,
+                message: null,
+              } satisfies ProviderInstallState;
+            }),
+          [WS_METHODS.providerInstallCancel]: () =>
+            Effect.sync(() => {
+              rpcCalls += 1;
+              return {} as ProviderInstallState;
+            }),
+          [WS_METHODS.providerInstallRemove]: () =>
+            Effect.sync(() => {
+              rpcCalls += 1;
+              return {} as ProviderInstallState;
+            }),
+        } as unknown as WsRpcProtocolClient;
+        const prepared: PreparedConnection = {
+          environmentId: TARGET.environmentId,
+          label: TARGET.label,
+          httpBaseUrl: "https://environment.example.test",
+          socketUrl: "wss://environment.example.test/ws",
+          httpAuthorization: { _tag: "Bearer", token: "bearer-token" },
+          target: TARGET,
+        };
+        const readOnlySession: AuthSessionState = {
+          authenticated: true,
+          auth: {
+            policy: "remote-reachable",
+            bootstrapMethods: [],
+            sessionMethods: [],
+            sessionCookieName: "ec_session",
+          },
+          scopes: [AuthOrchestrationReadScope],
+          permissions: [AuthOrchestrationReadScope],
+        };
+        const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+          target: TARGET,
+          state: yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE),
+          session: yield* SubscriptionRef.make(Option.some(session(client))),
+          prepared: yield* SubscriptionRef.make(Option.some(prepared)),
+          connect: Effect.void,
+          disconnect: Effect.void,
+          retryNow: Effect.void,
+        } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
+        const runtime = Atom.runtime(
+          Layer.mergeAll(
+            Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, {
+              run: (_environmentId, effect) =>
+                Effect.provideService(
+                  effect,
+                  EnvironmentSupervisor.EnvironmentSupervisor,
+                  supervisor,
+                ),
+              followStream: (_environmentId, stream) =>
+                Stream.provideService(
+                  stream,
+                  EnvironmentSupervisor.EnvironmentSupervisor,
+                  supervisor,
+                ),
+            } as EnvironmentRegistry.EnvironmentRegistry["Service"]),
+            RpcHttp.layerRemoteHttpClient(async () => Response.json(readOnlySession)),
+            Layer.succeed(
+              Persistence.EnvironmentCacheStore,
+              {} as Persistence.EnvironmentCacheStore["Service"],
+            ),
+          ),
+        );
+        const atoms = createServerEnvironmentAtoms(runtime, {
+          initialConfigValueAtom: () => Atom.make(CONFIG),
+        });
+        const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (reg) =>
+          Effect.sync(() => reg.dispose()),
+        );
+        const geminiId = ProviderInstanceId.make("gemini");
+
+        const startResult = yield* Effect.promise(() =>
+          atoms.startProviderInstall.run(registry, {
+            environmentId: TARGET.environmentId,
+            input: { instanceId: geminiId },
+          }),
+        );
+        const cancelResult = yield* Effect.promise(() =>
+          atoms.cancelProviderInstall.run(registry, {
+            environmentId: TARGET.environmentId,
+            input: { instanceId: geminiId, operationId: "op-1" },
+          }),
+        );
+        const removeResult = yield* Effect.promise(() =>
+          atoms.removeProviderInstallation.run(registry, {
+            environmentId: TARGET.environmentId,
+            input: { instanceId: geminiId },
+          }),
+        );
+        expect(startResult._tag).toBe("Failure");
+        expect(cancelResult._tag).toBe("Failure");
+        expect(removeResult._tag).toBe("Failure");
+        expect(rpcCalls).toBe(0);
+      }),
   );
 
   it.effect("toggles a provider while another provider's update is still running", () =>
