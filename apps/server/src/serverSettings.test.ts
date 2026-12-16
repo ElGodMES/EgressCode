@@ -3566,3 +3566,75 @@ it.effect.skipIf(!symlinksSupported)(
       }).pipe(Effect.provide(settingsLayer));
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
+
+it.effect(
+  "defaults geminiApiBudget to $0 on legacy settings files while preserving openaiApiBudget and independent partial patches",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const config = yield* ServerConfig.ServerConfig;
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+
+      // Simulate an older settings.json written before geminiApiBudget existed.
+      yield* fs.writeFileString(
+        config.settingsPath,
+        JSON.stringify({
+          openaiApiBudget: {
+            monthlySpendLimitMicroUsd: 250_000,
+            billingPeriodAnchorDay: 12,
+            maxConcurrentRequests: 2,
+            maxOutputTokens: 2_048,
+          },
+        }),
+      );
+
+      yield* service.start;
+      const loaded = yield* service.getSettings;
+      assert.deepStrictEqual(loaded.geminiApiBudget, DEFAULT_SERVER_SETTINGS.geminiApiBudget);
+      assert.deepStrictEqual(loaded.openaiApiBudget, {
+        monthlySpendLimitMicroUsd: 250_000,
+        billingPeriodAnchorDay: 12,
+        maxConcurrentRequests: 2,
+        maxOutputTokens: 2_048,
+      });
+
+      // Partial patch updates geminiApiBudget without mutating openaiApiBudget.
+      const patched = yield* service.updateSettings({
+        geminiApiBudget: {
+          monthlySpendLimitMicroUsd: 75_000,
+          maxOutputTokens: 1_024,
+        },
+      });
+      assert.deepStrictEqual(patched.geminiApiBudget, {
+        monthlySpendLimitMicroUsd: 75_000,
+        billingPeriodAnchorDay: 1,
+        maxConcurrentRequests: 1,
+        maxOutputTokens: 1_024,
+      });
+      assert.deepStrictEqual(patched.openaiApiBudget, loaded.openaiApiBudget);
+
+      // Persisted sparse file keeps non-default Gemini fields alongside OpenAI settings.
+      const persisted = JSON.parse(yield* fs.readFileString(config.settingsPath)) as {
+        readonly openaiApiBudget?: Record<string, unknown>;
+        readonly geminiApiBudget?: Record<string, unknown>;
+      };
+      assert.deepStrictEqual(persisted.geminiApiBudget, {
+        monthlySpendLimitMicroUsd: 75_000,
+        maxOutputTokens: 1_024,
+      });
+      assert.strictEqual(persisted.openaiApiBudget?.monthlySpendLimitMicroUsd, 250_000);
+
+      // Updating openaiApiBudget later leaves geminiApiBudget untouched.
+      const afterOpenAiUpdate = yield* service.updateSettings({
+        openaiApiBudget: { maxConcurrentRequests: 4 },
+      });
+      assert.deepStrictEqual(afterOpenAiUpdate.geminiApiBudget, patched.geminiApiBudget);
+      assert.strictEqual(afterOpenAiUpdate.openaiApiBudget.maxConcurrentRequests, 4);
+    }).pipe(
+      Effect.provide(
+        layerServerSettings().pipe(
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+);

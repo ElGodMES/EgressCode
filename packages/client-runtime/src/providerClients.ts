@@ -2,6 +2,7 @@ import {
   AntigravitySettings,
   ClaudeSettings,
   CodexSettings,
+  GeminiSettings,
   isProviderDriverKind,
   ProviderDriverKind,
 } from "@egresscode/contracts";
@@ -47,6 +48,12 @@ export const providerClients = makeProviderClientRegistry([
   grokClient,
   fxClient,
   openaiClient,
+  {
+    driverKind: ProviderDriverKind.make("gemini"),
+    label: "Gemini API",
+    modelFamilies: ["Gemini "],
+    settingsSchema: GeminiSettings,
+  },
   openCodeClient,
   {
     driverKind: ProviderDriverKind.make("antigravity"),

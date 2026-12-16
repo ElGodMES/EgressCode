@@ -76,6 +76,25 @@ vi.mock("react-native", () => ({
     </button>
   ),
   ScrollView: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  Switch: ({
+    accessibilityLabel,
+    disabled,
+    value,
+    onValueChange,
+  }: {
+    accessibilityLabel?: string;
+    disabled?: boolean;
+    value?: boolean;
+    onValueChange?: (value: boolean) => void;
+  }) => (
+    <input
+      type="checkbox"
+      aria-label={accessibilityLabel}
+      disabled={disabled}
+      checked={Boolean(value)}
+      onChange={(event) => onValueChange?.(event.target.checked)}
+    />
+  ),
   TextInput: ({
     accessibilityLabel,
     value,
@@ -241,6 +260,7 @@ vi.mock("../../state/server", () => {
       logoutProviderAuth: cmd("logout", "logout"),
       refreshProviders: cmd("refresh", "refresh"),
       removeProviderAuthMethod: cmd("removeMethod", "removeMethod"),
+      mutateProviderInstance: cmd("updateSettings", "mutateProviderInstance"),
       updateSettings: cmd("updateSettings", "updateSettings"),
     },
   };

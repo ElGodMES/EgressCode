@@ -113,6 +113,7 @@ import Migration0102 from "./Migrations/102_ThreadItemCounts.ts";
 import Migration0103 from "./Migrations/103_SimMemoryLedger.ts";
 import Migration0104 from "./Migrations/104_OpenAIAccounting.ts";
 import Migration0105 from "./Migrations/105_OpenAIConversationHistory.ts";
+import Migration0106 from "./Migrations/106_GeminiAccounting.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -221,6 +222,7 @@ const migrationEntries = [
   [103, "SimMemoryLedger", Migration0103],
   [104, "OpenAIAccounting", Migration0104],
   [105, "OpenAIConversationHistory", Migration0105],
+  [106, "GeminiAccounting", Migration0106],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

@@ -16,6 +16,7 @@ import {
   ClientSettingsPatch,
   ClientServerSettingsPatch,
   ClaudeSettings,
+  GeminiSettings,
   DEFAULT_AGENT_ROLES,
   PRE_250K_BUDGET_TEAM_ROLE_PROMPTS,
   PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS,
@@ -1770,5 +1771,114 @@ describe("native OpenAI API opt-in defaults", () => {
     expect(() =>
       decodeServerSettingsPatch({ openaiApiBudget: { maxOutputTokens: 128_001 } }),
     ).toThrow();
+  });
+});
+
+describe("standalone Gemini API budget settings", () => {
+  it("defaults global geminiApiBudget to a $0 cap with bounded limits and providers:manage guard", () => {
+    expect(DEFAULT_SERVER_SETTINGS.geminiApiBudget).toEqual({
+      monthlySpendLimitMicroUsd: 0,
+      billingPeriodAnchorDay: 1,
+      maxConcurrentRequests: 1,
+      maxOutputTokens: 4_096,
+    });
+
+    const patch = decodeServerSettingsPatch({
+      geminiApiBudget: {
+        monthlySpendLimitMicroUsd: 250_000,
+        billingPeriodAnchorDay: 31,
+        maxConcurrentRequests: 4,
+        maxOutputTokens: 2_048,
+      },
+    });
+    expect(patch.geminiApiBudget).toEqual({
+      monthlySpendLimitMicroUsd: 250_000,
+      billingPeriodAnchorDay: 31,
+      maxConcurrentRequests: 4,
+      maxOutputTokens: 2_048,
+    });
+    expect(requiredScopesForServerSettingsPatch(patch)).toEqual([AuthProvidersManageScope]);
+
+    // Decodes legacy server settings missing geminiApiBudget while preserving openaiApiBudget.
+    const legacyDecoded = decodeServerSettings({
+      openaiApiBudget: {
+        monthlySpendLimitMicroUsd: 500_000,
+        billingPeriodAnchorDay: 15,
+        maxConcurrentRequests: 3,
+        maxOutputTokens: 2_048,
+      },
+    });
+    expect(legacyDecoded.openaiApiBudget).toEqual({
+      monthlySpendLimitMicroUsd: 500_000,
+      billingPeriodAnchorDay: 15,
+      maxConcurrentRequests: 3,
+      maxOutputTokens: 2_048,
+    });
+    expect(legacyDecoded.geminiApiBudget).toEqual(DEFAULT_SERVER_SETTINGS.geminiApiBudget);
+
+    expect(() =>
+      decodeServerSettingsPatch({ geminiApiBudget: { monthlySpendLimitMicroUsd: -1 } }),
+    ).toThrow();
+    expect(() =>
+      decodeServerSettingsPatch({ geminiApiBudget: { monthlySpendLimitMicroUsd: 1.5 } }),
+    ).toThrow();
+    expect(() =>
+      decodeServerSettingsPatch({
+        geminiApiBudget: { monthlySpendLimitMicroUsd: 1_000_000_000_001 },
+      }),
+    ).toThrow();
+    expect(() =>
+      decodeServerSettingsPatch({ geminiApiBudget: { billingPeriodAnchorDay: 0 } }),
+    ).toThrow();
+    expect(() =>
+      decodeServerSettingsPatch({ geminiApiBudget: { billingPeriodAnchorDay: 32 } }),
+    ).toThrow();
+    expect(() =>
+      decodeServerSettingsPatch({ geminiApiBudget: { maxConcurrentRequests: 0 } }),
+    ).toThrow();
+    expect(() =>
+      decodeServerSettingsPatch({ geminiApiBudget: { maxConcurrentRequests: 33 } }),
+    ).toThrow();
+    expect(() => decodeServerSettingsPatch({ geminiApiBudget: { maxOutputTokens: 15 } })).toThrow();
+    expect(() =>
+      decodeServerSettingsPatch({ geminiApiBudget: { maxOutputTokens: 128_001 } }),
+    ).toThrow();
+  });
+
+  it("defaults GeminiSettings to disabled with an empty project ID and validates GCP project IDs", () => {
+    const decodeGeminiSettings = Schema.decodeUnknownSync(GeminiSettings);
+    expect(decodeGeminiSettings({})).toEqual({
+      enabled: false,
+      gcpProjectId: "",
+    });
+    expect(
+      decodeGeminiSettings({
+        enabled: true,
+        gcpProjectId: "  my-gcp-project-42  ",
+      }),
+    ).toEqual({
+      enabled: true,
+      gcpProjectId: "my-gcp-project-42",
+    });
+
+    expect(() => decodeGeminiSettings({ gcpProjectId: "My-Uppercase" })).toThrow();
+    expect(() => decodeGeminiSettings({ gcpProjectId: "short" })).toThrow();
+    expect(() => decodeGeminiSettings({ gcpProjectId: "trailing-dash-" })).toThrow();
+    expect(() => decodeGeminiSettings({ gcpProjectId: "../traversal" })).toThrow();
+    expect(() =>
+      decodeGeminiSettings({ gcpProjectId: "https://generativelanguage.googleapis.com" }),
+    ).toThrow();
+
+    expect(
+      resolveProviderInstanceEnabled({
+        driver: ProviderDriverKind.make("gemini"),
+      }),
+    ).toBe(false);
+    expect(
+      resolveProviderInstanceEnabled({
+        driver: ProviderDriverKind.make("gemini"),
+        enabled: true,
+      }),
+    ).toBe(true);
   });
 });

@@ -941,6 +941,38 @@ export const AntigravitySettings = makeProviderSettingsSchema(
 );
 export type AntigravitySettings = typeof AntigravitySettings.Type;
 
+export const GEMINI_GCP_PROJECT_ID_PATTERN = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
+
+export const GeminiGcpProjectId = TrimmedString.check(
+  Schema.makeFilter((value) => value.length === 0 || GEMINI_GCP_PROJECT_ID_PATTERN.test(value), {
+    description:
+      "Empty string or a valid Google Cloud project ID (6-30 lowercase letters, digits, or hyphens, starting with a letter and not ending with a hyphen).",
+  }),
+);
+
+export const GeminiSettings = makeProviderSettingsSchema(
+  {
+    enabled: Schema.Boolean.pipe(
+      Schema.withDecodingDefault(Effect.succeed(false)),
+      Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
+    ),
+    gcpProjectId: GeminiGcpProjectId.pipe(
+      Schema.withDecodingDefault(Effect.succeed("")),
+      Schema.annotateKey({
+        title: "Google Cloud project ID",
+        description:
+          "Required Google Cloud project ID billed through global Vertex AI using server-side Application Default Credentials.",
+        providerSettingsForm: {
+          placeholder: "my-gcp-project",
+          clearWhenEmpty: "omit",
+        },
+      }),
+    ),
+  },
+  { order: ["gcpProjectId"] },
+);
+export type GeminiSettings = typeof GeminiSettings.Type;
+
 export const UsageLimitSourceConfig = Schema.Struct({
   kind: Schema.Literal("cliproxy"),
   label: Schema.optional(TrimmedNonEmptyString),
@@ -2138,6 +2170,70 @@ export const OpenAIApiBudgetSettingsPatch = Schema.Struct({
 });
 export type OpenAIApiBudgetSettingsPatch = typeof OpenAIApiBudgetSettingsPatch.Type;
 
+export const GEMINI_MICRO_USD_PER_USD = 1_000_000 as const;
+export const GEMINI_MAX_MONTHLY_SPEND_LIMIT_MICRO_USD = 1_000_000_000_000 as const;
+const GEMINI_DEFAULT_MONTHLY_SPEND_LIMIT_MICRO_USD = 0 as const;
+const GEMINI_DEFAULT_BILLING_PERIOD_ANCHOR_DAY = 1 as const;
+export const GEMINI_MIN_CONCURRENT_REQUESTS = 1 as const;
+export const GEMINI_MAX_CONCURRENT_REQUESTS = 32 as const;
+const GEMINI_DEFAULT_MAX_CONCURRENT_REQUESTS = 1 as const;
+export const GEMINI_MIN_MAX_OUTPUT_TOKENS = 16 as const;
+export const GEMINI_MAX_MAX_OUTPUT_TOKENS = 128_000 as const;
+const GEMINI_DEFAULT_MAX_OUTPUT_TOKENS = 4_096 as const;
+
+export const GeminiMonthlySpendLimitMicroUsd = Schema.Int.check(
+  Schema.isBetween({
+    minimum: 0,
+    maximum: GEMINI_MAX_MONTHLY_SPEND_LIMIT_MICRO_USD,
+  }),
+);
+export const GeminiBillingPeriodAnchorDay = Schema.Int.check(
+  Schema.isBetween({ minimum: 1, maximum: 31 }),
+);
+export const GeminiMaxConcurrentRequests = Schema.Int.check(
+  Schema.isBetween({
+    minimum: GEMINI_MIN_CONCURRENT_REQUESTS,
+    maximum: GEMINI_MAX_CONCURRENT_REQUESTS,
+  }),
+);
+export const GeminiMaxOutputTokens = Schema.Int.check(
+  Schema.isBetween({
+    minimum: GEMINI_MIN_MAX_OUTPUT_TOKENS,
+    maximum: GEMINI_MAX_MAX_OUTPUT_TOKENS,
+  }),
+);
+
+/** Application-wide local spend and concurrency policy for direct Gemini API requests. */
+export const GeminiApiBudgetSettings = Schema.Struct({
+  /** Integer micro-USD (1 USD = 1,000,000). Default 0 blocks generation until explicitly configured. */
+  monthlySpendLimitMicroUsd: GeminiMonthlySpendLimitMicroUsd.pipe(
+    Schema.withDecodingDefault(Effect.succeed(GEMINI_DEFAULT_MONTHLY_SPEND_LIMIT_MICRO_USD)),
+  ),
+  /** UTC day of month (1-31, clamped to the last day of shorter months) anchoring the billing period. */
+  billingPeriodAnchorDay: GeminiBillingPeriodAnchorDay.pipe(
+    Schema.withDecodingDefault(Effect.succeed(GEMINI_DEFAULT_BILLING_PERIOD_ANCHOR_DAY)),
+  ),
+  maxConcurrentRequests: GeminiMaxConcurrentRequests.pipe(
+    Schema.withDecodingDefault(Effect.succeed(GEMINI_DEFAULT_MAX_CONCURRENT_REQUESTS)),
+  ),
+  maxOutputTokens: GeminiMaxOutputTokens.pipe(
+    Schema.withDecodingDefault(Effect.succeed(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS)),
+  ),
+});
+export type GeminiApiBudgetSettings = typeof GeminiApiBudgetSettings.Type;
+
+export const DEFAULT_GEMINI_API_BUDGET_SETTINGS: GeminiApiBudgetSettings = Schema.decodeSync(
+  GeminiApiBudgetSettings,
+)({});
+
+export const GeminiApiBudgetSettingsPatch = Schema.Struct({
+  monthlySpendLimitMicroUsd: Schema.optionalKey(GeminiMonthlySpendLimitMicroUsd),
+  billingPeriodAnchorDay: Schema.optionalKey(GeminiBillingPeriodAnchorDay),
+  maxConcurrentRequests: Schema.optionalKey(GeminiMaxConcurrentRequests),
+  maxOutputTokens: Schema.optionalKey(GeminiMaxOutputTokens),
+});
+export type GeminiApiBudgetSettingsPatch = typeof GeminiApiBudgetSettingsPatch.Type;
+
 const CloudSpeechCredential = SettingsSecretValue.pipe(
   Schema.withDecodingDefault(Effect.succeed("")),
 );
@@ -2415,6 +2511,9 @@ export const ServerSettings = Schema.Struct({
   openaiApiBudget: OpenAIApiBudgetSettings.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_OPENAI_API_BUDGET_SETTINGS)),
   ),
+  geminiApiBudget: GeminiApiBudgetSettings.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_GEMINI_API_BUDGET_SETTINGS)),
+  ),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
@@ -2430,7 +2529,7 @@ export const providerInstanceConfigEnabledFlag = (config: unknown): boolean | un
 
 // Must match each driver's enabled decoding default.
 const DEFAULT_DISABLED_PROVIDER_DRIVERS: ReadonlySet<ProviderDriverKind> = new Set(
-  ["cursor", "grok", "fx", "kiro", "muse", "pi", "openai", "opencode", "antigravity"].map(
+  ["cursor", "grok", "fx", "kiro", "muse", "pi", "openai", "gemini", "opencode", "antigravity"].map(
     (driver) => ProviderDriverKind.make(driver),
   ),
 );
@@ -2803,6 +2902,7 @@ export const ServerSettingsPatch = Schema.Struct({
   adaptiveExecution: Schema.optionalKey(AdaptiveExecutionSettingsPatch),
   usageSaver: Schema.optionalKey(UsageSaverSettingsPatch),
   openaiApiBudget: Schema.optionalKey(OpenAIApiBudgetSettingsPatch),
+  geminiApiBudget: Schema.optionalKey(GeminiApiBudgetSettingsPatch),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 
@@ -2827,7 +2927,8 @@ export function requiredScopesForServerSettingsPatch(
       key === "usageLimitSources" ||
       key === "textGenerators" ||
       key === "secretProviders" ||
-      key === "openaiApiBudget"
+      key === "openaiApiBudget" ||
+      key === "geminiApiBudget"
     ) {
       changesProviders = true;
     } else {

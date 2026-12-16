@@ -32,6 +32,7 @@ import {
 import { BUILT_IN_DRIVERS, type BuiltInDriversEnv } from "./builtInDrivers.ts";
 import * as OpenAIHistoryLive from "./OpenAIHistoryLive.ts";
 import * as OpenAIProviderHostLive from "./OpenAIProviderHostLive.ts";
+import * as GeminiAccountingLive from "../usage/GeminiAccounting.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
@@ -216,6 +217,9 @@ export const layer: Layer.Layer<
     const openAIProviderHost = Option.getOrUndefined(
       yield* Effect.serviceOption(OpenAIProviderHost),
     );
+    const geminiAccounting = Option.getOrUndefined(
+      yield* Effect.serviceOption(GeminiAccountingLive.GeminiAccounting),
+    );
     // Never boot a secondary OpenAIAccounting instance inside hydration; fail closed if absent.
     const layerOpenAIServices = Layer.mergeAll(
       openAIAccounting ? Layer.succeed(OpenAIAccounting, openAIAccounting) : Layer.empty,
@@ -228,6 +232,9 @@ export const layer: Layer.Layer<
         : OpenAIProviderHostLive.layer.pipe(
             Layer.provide(Layer.mergeAll(ProjectionStore.layer, ProjectStore.layer)),
           ),
+      geminiAccounting
+        ? Layer.succeed(GeminiAccountingLive.GeminiAccounting, geminiAccounting)
+        : GeminiAccountingLive.layerLive,
     );
 
     // Instances of drivers the policy leaves out stay listed, as unavailable, so their threads

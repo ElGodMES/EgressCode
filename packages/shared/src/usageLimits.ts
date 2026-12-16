@@ -271,10 +271,15 @@ export function createUsageLimitCircuitBreaker(): UsageLimitCircuitBreaker {
 }
 
 /**
- * Native OpenAI API instances bill per-token to a user-managed API account, so automatic routing
- * must never silently switch into, out of, or between native OpenAI accounts.
+ * Native pay-per-use API providers (OpenAI API and Gemini API) bill per-token to a user-managed
+ * account or Google Cloud project, so automatic routing must never silently switch into, out of,
+ * or between their instances.
  */
 export const EXPLICIT_BILLING_PROVIDER_DRIVER = "openai" as const;
+export const EXPLICIT_BILLING_PROVIDER_DRIVERS = ["openai", "gemini"] as const;
+const EXPLICIT_BILLING_PROVIDER_DRIVER_SET: ReadonlySet<string> = new Set(
+  EXPLICIT_BILLING_PROVIDER_DRIVERS,
+);
 
 /** Placeholder instance when a billed target requires a local explicit account/model choice. */
 export const EXPLICIT_BILLING_ACCOUNT_REQUIRED_INSTANCE_ID = ProviderInstanceId.make(
@@ -368,7 +373,7 @@ function collectDriversFromRecord(
 export function isExplicitBillingProviderDriver(
   driver: ProviderDriverKind | string | null | undefined,
 ): boolean {
-  return driver === EXPLICIT_BILLING_PROVIDER_DRIVER;
+  return typeof driver === "string" && EXPLICIT_BILLING_PROVIDER_DRIVER_SET.has(driver);
 }
 
 const KNOWN_DEFAULT_PROVIDER_DRIVERS: ReadonlySet<string> = new Set([

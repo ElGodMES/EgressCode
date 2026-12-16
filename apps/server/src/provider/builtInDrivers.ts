@@ -7,6 +7,7 @@ import { ClaudeDriver, type ClaudeDriverEnv } from "./Drivers/ClaudeDriver.ts";
 import { CodexDriver, type CodexDriverEnv } from "./Drivers/CodexDriver.ts";
 import { CursorDriver, type CursorDriverEnv } from "@egresscode/provider-cursor/server";
 import { FxDriver, type FxDriverEnv } from "@egresscode/provider-fx/server";
+import { GeminiDriver, type GeminiDriverEnv } from "./Drivers/GeminiDriver.ts";
 import { GrokDriver, type GrokDriverEnv } from "@egresscode/provider-grok/server";
 import { OpenAIDriver, type OpenAIDriverEnv } from "@egresscode/provider-openai/server";
 import { OpenCodeDriver, type OpenCodeDriverEnv } from "@egresscode/provider-opencode/server";
@@ -25,6 +26,7 @@ export type BuiltInDriversEnv =
   | CodexDriverEnv
   | CursorDriverEnv
   | FxDriverEnv
+  | GeminiDriverEnv
   | GrokDriverEnv
   | KiroDriverEnv
   | OpenAIDriverEnv
@@ -39,6 +41,7 @@ export const BUILT_IN_DRIVERS: ReadonlyArray<AnyProviderDriver<BuiltInDriversEnv
   GrokDriver,
   FxDriver,
   OpenAIDriver,
+  GeminiDriver,
   OpenCodeDriver,
   AntigravityDriver,
   KiroDriver,

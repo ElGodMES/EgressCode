@@ -114,6 +114,7 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string> = new Map([
   ["API key", msg("API key")],
   ["GCP project", msg("GCP project")],
   ["GCP location", msg("GCP location")],
+  ["Google Cloud project ID", msg("Google Cloud project ID")],
   ["ACP source", msg("ACP source")],
   ["Registry agent ID", msg("Registry agent ID")],
   ["Executable override", msg("Executable override")],
@@ -176,6 +177,12 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string> = new Map([
   [
     "Region for Gemini Enterprise or Agent Platform.",
     msg("Region for Gemini Enterprise or Agent Platform."),
+  ],
+  [
+    "Required Google Cloud project ID billed through global Vertex AI using server-side Application Default Credentials.",
+    msg(
+      "Required Google Cloud project ID billed through global Vertex AI using server-side Application Default Credentials.",
+    ),
   ],
   [
     "Custom ACP executable. Leave empty to select automatically.",

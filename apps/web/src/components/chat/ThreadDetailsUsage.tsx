@@ -31,6 +31,7 @@ import {
   computeOpenAIBudgetSummary,
   formatMicroUsd,
   formatOpenAIBudgetResetUtc,
+  geminiBudgetNotices,
   openAIBudgetNotices,
 } from "@egresscode/client-runtime/openai-provider";
 import { formatDuration as formatTurnDuration } from "@egresscode/shared/orchestrationTimingCopy";
@@ -127,6 +128,8 @@ export function ThreadDetailsUsage({
       : null;
 
   const localBudget = limits.localBudget ? computeOpenAIBudgetSummary(limits.localBudget) : null;
+  const localBudgetDriver = selectedProvider?.driver ?? reportAccount?.driver ?? null;
+  const isGeminiLocalBudget = localBudgetDriver === "gemini";
   const localBudgetLeftPercent =
     localBudget !== null &&
     !localBudget.blockedByZeroCap &&
@@ -159,7 +162,9 @@ export function ThreadDetailsUsage({
             }
             ariaValue={
               localBudget.blockedByZeroCap
-                ? gt("$0 monthly cap blocks OpenAI API generation")
+                ? isGeminiLocalBudget
+                  ? gt("$0 monthly cap blocks Gemini API generation")
+                  : gt("$0 monthly cap blocks OpenAI API generation")
                 : gt("{remaining} remaining of {limit} local budget", {
                     remaining: formatMicroUsd(localBudget.remainingMicroUsd, locale),
                     limit: formatMicroUsd(localBudget.monthlySpendLimitMicroUsd, locale),
@@ -169,7 +174,9 @@ export function ThreadDetailsUsage({
               <>
                 <span className="text-foreground">
                   {localBudget.blockedByZeroCap
-                    ? gt("$0 monthly cap blocks OpenAI API generation")
+                    ? isGeminiLocalBudget
+                      ? gt("$0 monthly cap blocks Gemini API generation")
+                      : gt("$0 monthly cap blocks OpenAI API generation")
                     : gt("Local API budget: {committed} / {limit}", {
                         committed: formatMicroUsd(localBudget.totalCommittedMicroUsd, locale),
                         limit: formatMicroUsd(localBudget.monthlySpendLimitMicroUsd, locale),
@@ -190,7 +197,9 @@ export function ThreadDetailsUsage({
                   })}
                 </span>
                 <span className="text-muted-foreground">
-                  {gt("Local estimate shared across OpenAI API accounts on this server.")}
+                  {isGeminiLocalBudget
+                    ? gt("Local USD estimate shared across Gemini API accounts on this server.")
+                    : gt("Local estimate shared across OpenAI API accounts on this server.")}
                 </span>
               </>
             }
@@ -198,7 +207,10 @@ export function ThreadDetailsUsage({
           />
         ) : null}
         {limits.localBudget &&
-          openAIBudgetNotices(limits.localBudget, locale, m).map((message) => (
+          (isGeminiLocalBudget
+            ? geminiBudgetNotices(limits.localBudget, m)
+            : openAIBudgetNotices(limits.localBudget, locale, m)
+          ).map((message) => (
             <span
               key={message}
               role="status"

@@ -70,6 +70,7 @@ import { RedactedSensitiveText } from "./RedactedSensitiveText";
 import { SettingResetButton, SettingsRow, SettingsSection } from "./settingsLayout";
 import { AcpSessionManagementSection } from "./AcpSessionManagementSection";
 import { FoldedSettingsSection } from "./FoldedSettingsSection";
+import { GeminiProviderSettings } from "./GeminiProviderSettings";
 import { OpenAIProviderSettings } from "./OpenAIProviderSettings";
 import { readCodexSetupMode } from "./CodexSetupSection.logic";
 import {
@@ -734,6 +735,7 @@ interface ProviderInstanceCardProps {
   readonly isUpdating?: boolean | undefined;
   readonly onAcceptUrlAuth?: ((action: AcpRegistryUrlAuthAction) => void) | undefined;
   readonly environmentId?: EnvironmentId | undefined;
+  readonly environmentLabel?: string | undefined;
   readonly secretSources?: ReadonlyArray<SecretSource>;
   readonly projectOverride?: ProjectOverrideControl | undefined;
   readonly acpProjects?:
@@ -805,6 +807,7 @@ export function ProviderInstanceCard({
   isUpdating = false,
   onAcceptUrlAuth,
   environmentId,
+  environmentLabel,
   acpProjects = EMPTY_ACP_PROJECTS,
   secretSources = NO_SECRET_SOURCES,
   projectOverride,
@@ -1517,7 +1520,23 @@ export function ProviderInstanceCard({
         </SettingsSection>
       ) : null}
 
-      {instance.driver !== "openai" ? (
+      {instance.driver === "openai" ? (
+        environmentId !== undefined ? (
+          <OpenAIProviderSettings
+            environmentId={environmentId}
+            {...(environmentLabel !== undefined ? { environmentLabel } : {})}
+            readOnly={readOnly}
+          />
+        ) : null
+      ) : instance.driver === "gemini" ? (
+        environmentId !== undefined ? (
+          <GeminiProviderSettings
+            environmentId={environmentId}
+            {...(environmentLabel !== undefined ? { environmentLabel } : {})}
+            readOnly={readOnly}
+          />
+        ) : null
+      ) : (
         <SettingsSection
           title={gt("Environment")}
           inert={readOnly || instanceLocks?.wholeEnvironment}
@@ -1542,9 +1561,7 @@ export function ProviderInstanceCard({
             />
           </div>
         </SettingsSection>
-      ) : environmentId !== undefined ? (
-        <OpenAIProviderSettings environmentId={environmentId} readOnly={readOnly} />
-      ) : null}
+      )}
       {environmentId !== undefined && liveProvider?.driver === "acpRegistry" ? (
         <AcpSessionManagementSection
           environmentId={environmentId}

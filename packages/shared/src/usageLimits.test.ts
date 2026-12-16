@@ -33,6 +33,7 @@ import {
   collectLimitPools,
   elapsedShare,
   exhaustedUsageWindow,
+  isExplicitBillingProviderDriver,
   isUsageLimitAlternateEligible,
   parseUsageLimitResetAtMs,
   paceOf,
@@ -10734,5 +10735,194 @@ describe("shared OpenAI billing-target policy", () => {
         billingSourcesForEnvironment: (id) => (id === envA ? codexSources : conflictingSources),
       }),
     ).toBe(false);
+  });
+
+  it("enforces explicit billing selection for standalone Gemini API alongside OpenAI and Antigravity", () => {
+    const geminiDefaultId = ProviderInstanceId.make("gemini");
+    const geminiProdId = ProviderInstanceId.make("gemini-prod");
+    const geminiStagingId = ProviderInstanceId.make("gemini-staging");
+    const openAiId = ProviderInstanceId.make("openai");
+    const antigravityId = ProviderInstanceId.make("antigravity");
+    const codexId = ProviderInstanceId.make("codex");
+    const geminiDriver = ProviderDriverKind.make("gemini");
+    const openAiDriver = ProviderDriverKind.make("openai");
+    const antigravityDriver = ProviderDriverKind.make("antigravity");
+    const codexDriver = ProviderDriverKind.make("codex");
+    const envA = EnvironmentId.make("env-a");
+    const envB = EnvironmentId.make("env-b");
+
+    const sources = {
+      providers: [
+        provider({ instanceId: geminiDefaultId, driver: geminiDriver }),
+        provider({ instanceId: geminiProdId, driver: geminiDriver }),
+        provider({ instanceId: geminiStagingId, driver: geminiDriver }),
+        provider({ instanceId: openAiId, driver: openAiDriver }),
+        provider({ instanceId: antigravityId, driver: antigravityDriver }),
+        provider({ instanceId: codexId, driver: codexDriver }),
+      ],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: {
+          [geminiDefaultId]: { driver: geminiDriver, enabled: true, config: {} },
+          [geminiProdId]: { driver: geminiDriver, enabled: true, config: {} },
+          [geminiStagingId]: { driver: geminiDriver, enabled: true, config: {} },
+          [openAiId]: { driver: openAiDriver, enabled: true, config: {} },
+          [antigravityId]: { driver: antigravityDriver, enabled: true, config: {} },
+          [codexId]: { driver: codexDriver, enabled: true, config: {} },
+        },
+      },
+    };
+
+    expect(isExplicitBillingProviderDriver("gemini")).toBe(true);
+    expect(isExplicitBillingProviderDriver("openai")).toBe(true);
+    expect(isExplicitBillingProviderDriver("antigravity")).toBe(false);
+
+    expect(resolveProviderBillingDriver(geminiDefaultId)).toBe("gemini");
+    expect(resolveProviderBillingDriver(geminiProdId, sources)).toBe("gemini");
+    expect(requiresExplicitBillingSelection(geminiDefaultId)).toBe(true);
+    expect(requiresExplicitBillingSelection(geminiProdId, sources)).toBe(true);
+    expect(canAutomaticallySelectProvider(geminiDefaultId)).toBe(false);
+    expect(canAutomaticallySelectProvider(geminiProdId, sources)).toBe(false);
+    expect(canAutomaticallySelectProvider(antigravityId, sources)).toBe(true);
+
+    // No automatic substitution into, out of, or between Gemini and OpenAI instances.
+    expect(canAutomaticallySubstituteProvider(codexId, geminiDefaultId, sources)).toBe(false);
+    expect(canAutomaticallySubstituteProvider(codexId, geminiProdId, sources)).toBe(false);
+    expect(canAutomaticallySubstituteProvider(geminiProdId, codexId, sources)).toBe(false);
+    expect(canAutomaticallySubstituteProvider(geminiProdId, geminiStagingId, sources)).toBe(false);
+    expect(canAutomaticallySubstituteProvider(geminiProdId, openAiId, sources)).toBe(false);
+    expect(canAutomaticallySubstituteProvider(openAiId, geminiProdId, sources)).toBe(false);
+    expect(canAutomaticallySubstituteProvider(antigravityId, geminiProdId, sources)).toBe(false);
+    expect(canAutomaticallySubstituteProvider(codexId, antigravityId, sources)).toBe(true);
+
+    // Cross-environment carry is blocked for Gemini while same-environment reuse is allowed.
+    const geminiSelection = { instanceId: geminiProdId, model: "gemini-3.5-flash" };
+    expect(
+      canCarryProviderSelectionToEnvironment({
+        selection: geminiSelection,
+        sourceEnvironmentId: envA,
+        destinationEnvironmentId: envA,
+        billingSourcesForEnvironment: () => sources,
+      }),
+    ).toBe(true);
+    expect(
+      canCarryProviderSelectionToEnvironment({
+        selection: geminiSelection,
+        sourceEnvironmentId: envA,
+        destinationEnvironmentId: envB,
+        billingSourcesForEnvironment: () => sources,
+      }),
+    ).toBe(false);
+
+    // Usage-limit fallback and alternates never auto-switch into or out of Gemini.
+    const now = Date.parse("2026-06-01T12:00:00Z");
+    const exhaustedCodex = provider({
+      instanceId: codexId,
+      driver: codexDriver,
+      models: [
+        { slug: "gpt-5.4", name: "GPT-5.4", isCustom: false, isDefault: true, capabilities: null },
+      ],
+      usageLimits: {
+        checkedAt: "2026-06-01T12:00:00Z",
+        windows: [
+          {
+            id: "primary",
+            kind: "session",
+            label: "Session",
+            usedPercent: 100,
+            resetsAt: "2026-06-01T15:00:00Z",
+          },
+        ],
+      },
+    });
+    const readyGemini = provider({
+      instanceId: geminiProdId,
+      driver: geminiDriver,
+      models: [
+        {
+          slug: "gemini-3.5-flash",
+          name: "Gemini 3.5 Flash",
+          isCustom: false,
+          isDefault: true,
+          capabilities: null,
+        },
+      ],
+    });
+    const exhaustedGemini = provider({
+      instanceId: geminiProdId,
+      driver: geminiDriver,
+      models: [
+        {
+          slug: "gemini-3.5-flash",
+          name: "Gemini 3.5 Flash",
+          isCustom: false,
+          isDefault: true,
+          capabilities: null,
+        },
+      ],
+      usageLimits: {
+        checkedAt: "2026-06-01T12:00:00Z",
+        windows: [
+          {
+            id: "gemini-local-monthly-spend",
+            kind: "monthly",
+            label: "Local monthly cap",
+            usedPercent: 100,
+            resetsAt: "2026-07-01T00:00:00Z",
+          },
+        ],
+      },
+    });
+    const readyAntigravity = provider({
+      instanceId: antigravityId,
+      driver: antigravityDriver,
+      models: [
+        {
+          slug: "gemini-3.5-pro",
+          name: "Gemini 3.5 Pro",
+          isCustom: false,
+          isDefault: true,
+          capabilities: null,
+        },
+      ],
+    });
+
+    const codexToGemini = resolveNewThreadModelSelection({
+      defaultSelection: { instanceId: codexId, model: "gpt-5.4" },
+      fallbackSelection: geminiSelection,
+      providers: [exhaustedCodex, readyGemini],
+      now,
+      settings: sources.settings,
+    });
+    expect(codexToGemini.selection).toEqual({ instanceId: codexId, model: "gpt-5.4" });
+    expect(codexToGemini.fallback).toBeNull();
+
+    const geminiToAntigravity = resolveNewThreadModelSelection({
+      defaultSelection: geminiSelection,
+      fallbackSelection: { instanceId: antigravityId, model: "gemini-3.5-pro" },
+      providers: [exhaustedGemini, readyAntigravity],
+      now,
+      settings: sources.settings,
+    });
+    expect(geminiToAntigravity.selection).toEqual(geminiSelection);
+    expect(geminiToAntigravity.fallback).toBeNull();
+
+    const alternatesFromGemini = usageLimitAlternateSelections({
+      limitedSelection: geminiSelection,
+      fallbackSelection: { instanceId: antigravityId, model: "gemini-3.5-pro" },
+      providers: [exhaustedGemini, readyAntigravity],
+      now,
+      settings: sources.settings,
+    });
+    expect(alternatesFromGemini).toEqual([]);
+
+    const alternatesFromCodex = usageLimitAlternateSelections({
+      limitedSelection: { instanceId: codexId, model: "gpt-5.4" },
+      fallbackSelection: geminiSelection,
+      providers: [exhaustedCodex, readyGemini, readyAntigravity],
+      now,
+      settings: sources.settings,
+    });
+    expect(alternatesFromCodex.map((entry) => entry.selection.instanceId)).toEqual([antigravityId]);
   });
 });

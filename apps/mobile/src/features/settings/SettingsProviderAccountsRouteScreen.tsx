@@ -6,6 +6,7 @@ import {
   classifyOpenAIProviderStatus,
   extractOpenAIConnectionTarget,
   formatOpenAITargetScope,
+  GEMINI_DRIVER_KIND,
   openAIActiveConnectionKey,
   openAIAuthErrorMessage,
   openAIProviderStatusMessage,
@@ -49,6 +50,7 @@ import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
 import { AddClaudeAccount, ClaudeAccount } from "./ClaudeAccounts";
 import { CLAUDE_DRIVER } from "./claude-accounts";
+import { AddGeminiAccount, GeminiAccount, GeminiProviderSettings } from "./GeminiProviderSettings";
 import { OpenAIProviderSettings } from "./OpenAIProviderSettings";
 import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-environment-filter";
 
@@ -116,7 +118,13 @@ function EnvironmentProviders({
     environment.serverConfig.managedPolicy,
     CLAUDE_DRIVER,
   );
+  const geminiAccounts = providers.filter((provider) => provider.driver === "gemini");
+  const canAddGemini = isManagedDriverAllowed(
+    environment.serverConfig.managedPolicy,
+    GEMINI_DRIVER_KIND,
+  );
   const hasOpenAIProvider = providers.some((provider) => provider.driver === "openai");
+  const hasGeminiProvider = geminiAccounts.length > 0;
   return (
     <>
       {accounts.map((provider, index) => (
@@ -127,7 +135,7 @@ function EnvironmentProviders({
           divider={index > 0}
         />
       ))}
-      {accounts.length === 0 ? (
+      {accounts.length === 0 && geminiAccounts.length === 0 ? (
         <Text className="p-4 text-foreground-muted">
           <T>Configure a provider with in-app sign-in in web or desktop Settings.</T>
         </Text>
@@ -135,6 +143,18 @@ function EnvironmentProviders({
       {hasOpenAIProvider ? (
         <OpenAIProviderSettings environment={environment} providers={providers} />
       ) : null}
+      {geminiAccounts.map((provider, index) => (
+        <GeminiAccount
+          key={provider.instanceId}
+          environment={environment}
+          provider={provider}
+          divider={index > 0 || accounts.length > 0 || hasOpenAIProvider}
+        />
+      ))}
+      {hasGeminiProvider ? (
+        <GeminiProviderSettings environment={environment} providers={providers} />
+      ) : null}
+      {canAddGemini ? <AddGeminiAccount environment={environment} /> : null}
       {claudeAccounts.map((provider) => (
         <ClaudeAccount key={provider.instanceId} environment={environment} provider={provider} />
       ))}

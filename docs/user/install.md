@@ -142,6 +142,8 @@ computer.
 | Cursor      | Install [Cursor CLI](https://cursor.com/cli), then run `agent login`.                                                                                     |
 | Grok Build  | Install [Grok Build CLI](https://x.ai/cli), then run `grok login`.                                                                                        |
 | Kiro        | Install [Kiro CLI](https://kiro.dev/docs/cli/), then run `kiro-cli login`.                                                                                |
+| OpenAI API  | Opt-in direct API provider in Settings → Providers; see [OpenAI API](./providers-openai.md).                                                              |
+| Gemini API  | Opt-in direct Vertex AI provider using server ADC; see [Gemini API](./providers-gemini.md).                                                               |
 | OpenCode    | Install [OpenCode](https://opencode.ai), then run `opencode auth login`.                                                                                  |
 | Antigravity | Install and sign in with Google from Egress Code's provider settings.                                                                                     |
 | Pi          | Install [Pi](./providers-pi.md#set-up-pi) with Node.js 22.19 or newer, then run `pi` and `/login`.                                                        |
@@ -188,7 +190,8 @@ base URL. Mark secret values as sensitive; after saving, Egress Code does not di
 their original values.
 
 For provider-specific setup and accounts, see [Codex](./providers-codex.md),
-[Claude](./providers-claude.md), [OpenCode](./providers-opencode.md),
+[Claude](./providers-claude.md), [OpenAI API](./providers-openai.md),
+[Gemini API](./providers-gemini.md), [OpenCode](./providers-opencode.md),
 [Antigravity](./providers-antigravity.md), [Kiro](./providers-kiro.md),
 [Pi](./providers-pi.md), [Muse Code](./providers-muse.md), [fx](./providers-fx.md), and [ACP Registry](./providers-acp.md).
 

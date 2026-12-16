@@ -203,6 +203,7 @@ export function AddProviderInstanceDialog({
   const [showMoreProviders, setShowMoreProviders] = useState(initialShowMoreProviders);
   const [configByDriver, setConfigByDriver] = useState<Record<string, Record<string, unknown>>>({});
   const [openAIEnabled, setOpenAIEnabled] = useState(false);
+  const [geminiEnabled, setGeminiEnabled] = useState(false);
   const [hasAttemptedSubmit, setHasAttemptedSubmit] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [createdInstanceId, setCreatedInstanceId] = useState<ProviderInstanceId | null>(null);
@@ -400,13 +401,15 @@ export function AddProviderInstanceDialog({
         ? { ...configByDriver[driver], setupMode: "existing" }
         : driver === "openai"
           ? { ...configByDriver[driver], enabled: openAIEnabled }
-          : (configByDriver[driver] ?? {});
+          : driver === "gemini"
+            ? { ...configByDriver[driver], enabled: geminiEnabled }
+            : (configByDriver[driver] ?? {});
     const hasConfig = Object.keys(config).length > 0;
     const normalizedAccentColor = normalizeProviderAccentColor(accentColor);
 
     const nextInstance: ProviderInstanceConfig = {
       driver,
-      enabled: driver === "openai" ? openAIEnabled : true,
+      enabled: driver === "openai" ? openAIEnabled : driver === "gemini" ? geminiEnabled : true,
       ...(label.trim().length > 0 ? { displayName: label.trim() } : {}),
       ...(normalizedAccentColor ? { accentColor: normalizedAccentColor } : {}),
       ...(hasConfig ? { config } : {}),
@@ -764,6 +767,29 @@ export function AddProviderInstanceDialog({
                           checked={openAIEnabled}
                           onCheckedChange={(checked) => setOpenAIEnabled(Boolean(checked))}
                           aria-label={gt("Enable OpenAI API")}
+                        />
+                      }
+                    />
+                  ) : driver === "gemini" ? (
+                    <SettingsRow
+                      title={
+                        <label htmlFor="add-provider-gemini-enabled">
+                          <T>Enable Gemini API</T>
+                        </label>
+                      }
+                      description={
+                        <T>
+                          Direct Gemini API requests bill your Google Cloud project via global
+                          Vertex AI using server ADC, separate from Antigravity and OpenAI API. Set
+                          a project ID and raise the $0 USD limit next.
+                        </T>
+                      }
+                      control={
+                        <Switch
+                          id="add-provider-gemini-enabled"
+                          checked={geminiEnabled}
+                          onCheckedChange={(checked) => setGeminiEnabled(Boolean(checked))}
+                          aria-label={gt("Enable Gemini API")}
                         />
                       }
                     />

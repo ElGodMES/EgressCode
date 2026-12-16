@@ -62,4 +62,8 @@ mode (**Supervised**, **Auto-accept edits**, **Auto** falling back to asking whe
 is unavailable, and **Full access**), and enforces the server's local OpenAI API budget before each
 request. See [OpenAI API](./providers-openai.md).
 
+Direct **Gemini API** executes Egress Code's workspace tools under the thread's chosen permission
+mode in text-only first-party scope and enforces the server's independent local Gemini API USD
+budget before each request. See [Gemini API](./providers-gemini.md).
+
 See the [provider guides](./install.md#providers) for setup and provider-specific limits.

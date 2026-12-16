@@ -335,6 +335,63 @@ it("shows OpenAI local API budget status and tooltip details in ThreadDetailsUsa
     .toBeVisible();
 });
 
+it("shows Gemini API copy for a Gemini thread with a $0 local budget cap", async () => {
+  const { ThreadDetailsUsage } = await import("./ThreadDetailsUsage");
+  const { ProviderDriverKind, ProviderInstanceId } = await import("@egresscode/contracts");
+  const geminiId = ProviderInstanceId.make("gemini_main");
+  await using screen = await render(
+    <ThreadDetailsUsage
+      providerInstanceId={geminiId}
+      sources={[]}
+      providers={[
+        {
+          instanceId: geminiId,
+          driver: ProviderDriverKind.make("gemini"),
+          displayName: "Gemini API",
+          enabled: true,
+          installed: true,
+          version: null,
+          status: "ready",
+          auth: { status: "authenticated", canLogout: false },
+          checkedAt: "2026-12-15T12:00:00.000Z",
+          models: [],
+          slashCommands: [],
+          skills: [],
+          usageLimits: {
+            checkedAt: "2026-12-15T12:00:00.000Z",
+            windows: [],
+            localBudget: {
+              scope: "application",
+              periodStartAt: "2026-12-01T00:00:00.000Z",
+              periodEndAt: "2027-01-01T00:00:00.000Z",
+              anchorDay: 1,
+              monthlySpendLimitMicroUsd: 0,
+              settledSpendMicroUsd: 0,
+              activeReservedMicroUsd: 0,
+              unresolvedHoldMicroUsd: 0,
+              totalCommittedMicroUsd: 0,
+              remainingMicroUsd: 0,
+              activeConcurrentRequests: 0,
+              maxConcurrentRequests: 1,
+              maxOutputTokens: 4_096,
+              unresolvedRequestCount: 0,
+              blockedByZeroCap: true,
+              isLocalEstimateOnly: true,
+            },
+          },
+        },
+      ]}
+    />,
+  );
+
+  const row = screen.getByLabelText(/API budget: \$0 monthly cap blocks Gemini API generation/);
+  await expect.element(row).toBeVisible();
+  await act(() => row.element().focus());
+  await expect
+    .element(page.getByText("Local USD estimate shared across Gemini API accounts on this server."))
+    .toBeVisible();
+});
+
 it("keeps known turn timing when token counts are missing", async () => {
   using fixture = setup({
     workspaceRoot: "/work/plain",

@@ -297,18 +297,38 @@ export function describeUnavailableModelSelection(
         settings: config.settings,
       })
     : null;
+  if (isExplicitBillingAccountRequiredInstanceId(selection.instanceId)) {
+    const model = selection.model.trim().toLowerCase();
+    const explicitLabel = model.startsWith("gemini")
+      ? "Gemini API"
+      : model === "select-model" || model.length === 0
+        ? null
+        : "OpenAI";
+    if (explicitLabel === null) {
+      return {
+        title: m(msg("Choose an account and model")),
+        detail: m(msg("Pick an explicit account and model before sending.")),
+      };
+    }
+    return {
+      title: m(msg("{provider} model unavailable", { provider: explicitLabel })),
+      detail: m(
+        msg("Set up {provider} on web or desktop, or choose another model.", {
+          provider: explicitLabel,
+        }),
+      ),
+    };
+  }
   const providerLabel =
     driver === "antigravity"
       ? "Antigravity"
-      : isExplicitBillingAccountRequiredInstanceId(selection.instanceId)
-        ? "OpenAI"
-        : providerDisplayLabel({
-            driver: driver ?? billingDriver ?? selection.instanceId,
-            displayName:
-              provider?.displayName ??
-              config?.settings?.providerInstances?.[selection.instanceId]?.displayName,
-            instanceId: selection.instanceId,
-          });
+      : providerDisplayLabel({
+          driver: driver ?? billingDriver ?? selection.instanceId,
+          displayName:
+            provider?.displayName ??
+            config?.settings?.providerInstances?.[selection.instanceId]?.displayName,
+          instanceId: selection.instanceId,
+        });
   return {
     title: m(msg("{provider} model unavailable", { provider: providerLabel })),
     detail: m(
@@ -548,17 +568,31 @@ export function buildModelOptions(
       const model = provider?.models.find(
         (candidate) => candidate.slug === fallbackModelSelection.model,
       );
+      const explicitPlaceholder = isExplicitBillingAccountRequiredInstanceId(
+        fallbackModelSelection.instanceId,
+      );
+      const explicitGemini =
+        explicitPlaceholder &&
+        fallbackModelSelection.model.trim().toLowerCase().startsWith("gemini");
       const providerDriver =
         provider?.driver ??
         instanceConfig?.driver ??
-        (isExplicitBillingAccountRequiredInstanceId(fallbackModelSelection.instanceId)
-          ? "openai"
-          : fallbackModelSelection.instanceId);
-      const providerLabel = providerDisplayLabel({
-        driver: providerDriver,
-        displayName: provider?.displayName ?? instanceConfig?.displayName,
-        instanceId: fallbackModelSelection.instanceId,
-      });
+        (explicitGemini
+          ? "gemini"
+          : explicitPlaceholder && fallbackModelSelection.model !== "select-model"
+            ? "openai"
+            : fallbackModelSelection.instanceId);
+      const providerLabel = explicitPlaceholder
+        ? explicitGemini
+          ? "Gemini API"
+          : fallbackModelSelection.model === "select-model"
+            ? m(msg("Account required"))
+            : "OpenAI API"
+        : providerDisplayLabel({
+            driver: providerDriver,
+            displayName: provider?.displayName ?? instanceConfig?.displayName,
+            instanceId: fallbackModelSelection.instanceId,
+          });
       const shortName = model
         ? resolveModelShortName(model, isProviderDriverKind(providerDriver) ? providerDriver : null)
         : undefined;

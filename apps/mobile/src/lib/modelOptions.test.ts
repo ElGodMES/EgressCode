@@ -9,6 +9,7 @@ import {
   type ServerConfig,
   type ServerSettings,
 } from "@egresscode/contracts";
+import { createExplicitBillingAccountRequiredSelection } from "@egresscode/shared/usageLimits";
 
 import {
   buildModelOptions,
@@ -1009,6 +1010,20 @@ describe("synchronized mobile model visibility", () => {
         title: "Provider not allowed",
         detail: "Example Corp's policy does not allow the Claude provider. Choose another model.",
       });
+    });
+
+    it("labels explicit-billing Gemini placeholder selections as Gemini API instead of OpenAI", () => {
+      const geminiPlaceholder = createExplicitBillingAccountRequiredSelection("gemini-3.5-flash");
+      expect(describeUnavailableModelSelection(config, geminiPlaceholder, null)).toEqual({
+        title: "Gemini API model unavailable",
+        detail: "Set up Gemini API on web or desktop, or choose another model.",
+      });
+      const built = buildModelOptions(config, geminiPlaceholder, undefined, null).find(
+        (option) => option.providerKey === geminiPlaceholder.instanceId,
+      );
+      expect(built?.providerDriver).toBe("gemini");
+      expect(built?.providerLabel).toBe("Gemini API");
+      expect(built?.isUnavailable).toBe(true);
     });
   });
 });

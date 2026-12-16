@@ -665,7 +665,13 @@ export function getExplicitBillingModelBlockReason(input: {
     return resolve(msg("This provider is not available on this environment."));
   }
   if (entry.snapshot.auth.status === "unauthenticated") {
-    return resolve(msg("Open provider setup to sign in."));
+    return entry.driverKind === "gemini"
+      ? resolve(
+          msg(
+            "Open Gemini API settings to set a Google Cloud project and verify server credentials.",
+          ),
+        )
+      : resolve(msg("Open provider setup to sign in."));
   }
   const slug = input.model.trim();
   if (slug.length === 0) {
@@ -803,7 +809,13 @@ export function getAntigravitySendBlockReason(
       return resolve(msg("This provider is not available on this environment."));
     }
     if (provider.auth.status === "unauthenticated") {
-      return resolve(msg("Open provider setup to sign in."));
+      return provider.driver === "gemini"
+        ? resolve(
+            msg(
+              "Open Gemini API settings to set a Google Cloud project and verify server credentials.",
+            ),
+          )
+        : resolve(msg("Open provider setup to sign in."));
     }
     const slug = model.trim();
     if (slug.length === 0) return resolve(msg("Choose a model"));

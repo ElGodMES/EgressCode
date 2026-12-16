@@ -30,12 +30,14 @@ combined total. The provider's other-token count is listed separately from the i
 totals, which already include local delegated subagents' recorded input and output. Cost appears
 separately when the reported costs are in one currency.
 
-For direct **OpenAI API** threads, **Thread details** also shows the server's local monthly API
-budget (settled estimate, active reservations, unresolved holds, remaining amount, concurrency, and
-UTC reset). When configured, it includes the shared budget and a promotional grant estimate.
-The estimate starts from a confirmed balance and can differ from OpenAI billing.
-See [OpenAI API](./providers-openai.md#local-spend-limit-reservations-and-holds) and OpenAI's
-[ChatGPT API credits guide](https://developers.openai.com/api/docs/guides/chatgpt-api-credits).
+For direct **OpenAI API** and **Gemini API** threads, **Thread details** also shows that provider's
+independent server-wide local monthly USD budget (settled estimate, active reservations, unresolved
+holds, remaining amount, concurrency, and UTC reset). For OpenAI API, when configured, it also
+includes the shared budget and a promotional grant estimate. Local budgets are estimates only and
+can differ from provider invoices or Google Cloud billing currency.
+See [OpenAI API](./providers-openai.md#local-spend-limit-reservations-and-holds), OpenAI's
+[ChatGPT API credits guide](https://developers.openai.com/api/docs/guides/chatgpt-api-credits), and
+[Gemini API](./providers-gemini.md#independent-local-usd-budget-reservations-and-holds).
 
 ## Understand your usage
 

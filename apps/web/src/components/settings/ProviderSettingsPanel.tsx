@@ -103,6 +103,7 @@ import { TextGeneratorsSettings } from "./TextGeneratorsSettings";
 import { UsageProviderSettings } from "./UsageProviderSettings";
 import { ProviderSetupSection, readAntigravityAuthMethod } from "./ProviderSetupSection";
 import { ProviderAuthenticationSection } from "./ProviderAuthenticationSection";
+import { GeminiSetupSection } from "./GeminiSetupSection";
 import { CodexSetupSection, CodexManagedRuntimeFields } from "./CodexSetupSection";
 import { readCodexSetupMode } from "./CodexSetupSection.logic";
 import { providerClients } from "./providerDriverMeta";
@@ -1412,6 +1413,7 @@ function ProviderInstanceRow({
   return (
     <ProviderInstanceCard
       environmentId={environmentId}
+      environmentLabel={environmentLabel}
       secretSources={secretSources}
       acpProjects={acpProjects}
       projectOverride={projectOverride}
@@ -1469,6 +1471,33 @@ function ProviderInstanceRow({
                   setupMode,
                 },
               })
+            }
+          />
+        ) : mode === "editor" && driver === "gemini" && liveProvider ? (
+          <GeminiSetupSection
+            key={`${environmentId}:${instanceId}`}
+            environmentId={environmentId}
+            environmentLabel={environmentLabel}
+            instanceId={instanceId}
+            provider={liveProvider}
+            readOnly={readOnly}
+            onClearProjectId={
+              readOnly
+                ? undefined
+                : () => {
+                    const currentConfig =
+                      instance.config !== null &&
+                      typeof instance.config === "object" &&
+                      !Array.isArray(instance.config)
+                        ? { ...(instance.config as Record<string, unknown>) }
+                        : {};
+                    delete currentConfig.gcpProjectId;
+                    const { config: _previousConfig, ...restInstance } = instance;
+                    actions.updateInstance(instanceId, instance, {
+                      ...restInstance,
+                      ...(Object.keys(currentConfig).length > 0 ? { config: currentConfig } : {}),
+                    });
+                  }
             }
           />
         ) : mode === "editor" &&
