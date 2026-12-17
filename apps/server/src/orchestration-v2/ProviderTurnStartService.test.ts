@@ -12904,3 +12904,186 @@ effectIt.effect(
       yield* runCase({ name: "rolled-back-excluded", resumeRunStatus: "rolled_back" });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+effectIt.effect(
+  "delivers a separate concise session_checkout line with actual cwd and observed git branch once per session within budget while preserving no-probe paths and zero extra stat",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const vcs = yield* VcsProcess.VcsProcess;
+      const gitDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-checkout-git-" });
+      const nonGitDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-checkout-plain-" });
+      const stateDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-checkout-state-" });
+
+      const runGit = (cwd: string, args: ReadonlyArray<string>) =>
+        vcs.run({
+          operation: "ProviderTurnStartService.test.sessionCheckout",
+          command: "git",
+          args,
+          cwd,
+        });
+
+      yield* runGit(gitDir, ["init", "-b", "feat/checkout-line"]);
+      yield* runGit(gitDir, ["config", "user.email", "test@example.com"]);
+      yield* runGit(gitDir, ["config", "user.name", "Test"]);
+      yield* fileSystem.writeFileString(path.join(gitDir, "README.md"), "# demo\n");
+      yield* runGit(gitDir, ["add", "README.md"]);
+      yield* runGit(gitDir, ["commit", "-m", "init"]);
+
+      const statCalls: Array<string> = [];
+      const spyFileSystem: FileSystem.FileSystem = {
+        ...fileSystem,
+        stat: (targetPath) => {
+          if (targetPath === gitDir || targetPath === nonGitDir) {
+            statCalls.push(targetPath);
+          }
+          return fileSystem.stat(targetPath);
+        },
+      };
+      const augmentedSettings = {
+        adaptiveExecution: { executionMode: "augmented" as const },
+      };
+
+      // 1. Solo augmented Turn 1 receives the observed git branch and actual cwd without extra FS stat.
+      const soloTurn1 = makeLocalCommandHarness({
+        text: "Inspect the repository.",
+        worktreePath: gitDir,
+        workspaceRoot: gitDir,
+        stateDir,
+        fileSystem: spyFileSystem,
+        path,
+        serverSettings: augmentedSettings,
+      });
+      yield* soloTurn1.start;
+      const turn1Text = soloTurn1.startTurn.mock.calls[0]?.[0]?.message.text ?? "";
+      expect(turn1Text).toContain(
+        `<session_checkout cwd="${gitDir}" branch="feat/checkout-line" />`,
+      );
+      expect(turn1Text).toContain("Inspect the repository.");
+      expect(statCalls).toEqual([]);
+
+      // 2. Follow-up turn on the same native session does not duplicate session_checkout.
+      const soloTurn2 = makeLocalCommandHarness({
+        text: "Follow up on the same session.",
+        worktreePath: gitDir,
+        workspaceRoot: gitDir,
+        stateDir,
+        fileSystem: spyFileSystem,
+        path,
+        serverSettings: augmentedSettings,
+        previousNativeSession: true,
+        previousTurn: {
+          runStatus: "completed",
+          turnStatus: "completed",
+        },
+      });
+      yield* soloTurn2.start;
+      const turn2Text = soloTurn2.startTurn.mock.calls[0]?.[0]?.message.text ?? "";
+      expect(turn2Text).not.toContain("<session_checkout");
+      expect(turn2Text).toContain("Follow up on the same session.");
+
+      // 3. Explicit Mode A native stays a no-probe path and leaves the user prompt untouched.
+      const nativeTurn = makeLocalCommandHarness({
+        text: "Fix typo in README",
+        worktreePath: gitDir,
+        workspaceRoot: gitDir,
+        stateDir,
+        fileSystem: spyFileSystem,
+        path,
+        serverSettings: { adaptiveExecution: { executionMode: "native" } },
+      });
+      yield* nativeTurn.start;
+      expect(nativeTurn.startTurn.mock.calls[0]?.[0]?.message.text).toBe("Fix typo in README");
+
+      // 4. Tight custom ceiling includes session_checkout while staying within the 900B cap.
+      const tightTurn = makeLocalCommandHarness({
+        text: "Inspect the repository under a tight budget.",
+        worktreePath: gitDir,
+        workspaceRoot: gitDir,
+        stateDir,
+        fileSystem: spyFileSystem,
+        path,
+        serverSettings: {
+          adaptiveExecution: { executionMode: "augmented" },
+          usageSaver: {
+            mode: "custom",
+            preserveVerificationQuality: true,
+            customBudget: { maxInputTokens: 1_500 },
+          },
+        },
+      });
+      yield* tightTurn.start;
+      const tightText = tightTurn.startTurn.mock.calls[0]?.[0]?.message.text ?? "";
+      const tightSuffix = "\n\nUser message:\nInspect the repository under a tight budget.";
+      expect(tightText).toContain(
+        `<session_checkout cwd="${gitDir}" branch="feat/checkout-line" />`,
+      );
+      expect(tightText.endsWith(tightSuffix)).toBe(true);
+      expect(
+        utf8ByteLength(tightText.slice(0, tightText.length - tightSuffix.length)),
+      ).toBeLessThanOrEqual(900);
+
+      // 5. Delegated child session (even with preinjected_workspace_context) receives session_checkout on Turn 1.
+      const delegatedTurn1 = makeLocalCommandHarness({
+        text: `Act as the implementation sub-agent for this task.\n\n<preinjected_workspace_context root="${gitDir}">\n### AGENTS.md\n# Rules\n</preinjected_workspace_context>\n\nImplement the change.`,
+        worktreePath: gitDir,
+        workspaceRoot: gitDir,
+        stateDir,
+        fileSystem: spyFileSystem,
+        path,
+      });
+      const delegatedProjection = delegatedTurn1.projection();
+      delegatedTurn1.setProjection({
+        ...delegatedProjection,
+        thread: {
+          ...delegatedProjection.thread,
+          lineage: {
+            parentThreadId: ThreadId.make("thread-delegated-parent"),
+            relationshipToParent: "subagent" as const,
+            rootThreadId: ThreadId.make("thread-delegated-parent"),
+          },
+        },
+      });
+      yield* delegatedTurn1.start;
+      const delegatedText = delegatedTurn1.startTurn.mock.calls[0]?.[0]?.message.text ?? "";
+      expect(delegatedText).toContain(
+        `<session_checkout cwd="${gitDir}" branch="feat/checkout-line" />`,
+      );
+
+      // 6. Detached HEAD reports branch="detached".
+      yield* runGit(gitDir, ["checkout", "--detach", "HEAD"]);
+      const detachedTurn = makeLocalCommandHarness({
+        text: "Check detached state.",
+        worktreePath: gitDir,
+        workspaceRoot: gitDir,
+        stateDir,
+        fileSystem: spyFileSystem,
+        path,
+        serverSettings: augmentedSettings,
+      });
+      yield* detachedTurn.start;
+      expect(detachedTurn.startTurn.mock.calls[0]?.[0]?.message.text ?? "").toContain(
+        `<session_checkout cwd="${gitDir}" branch="detached" />`,
+      );
+
+      // 7. Non-git directory falls back to branch="unknown" without extra FS stat.
+      const plainTurn = makeLocalCommandHarness({
+        text: "Check plain directory.",
+        worktreePath: nonGitDir,
+        workspaceRoot: nonGitDir,
+        stateDir,
+        fileSystem: spyFileSystem,
+        path,
+        serverSettings: augmentedSettings,
+      });
+      yield* plainTurn.start;
+      expect(plainTurn.startTurn.mock.calls[0]?.[0]?.message.text ?? "").toContain(
+        `<session_checkout cwd="${nonGitDir}" branch="unknown" />`,
+      );
+      expect(statCalls).toEqual([]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(VcsProcess.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+    ),
+);

@@ -2294,7 +2294,6 @@ const ORCHESTRATOR_TOOL_MAP_SECTION = [
   "- Delegate/track -> `eccode.delegate_task` (`title`), `eccode.task_status`, `eccode.task_cancel`.",
   '- Team state -> `eccode.ec_scratchpad` (`action: "append"`), `eccode.ec_checklist`.',
   '- Find `eccode.ec_build_hint` via tool_search. Check with action:"check", absolute path, relative files.',
-  "- Diff/verify -> `eccode.ec_diff` (paths), `eccode.ec_verify` (files).",
 ].join("\n");
 
 function renderPreinjectedContext(

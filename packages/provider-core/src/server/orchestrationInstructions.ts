@@ -9,6 +9,26 @@ import type {
   SpecialistAgentRoleId,
 } from "@egresscode/contracts";
 
+import {
+  EC_AGENT_TOOL_CONTRACTS,
+  ecAgentToolContractSection,
+  formatSessionCheckoutLine,
+  hasSessionCheckoutTag,
+  normalizeSessionCheckoutBranch,
+  resolveEcAgentContractRole,
+  type EcAgentContractRole,
+} from "./ecAgentContract.ts";
+
+export {
+  EC_AGENT_TOOL_CONTRACTS,
+  ecAgentToolContractSection,
+  formatSessionCheckoutLine,
+  hasSessionCheckoutTag,
+  normalizeSessionCheckoutBranch,
+  resolveEcAgentContractRole,
+  type EcAgentContractRole,
+};
+
 export interface AdaptiveInstructionOptions {
   readonly delegatedRole?: string | undefined;
   readonly resolvedExecutionMode?: ResolvedExecutionMode;
@@ -195,10 +215,17 @@ const delegatedSections = (
       : SIM_MEMORY_AGENT_INSTRUCTIONS,
     BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS,
   ];
-  return [lines.join("\n"), ...(reviewer || observer || planner ? [] : [visualsSection(true)])];
+  return [
+    lines.join("\n"),
+    ecAgentToolContractSection(role, reviewer),
+    ...(reviewer || observer || planner ? [] : [visualsSection(true)]),
+  ];
 };
 
 const SOLO_DIRECT_PLAN_SENTENCE = "Keep simple questions direct and keep Plan mode read-only.";
+
+const NATIVE_UTILITY_BULLET =
+  "- Threads: `ec_thread_read`/`ec_thread_search`, cite `link`; `tool_search`; secrets `request_secret`; schedule `schedule_task`.";
 
 const soloWorkflowBullets = (options: {
   readonly mode: "native" | "augmented" | "hybrid";
@@ -208,12 +235,12 @@ const soloWorkflowBullets = (options: {
 }): ReadonlyArray<string> => {
   const native = options.mode === "native";
   const readBullet = native
-    ? "- Reuse preloaded context, use bounded `ec_ws_search`/`ec_ws_read`, call `ec_build_hint` before builds, and `ec_lesson_*` for SIM memory."
+    ? "- Reuse context; `ec_ws_search`/`ec_ws_read`, `ec_build_hint` before builds, `ec_lesson_*` (SIM memory)."
     : `- Reuse preloaded workspace and thread context, keep reads bounded with \`ec_ws_map\`, \`ec_ws_search\`, \`ec_ws_symbols\`, \`ec_ws_read\`, and \`ec_ws_recent\`, and call \`ec_build_hint\` before builds. ${options.mode === "hybrid" ? "Stay single-agent until escalated without spawning subagents or child agents." : "Do not spawn subagents or child agents."}`;
   const trackingBullets = native
     ? options.checklist || options.scratchpad
       ? [
-          `- For substantial work, track state with ${[
+          `- Track state with ${[
             ...(options.checklist ? ["`ec_checklist` (one `in_progress` at a time)"] : []),
             ...(options.scratchpad ? ['`ec_scratchpad` (`action:"append"`)'] : []),
           ].join(" and ")}.`,
@@ -230,16 +257,20 @@ const soloWorkflowBullets = (options: {
             ]),
       ];
   const verifyTools = options.checklist
-    ? "Use `ec_verify` (required `mode`, optional `files`, never accepts `checklistItemId`) for focused checks and full `ec_verify_diff` with `checklistItemId` omitting `paths` and `scopedOnly` for pinned completion."
-    : "Use `ec_verify` (required `mode`, optional `files`) for focused checks and full `ec_verify_diff` for checkout checks.";
+    ? native
+      ? "`ec_verify` (`mode`, optional `files`, never accepts `checklistItemId`); full `ec_verify_diff` with `checklistItemId` omitting `paths` and `scopedOnly`."
+      : "Use `ec_verify` (required `mode`, optional `files`, never accepts `checklistItemId`) for focused checks and full `ec_verify_diff` with `checklistItemId` omitting `paths` and `scopedOnly` for pinned completion."
+    : native
+      ? "`ec_verify` (`mode`, optional `files`); full `ec_verify_diff`."
+      : "Use `ec_verify` (required `mode`, optional `files`) for focused checks and full `ec_verify_diff` for checkout checks.";
   const reviewEvidence = options.review
     ? " Validate every acceptance criterion with concrete command, test, or diff evidence before finishing."
     : "";
   const selfReviewClaim = native
-    ? "Label as self-review and never claim independent review."
+    ? "Never claim independent review."
     : "Report current evidence and remaining gaps, label as self-review, and never claim or record independent review.";
   const verifyLead = native
-    ? "For substantial edits, inspect `ec_diff`, self-review, fix findings, and recheck."
+    ? "Edits: `ec_diff`, self-review, fix."
     : "Inspect `ec_diff`, self-review against acceptance criteria, repair findings, and rerun checks.";
   return [
     readBullet,
@@ -273,7 +304,7 @@ export const ecCodeOrchestrationSections = (
   // Mode A: single-agent native execution without team delegation overhead.
   if (mode === "native") {
     const nativeBullets = [
-      `Work directly without delegation or child agents. ${SOLO_DIRECT_PLAN_SENTENCE}`,
+      "Work directly; no delegation. Keep Plan mode read-only.",
       ...soloWorkflowBullets({
         mode: "native",
         checklist: adaptive.activatedCapabilities === undefined || caps.has("checklist"),
@@ -281,9 +312,11 @@ export const ecCodeOrchestrationSections = (
         review: false,
       }),
       `- ${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS}`,
-      ...commonUtilityBullets,
+      NATIVE_UTILITY_BULLET,
     ];
-    return [`## Egress Code execution (native)\n\n${nativeBullets.join("\n")}`];
+    return [
+      `## Egress Code execution (native)\n\n${nativeBullets.join("\n")}\n\n${ecAgentToolContractSection("orchestrator", false)}`,
+    ];
   }
 
   // Mode B: single-agent augmented execution activating only enabled Scratchpad/Checklist/Review guidance.
@@ -300,6 +333,7 @@ export const ecCodeOrchestrationSections = (
     ];
     return [
       `## Egress Code execution (augmented)\n\n${augmentedBullets.join("\n")}`,
+      ecAgentToolContractSection("orchestrator", false),
       simMemoryIsolationSection(),
       visualsSection(false),
     ];
@@ -323,6 +357,7 @@ export const ecCodeOrchestrationSections = (
     ];
     return [
       `## Egress Code execution (hybrid)\n\n${hybridBullets.join("\n")}`,
+      ecAgentToolContractSection("orchestrator", false),
       simMemoryIsolationSection(),
       visualsSection(false),
     ];
@@ -373,6 +408,7 @@ export const ecCodeOrchestrationSections = (
 
   return [
     teamLines.join("\n"),
+    ecAgentToolContractSection("orchestrator", false),
     simMemoryIsolationSection(),
     [
       '- `ec_thread_launch` and `create_threads` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set `workspaceStrategy`. Honor a requested base. Otherwise independent work uses the default branch as `remote/branch` with `startFromOrigin:true`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don\'t bind it, and no checkout setup in its prompt. No `workspaceStrategy`: project root, not your worktree.',

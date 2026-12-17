@@ -73,6 +73,10 @@ import {
   MAX_BATCH_READ_SLICES,
   MAX_READ_LINES,
 } from "./toolkits/workspace/limits.ts";
+import {
+  EC_AGENT_TOOL_CONTRACTS,
+  ecAgentToolContractSection,
+} from "@egresscode/provider-core/server/orchestrationInstructions";
 import * as WorkspaceRunState from "./WorkspaceRunState.ts";
 
 it("puts sibling handoffs between workspace context and the task for each role", () => {
@@ -836,8 +840,6 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
   expect(countOccurrences(inspector, "Native -> eccode tools")).toBe(1);
   for (const snippet of [
     "soft wrap-up warning at 18 calls / 2,000 lines; hard block past 25 calls / 3,000 lines",
-    "`eccode.ec_ws_search` (limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend] spans)",
-    `\`eccode.ec_ws_read\` (<=${MAX_BATCH_READ_SLICES} slices/call, max_lines<=${MAX_READ_LINES} (default ${DEFAULT_READ_LINES}, ${MAX_BATCH_READ_LINES}-line batch cap), { path, symbol, context_lines? }, force: true only to reread, omit \`<line>| \`)`,
     "`eccode.ec_ws_map`",
     "`eccode.ec_ws_symbols`",
     "`eccode.ec_ws_recent`",
@@ -860,10 +862,6 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
     "`ec_checklist`",
     '`ec_scratchpad` (`action: "append"`)',
     "`ec_build_hint`",
-    "`ec_ws_map`",
-    "`ec_ws_symbols`",
-    "`ec_ws_search`: limit=20, context_lines=1 (<=5), cursor:string, [kind name Lstart-Lend]",
-    `\`ec_ws_read\`: <=${MAX_BATCH_READ_SLICES} slices/call, max_lines<=${MAX_READ_LINES} (${DEFAULT_READ_LINES} def/${MAX_BATCH_READ_LINES} batch), {path,symbol,context_lines?}, force:true to reread`,
   ]) {
     expect(planner).toContain(snippet);
   }
@@ -886,13 +884,9 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
     expect(delegatedRoleFromPrompt(prompt)).toBe(role);
     expect(countOccurrences(prompt, "Native -> eccode tools")).toBe(1);
     for (const snippet of [
-      "`ec_ws_search`: limit=20, context_lines=1 (<=5), cursor:string, [kind name Lstart-Lend]",
-      `\`ec_ws_read\`: <=${MAX_BATCH_READ_SLICES} slices/call, max_lines<=${MAX_READ_LINES} (${DEFAULT_READ_LINES} def/${MAX_BATCH_READ_LINES} batch), {path,symbol,context_lines?}, force:true to reread`,
-      "`ec_ws_replace`: multi-line, omit `<line>| `",
-      "`ec_verify(files) ec_verify_diff(paths) ec_diff(paths,cursor:string)`",
       '`ec_scratchpad` (`action: "append"`)',
       "`ec_checklist`",
-      "Find `ec_build_hint` via tool_search. Check with absolute path + relative files.",
+      "Do not build. Find `ec_build_hint` via tool_search. Check with absolute path + relative files.",
     ]) {
       expect(prompt).toContain(snippet);
     }
@@ -907,13 +901,7 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
     expect(prompt.startsWith(`Act as the ${role} sub-agent for this task.`)).toBe(true);
     expect(delegatedRoleFromPrompt(prompt)).toBe(role);
     expect(countOccurrences(prompt, "Native -> eccode tools")).toBe(1);
-    for (const snippet of [
-      "`ec_verify(files) ec_verify_diff(paths) ec_diff(paths,cursor:string)`",
-      '`ec_checklist` ("read" only)',
-      "`ec_ws_search`: limit=20, context_lines=1 (<=5), cursor:string, [kind name Lstart-Lend]",
-      `\`ec_ws_read\`: <=${MAX_BATCH_READ_SLICES} slices/call, max_lines<=${MAX_READ_LINES} (${DEFAULT_READ_LINES} def/${MAX_BATCH_READ_LINES} batch), {path,symbol,context_lines?}, force:true to reread`,
-      "zero chat/scratchpad context",
-    ]) {
+    for (const snippet of ['`ec_checklist` ("read" only)', "zero chat/scratchpad context"]) {
       expect(prompt).toContain(snippet);
     }
     expectNoStaleWorkspaceReadLimits(prompt);
@@ -1060,10 +1048,12 @@ it("aligns built-in workspace read limits across all roles and preserves custom 
       }
       expect(prompt).toContain(expectedBrief);
       if (hasToolMap) {
-        expect(prompt).toContain(`<=${MAX_BATCH_READ_SLICES} slices/call`);
-        expect(prompt).toContain(`max_lines<=${MAX_READ_LINES}`);
-        expect(prompt).toContain(String(DEFAULT_READ_LINES));
-        expect(prompt).toContain(String(MAX_BATCH_READ_LINES));
+        const contract = ecAgentToolContractSection(role);
+        expect(contract).toContain(`reads<=${MAX_BATCH_READ_SLICES}`);
+        expect(contract).toContain(`max_lines<=${MAX_READ_LINES}`);
+        expect(contract).toContain(String(DEFAULT_READ_LINES));
+        expect(contract).toContain(String(MAX_BATCH_READ_LINES));
+        expect(prompt).toContain("Native -> eccode tools");
       } else {
         expect(prompt).not.toContain("Native -> eccode tools");
       }
@@ -1153,9 +1143,9 @@ it("preserves leading role-header inference safety across updated Planner, Coder
   expect(reviewerPrompt).toContain("Remain read-only and independent of implementer conclusions.");
   expect(reviewerPrompt).not.toContain("ec_scratchpad");
   expect(reviewerPrompt).not.toContain("ec_lesson_add");
-  expect(reviewerPrompt).toContain(
-    "`ec_verify(files) ec_verify_diff(paths) ec_diff(paths,cursor:string)`",
-  );
+  expect(EC_AGENT_TOOL_CONTRACTS.reviewer).toContain("`ec_diff`");
+  expect(EC_AGENT_TOOL_CONTRACTS.reviewer).toContain("`ec_verify`");
+  expect(EC_AGENT_TOOL_CONTRACTS.reviewer).toContain("`ec_verify_diff`");
   expect(reviewerPrompt).toContain('`ec_checklist` ("read" only)');
   expect(reviewerPrompt).not.toContain('`ec_scratchpad` ("read" only)');
 
@@ -1764,7 +1754,8 @@ describe("specialist agent roles and read-only guardrails", () => {
   it("advertises inspection tools instead of edit tools for the Performance Inspector", () => {
     const prompt = taskPrompt({ task: "Performance Inspector: Profile the queue." });
     expect(prompt).toContain("Read-only specialist");
-    expect(prompt).toContain("Search -> `eccode.ec_ws_search`");
+    expect(prompt).toContain("`eccode.ec_ws_map`");
+    expect(prompt).toContain("`eccode.ec_ws_symbols`");
     expect(prompt).not.toContain("- `ec_ws_replace`:");
     expect(prompt).not.toContain('action: "append"');
     expect(prompt).not.toContain("call ec_lesson_add");

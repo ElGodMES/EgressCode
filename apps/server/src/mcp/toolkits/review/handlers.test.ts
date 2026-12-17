@@ -2598,3 +2598,284 @@ it.effect(
       expect(seenCalls).toHaveLength(3);
     }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.effect(
+  "ec_verify_diff and ec_verify bind Coder to assigned checklist scope, reject sibling ID overrides and out-of-scope targets, and preserve leader and live independent reviewer workflows",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-scope-base-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-scope-ws-" });
+        const alternateRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-scope-alt-" });
+        const configLayer = ServerConfig.layerTest(workspaceRoot, baseDir);
+
+        const assignedVerifyCmd = "vp test run apps/server/src/demo.test.ts";
+        const { assignedId, siblingUnpinnedId } = yield* Effect.gen(function* () {
+          const scope = yield* teamScratchpadScope(orchestratorThreadId);
+          const { items } = yield* mutateTeamChecklist(scope, {
+            action: "set",
+            items: [
+              {
+                text: "Assigned scoped implementation item",
+                status: "in_progress",
+                owner: "Coder",
+                root: workspaceRoot,
+                files: ["apps/server/src/demo.ts", "apps/server/src/demo.test.ts"],
+                verifyCmd: assignedVerifyCmd,
+              },
+              {
+                text: "Sibling unpinned item",
+                status: "pending",
+                owner: "Coder",
+                root: workspaceRoot,
+                files: ["apps/server/src/other.ts"],
+              },
+            ],
+          });
+          const assigned = items[0]!.id;
+          const sibling = items[1]!.id;
+          yield* recordTeamDelegatedTaskContext(scope, {
+            taskId: NodeId.make("task-coder-scoped"),
+            childThreadId: coderThreadId,
+            checklistItemId: assigned,
+            ownerRole: "implementation",
+            baseSha: null,
+            root: workspaceRoot,
+          });
+          yield* recordTeamDelegatedTaskContext(scope, {
+            taskId: NodeId.make("task-reviewer-scoped"),
+            childThreadId: reviewerThreadId,
+            checklistItemId: assigned,
+            ownerRole: "review",
+            baseSha: null,
+            root: workspaceRoot,
+          });
+          return {
+            assignedId: TrimmedNonEmptyString.make(assigned),
+            siblingUnpinnedId: TrimmedNonEmptyString.make(sibling),
+          };
+        }).pipe(Effect.provide(configLayer.pipe(Layer.provideMerge(NodeServices.layer))));
+
+        const seenDiff: Array<{
+          readonly input: ReviewVerifyDiffInput;
+          readonly options: ReviewVerificationService.VerificationProtocolOptions | undefined;
+        }> = [];
+        const seenVerify: Array<{
+          readonly input: ScopedVerifyInput;
+          readonly options: ReviewVerificationService.VerificationProtocolOptions | undefined;
+        }> = [];
+
+        const layer = Layer.mergeAll(
+          McpToolAccess.HandlersLayer.layer(ReviewHandlers.layer),
+          threadManagementFor(),
+          Layer.mock(ProjectService.ProjectService)({
+            getById: (id) =>
+              id === projectId
+                ? Effect.succeedSome({
+                    id: projectId,
+                    title: "Verify Scope Project",
+                    workspaceRoot,
+                    defaultModelSelection: null,
+                    scripts: [],
+                    createdAt: "2026-10-23T00:00:00.000Z",
+                    updatedAt: "2026-10-23T00:00:00.000Z",
+                    deletedAt: null,
+                  })
+                : Effect.succeedNone,
+          }),
+          ServerSettings.ServerSettingsService.layerTest({
+            additionalWorkspaceRoots: [alternateRoot],
+            providerInstances,
+          }),
+          configLayer.pipe(Layer.provideMerge(NodeServices.layer)),
+          NodeCrypto.layer,
+          Layer.mock(ReviewVerificationService.ReviewVerificationService)({
+            verifyDiff: (input, options) =>
+              Effect.sync(() => {
+                seenDiff.push({ input, options });
+                return {
+                  runId: input.runId,
+                  cwd: input.cwd,
+                  status: "passed" as const,
+                  startedAt: "2026-11-22T00:00:00.000Z",
+                  completedAt: "2026-11-22T00:00:01.000Z",
+                  checks: [],
+                  diagnostics: [],
+                  truncated: false,
+                };
+              }),
+            verify: (input, options) =>
+              Effect.sync(() => {
+                seenVerify.push({ input, options });
+                return {
+                  passed: true,
+                  exitCode: 0,
+                  durationMs: 5,
+                  command: `vp ${input.mode}`,
+                  counts: { total: 1, passed: 1, failed: 0, skipped: 0, errors: 0, warnings: 0 },
+                  failures: [],
+                  truncated: false,
+                };
+              }),
+          }),
+        );
+
+        const callDiff = (
+          callerId: ThreadId,
+          params: {
+            readonly checklistItemId?: typeof TrimmedNonEmptyString.Type;
+            readonly verifyCmd?: typeof TrimmedNonEmptyString.Type;
+            readonly paths?: ReadonlyArray<typeof TrimmedNonEmptyString.Type>;
+            readonly scopedOnly?: boolean;
+            readonly cwd?: typeof TrimmedNonEmptyString.Type;
+          },
+        ) =>
+          Effect.gen(function* () {
+            const built = yield* ReviewToolkit;
+            return yield* built
+              .handle("ec_verify_diff", params)
+              .pipe(
+                Stream.unwrap,
+                Stream.run(Sink.last()),
+                Effect.flatMap(Effect.fromOption),
+                Effect.result,
+              );
+          }).pipe(
+            Effect.provide(layer),
+            Effect.provideService(McpInvocationContext.McpInvocationContext, scopeFor(callerId)),
+          );
+
+        const callVerify = (
+          callerId: ThreadId,
+          params: {
+            readonly mode: "test" | "typecheck" | "lint" | "check_changed";
+            readonly files?: ReadonlyArray<typeof TrimmedNonEmptyString.Type>;
+            readonly cwd?: typeof TrimmedNonEmptyString.Type;
+          },
+        ) =>
+          Effect.gen(function* () {
+            const built = yield* ReviewToolkit;
+            return yield* built
+              .handle("ec_verify", params)
+              .pipe(
+                Stream.unwrap,
+                Stream.run(Sink.last()),
+                Effect.flatMap(Effect.fromOption),
+                Effect.result,
+              );
+          }).pipe(
+            Effect.provide(layer),
+            Effect.provideService(McpInvocationContext.McpInvocationContext, scopeFor(callerId)),
+          );
+
+        // 1. Coder cannot select a sibling checklist item or bypass pinned verifyCmd.
+        expect(
+          yield* callDiff(coderThreadId, { checklistItemId: siblingUnpinnedId }),
+        ).toMatchObject({ failure: { code: "capability_denied" } });
+        expect(
+          yield* callDiff(coderThreadId, {
+            checklistItemId: siblingUnpinnedId,
+            verifyCmd: TrimmedNonEmptyString.make("echo hijacked"),
+          }),
+        ).toMatchObject({ failure: { code: "capability_denied" } });
+        expect(
+          yield* callDiff(coderThreadId, {
+            verifyCmd: TrimmedNonEmptyString.make("echo hijacked"),
+          }),
+        ).toMatchObject({ failure: { code: "capability_denied" } });
+
+        // 2. Coder cannot verify out-of-scope explicit paths or another root in ec_verify_diff.
+        expect(
+          yield* callDiff(coderThreadId, {
+            paths: [TrimmedNonEmptyString.make("apps/server/src/other.ts")],
+            scopedOnly: true,
+          }),
+        ).toMatchObject({ failure: { code: "capability_denied" } });
+        expect(
+          yield* callDiff(coderThreadId, {
+            paths: [TrimmedNonEmptyString.make("apps/server/src")],
+            scopedOnly: true,
+          }),
+        ).toMatchObject({ failure: { code: "capability_denied" } });
+        expect(
+          yield* callDiff(coderThreadId, {
+            paths: [
+              TrimmedNonEmptyString.make("apps/server/src/demo.ts"),
+              TrimmedNonEmptyString.make("apps/server/src/other.ts"),
+            ],
+          }),
+        ).toMatchObject({ failure: { code: "capability_denied" } });
+        expect(
+          yield* callDiff(coderThreadId, {
+            cwd: TrimmedNonEmptyString.make(alternateRoot),
+          }),
+        ).toMatchObject({ failure: { code: "capability_denied" } });
+        expect(seenDiff).toHaveLength(0);
+
+        // 3. Coder full pinned ec_verify_diff and exact in-scope explicit paths still succeed.
+        const coderFullPinned = yield* callDiff(coderThreadId, {});
+        expect(Result.isSuccess(coderFullPinned)).toBe(true);
+        expect(seenDiff[0]?.options).toMatchObject({
+          checklistItemId: assignedId,
+          checklistVerifyCmd: assignedVerifyCmd,
+        });
+
+        const coderInScopePaths = yield* callDiff(coderThreadId, {
+          checklistItemId: assignedId,
+          verifyCmd: TrimmedNonEmptyString.make(assignedVerifyCmd),
+          paths: [TrimmedNonEmptyString.make("./apps/server/src/demo.ts")],
+          scopedOnly: true,
+        });
+        expect(Result.isSuccess(coderInScopePaths)).toBe(true);
+        expect(seenDiff).toHaveLength(2);
+
+        // 4. Scoped Coder cannot run unrestricted ec_verify or out-of-scope files.
+        for (const mode of ["test", "lint", "typecheck", "check_changed"] as const) {
+          expect(yield* callVerify(coderThreadId, { mode })).toMatchObject({
+            failure: { code: "capability_denied" },
+          });
+        }
+        expect(
+          yield* callVerify(coderThreadId, {
+            mode: "test",
+            files: [TrimmedNonEmptyString.make("apps/server/src/other.ts")],
+          }),
+        ).toMatchObject({ failure: { code: "capability_denied" } });
+        expect(
+          yield* callVerify(coderThreadId, {
+            mode: "test",
+            cwd: TrimmedNonEmptyString.make(alternateRoot),
+            files: [TrimmedNonEmptyString.make("apps/server/src/demo.test.ts")],
+          }),
+        ).toMatchObject({ failure: { code: "capability_denied" } });
+        expect(seenVerify).toHaveLength(0);
+
+        // 5. Scoped Coder can run ec_verify on exact normalized assigned files.
+        const coderScopedVerify = yield* callVerify(coderThreadId, {
+          mode: "test",
+          files: [TrimmedNonEmptyString.make("apps\\server\\src\\demo.test.ts")],
+        });
+        expect(Result.isSuccess(coderScopedVerify)).toBe(true);
+        expect(seenVerify).toHaveLength(1);
+
+        // 6. Top-level Leader and live independent reviewer workflows remain preserved.
+        const leaderDiff = yield* callDiff(orchestratorThreadId, {
+          checklistItemId: siblingUnpinnedId,
+          paths: [TrimmedNonEmptyString.make("apps/server/src/other.ts")],
+        });
+        expect(Result.isSuccess(leaderDiff)).toBe(true);
+        const leaderVerify = yield* callVerify(orchestratorThreadId, { mode: "lint" });
+        expect(Result.isSuccess(leaderVerify)).toBe(true);
+
+        const reviewerDiff = yield* callDiff(reviewerThreadId, {
+          checklistItemId: siblingUnpinnedId,
+          verifyCmd: TrimmedNonEmptyString.make("vp test run apps/server/src/custom.test.ts"),
+          paths: [TrimmedNonEmptyString.make("apps/server/src/other.ts")],
+        });
+        expect(Result.isSuccess(reviewerDiff)).toBe(true);
+        const reviewerVerify = yield* callVerify(reviewerThreadId, { mode: "lint" });
+        expect(Result.isSuccess(reviewerVerify)).toBe(true);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);

@@ -2,6 +2,7 @@ import { assert, describe, it } from "@effect/vitest";
 import { BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS } from "@egresscode/contracts";
 
 import {
+  EC_AGENT_TOOL_CONTRACTS,
   EC_CODE_DEVICE_TOOL_INSTRUCTIONS,
   EC_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
   EC_CODE_ORCHESTRATION_INSTRUCTIONS,
@@ -9,9 +10,14 @@ import {
   EC_CODE_ORCHESTRATION_SECTIONS,
   EC_CODE_ORCHESTRATION_SECTIONS_RESOLVED_ROSTER,
   ecAcpPromptWithInstructions,
+  ecAgentToolContractSection,
   ecCodeOrchestrationSections,
   ecOrchestrationPrompt,
   ecOrchestrationSystemPrompt,
+  formatSessionCheckoutLine,
+  hasSessionCheckoutTag,
+  normalizeSessionCheckoutBranch,
+  resolveEcAgentContractRole,
 } from "./orchestrationInstructions.ts";
 
 describe("EC device instructions", () => {
@@ -900,5 +906,119 @@ describe("EC orchestration instructions", () => {
       assert.notMatch(soloText, /proven FAIL blockers/i, soloMode);
       assert.notMatch(soloText, /advisory-only FAIL/i, soloMode);
     }
+  });
+
+  it("delivers the compact static eccode tool contract to all four roles and deduplicates it across turns", () => {
+    assert.equal(resolveEcAgentContractRole(undefined), "orchestrator");
+    assert.equal(resolveEcAgentContractRole("orchestrator"), "orchestrator");
+    assert.equal(resolveEcAgentContractRole("planner"), "planner");
+    assert.equal(resolveEcAgentContractRole("implementation"), "coder");
+    assert.equal(resolveEcAgentContractRole("coder"), "coder");
+    assert.equal(resolveEcAgentContractRole("review"), "reviewer");
+    assert.equal(resolveEcAgentContractRole("reviewer"), "reviewer");
+    assert.equal(resolveEcAgentContractRole("custom", true), "reviewer");
+
+    for (const role of ["orchestrator", "planner", "coder", "reviewer"] as const) {
+      const contract = EC_AGENT_TOOL_CONTRACTS[role];
+      assert.include(contract, "## Egress Code tool contract", role);
+      assert.include(contract, "advertised and authorized", role);
+      assert.include(contract, "reads<=12", role);
+      assert.include(contract, "max_lines<=1500", role);
+      assert.include(contract, "larger coherent ranges or batched `reads`", role);
+      assert.include(contract, "text-only", role);
+      assert.include(contract, "`status`, `operation`, `reason`, `needed`", role);
+      assert.include(contract, "OCR", role);
+      assert.include(contract, "`findstr`", role);
+      assert.include(contract, "`Get-ChildItem`", role);
+      assert.include(contract, "cmd.exe", role);
+      assert.include(contract, "powershell.exe", role);
+      assert.include(contract, "git ls-files", role);
+      assert.include(contract, "strict file allowlists", role);
+      assert.include(contract, "stop on evidenced pass", role);
+      assert.notMatch(contract, /<session_checkout/, role);
+      assert.notMatch(contract, /\u2014/, role);
+      assert.isBelow(Buffer.byteLength(contract, "utf8"), 1_400, role);
+    }
+
+    assert.include(EC_AGENT_TOOL_CONTRACTS.coder, "`ec_ws_replace`");
+    assert.notInclude(EC_AGENT_TOOL_CONTRACTS.planner, "`ec_ws_replace`");
+    assert.notInclude(EC_AGENT_TOOL_CONTRACTS.reviewer, "`ec_ws_replace`");
+    assert.notInclude(EC_AGENT_TOOL_CONTRACTS.reviewer, "ec_scratchpad");
+    assert.notInclude(EC_AGENT_TOOL_CONTRACTS.reviewer, "delegate_task");
+
+    // Delivered automatically for solo modes and all delegated roles.
+    for (const mode of ["native", "augmented", "hybrid", "team"] as const) {
+      const joined = ecCodeOrchestrationSections(true, undefined, {
+        resolvedExecutionMode: mode,
+        activatedCapabilities: ["checklist"],
+      }).join("\n\n");
+      assert.include(joined, EC_AGENT_TOOL_CONTRACTS.orchestrator, mode);
+    }
+    for (const [delegatedRole, expectedRole] of [
+      ["planner", "planner"],
+      ["coder", "coder"],
+      ["implementation", "coder"],
+      ["reviewer", "reviewer"],
+      ["review", "reviewer"],
+    ] as const) {
+      const joined = ecCodeOrchestrationSections(true, delegatedRole).join("\n\n");
+      assert.include(joined, ecAgentToolContractSection(delegatedRole), delegatedRole);
+      assert.include(joined, EC_AGENT_TOOL_CONTRACTS[expectedRole], delegatedRole);
+    }
+
+    // ACP deduplicates the static contract across follow-up turns and hybrid -> team escalation.
+    const hybridState = {
+      interactionMode: "default",
+      hasEcMcp: true,
+      hasDeviceTools: false,
+      rosterResolved: true,
+      resolvedExecutionMode: "hybrid",
+      activatedCapabilities: ["checklist"],
+    } as const;
+    const teamState = {
+      ...hybridState,
+      resolvedExecutionMode: "team",
+      activatedCapabilities: ["checklist", "scratchpad", "team"],
+    } as const;
+    const turn1 = ecAcpPromptWithInstructions({ prompt: "Start.", state: hybridState });
+    assert.include(turn1, "## Egress Code tool contract");
+    assert.equal(
+      ecAcpPromptWithInstructions({
+        prompt: "Continue.",
+        state: hybridState,
+        previousState: hybridState,
+      }),
+      "Continue.",
+    );
+    const escalated = ecAcpPromptWithInstructions({
+      prompt: "Escalate.",
+      state: teamState,
+      previousState: hybridState,
+    });
+    assert.notInclude(escalated, "## Egress Code tool contract");
+  });
+
+  it("formats a separate concise session checkout line with detached and unknown branch fallbacks", () => {
+    assert.equal(normalizeSessionCheckoutBranch("feat/contract"), "feat/contract");
+    assert.equal(normalizeSessionCheckoutBranch("HEAD"), "detached");
+    assert.equal(normalizeSessionCheckoutBranch(""), "unknown");
+    assert.equal(normalizeSessionCheckoutBranch(undefined), "unknown");
+
+    const branchLine = formatSessionCheckoutLine({
+      cwd: "C:\\repo\\app",
+      branch: "feat/contract",
+    });
+    assert.equal(branchLine, '<session_checkout cwd="C:\\repo\\app" branch="feat/contract" />');
+    assert.isTrue(hasSessionCheckoutTag(branchLine));
+
+    assert.equal(
+      formatSessionCheckoutLine({ cwd: "/repo/app", branch: "HEAD" }),
+      '<session_checkout cwd="/repo/app" branch="detached" />',
+    );
+    assert.equal(
+      formatSessionCheckoutLine({ cwd: "/repo/app", branch: null }),
+      '<session_checkout cwd="/repo/app" branch="unknown" />',
+    );
+    assert.isFalse(hasSessionCheckoutTag("Ordinary prompt mentioning session_checkout"));
   });
 });

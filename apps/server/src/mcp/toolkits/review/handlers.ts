@@ -33,6 +33,8 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { assertVerificationAccess, loadCaller, type Caller } from "../../threadAccess.ts";
 import {
+  assertPathsWithinAssignedChecklistScope,
+  resolveAssignedChecklistScope,
   resolvePathWithinAllowedRoots,
   resolveWorkspaceRootsContext,
 } from "../workspace/handlers.ts";
@@ -42,13 +44,21 @@ const resolveWorkspaceBoundTarget = Effect.fn("ReviewHandlers.resolveWorkspaceBo
   function* (requestedCwd: string | undefined) {
     const context = yield* resolveWorkspaceRootsContext();
     if (requestedCwd === undefined) {
-      return { cwd: context.defaultRoot, isWorktreeIsolated: context.isWorktreeIsolated };
+      return {
+        cwd: context.defaultRoot,
+        isWorktreeIsolated: context.isWorktreeIsolated,
+        rootsContext: context,
+      };
     }
     const resolved = yield* resolvePathWithinAllowedRoots(context, requestedCwd, {
       writableOnly: context.isWorktreeIsolated,
     });
     if (resolved !== undefined) {
-      return { cwd: resolved, isWorktreeIsolated: context.isWorktreeIsolated };
+      return {
+        cwd: resolved,
+        isWorktreeIsolated: context.isWorktreeIsolated,
+        rootsContext: context,
+      };
     }
     return yield* new OrchestratorMcpFailure({
       code: "capability_denied",
@@ -69,6 +79,11 @@ const resolveCallerVerificationProtocol = Effect.fn(
   const teamThreadId = yield* resolveTeamThreadId(params.callerThreadId).pipe(
     Effect.orElseSucceed(() => null),
   );
+  const callerShell = params.caller.caller;
+  const isDelegated =
+    callerShell?.lineage.relationshipToParent === "subagent" ||
+    callerShell?.delegatedFrom != null ||
+    (teamThreadId !== null && params.callerThreadId !== teamThreadId);
   const serverConfigOpt = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const teamScope =
     teamThreadId !== null && Option.isSome(serverConfigOpt)
@@ -80,24 +95,73 @@ const resolveCallerVerificationProtocol = Effect.fn(
 
   const delegatedTask =
     teamScope !== undefined
-      ? yield* findTeamDelegatedTaskContextByChildThread(teamScope, params.callerThreadId).pipe(
-          Effect.orElseSucceed(() => undefined),
-        )
+      ? isDelegated && !params.isIndependentReviewer
+        ? yield* findTeamDelegatedTaskContextByChildThread(teamScope, params.callerThreadId).pipe(
+            Effect.mapError(
+              () =>
+                new OrchestratorMcpFailure({
+                  code: "capability_denied",
+                  message: "Delegated task assignment could not be verified; verification denied.",
+                }),
+            ),
+          )
+        : yield* findTeamDelegatedTaskContextByChildThread(teamScope, params.callerThreadId).pipe(
+            Effect.orElseSucceed(() => undefined),
+          )
       : undefined;
 
   const isIndependentReviewer =
     params.isIndependentReviewer || isIndependentReviewerRole(delegatedTask?.ownerRole);
-  const effectiveChecklistItemId = params.explicitChecklistItemId ?? delegatedTask?.checklistItemId;
+  const isBoundNonReviewerDelegate = isDelegated && !isIndependentReviewer;
+  if (
+    isBoundNonReviewerDelegate &&
+    params.explicitChecklistItemId !== undefined &&
+    params.explicitChecklistItemId !== delegatedTask?.checklistItemId
+  ) {
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message:
+        delegatedTask?.checklistItemId !== undefined
+          ? `Delegated caller is bound to checklist item '${delegatedTask.checklistItemId}' and cannot select '${params.explicitChecklistItemId}'.`
+          : `Delegated caller without an assigned checklist item cannot select '${params.explicitChecklistItemId}'.`,
+    });
+  }
+  const effectiveChecklistItemId = isBoundNonReviewerDelegate
+    ? delegatedTask?.checklistItemId
+    : (params.explicitChecklistItemId ?? delegatedTask?.checklistItemId);
 
   const linkedChecklistItem =
     teamScope !== undefined && effectiveChecklistItemId !== undefined
-      ? yield* readTeamChecklist(teamScope, { projectEvidence: false }).pipe(
-          Effect.map((result) =>
-            result.items.find((entry) => entry.id === effectiveChecklistItemId),
-          ),
-          Effect.orElseSucceed(() => undefined),
-        )
+      ? isBoundNonReviewerDelegate
+        ? yield* readTeamChecklist(teamScope, { projectEvidence: false }).pipe(
+            Effect.map((result) =>
+              result.items.find((entry) => entry.id === effectiveChecklistItemId),
+            ),
+            Effect.mapError(
+              () =>
+                new OrchestratorMcpFailure({
+                  code: "capability_denied",
+                  message: `Assigned checklist item '${effectiveChecklistItemId}' could not be read; verification denied.`,
+                }),
+            ),
+          )
+        : yield* readTeamChecklist(teamScope, { projectEvidence: false }).pipe(
+            Effect.map((result) =>
+              result.items.find((entry) => entry.id === effectiveChecklistItemId),
+            ),
+            Effect.orElseSucceed(() => undefined),
+          )
       : undefined;
+  if (
+    isBoundNonReviewerDelegate &&
+    effectiveChecklistItemId !== undefined &&
+    linkedChecklistItem === undefined
+  ) {
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: `Assigned checklist item '${effectiveChecklistItemId}' was not found; verification denied.`,
+    });
+  }
 
   const verifiedRun = isIndependentReviewer
     ? undefined
@@ -131,6 +195,8 @@ const resolveCallerVerificationProtocol = Effect.fn(
 
   return {
     isIndependentReviewer,
+    isBoundNonReviewerDelegate,
+    delegatedTask,
     linkedChecklistItem,
     options,
   };
@@ -332,6 +398,35 @@ const handlers = {
           ? { explicitChecklistItemId: input.checklistItemId }
           : {}),
       });
+      if (protocol.isBoundNonReviewerDelegate && protocol.linkedChecklistItem !== undefined) {
+        const assignedScope = yield* resolveAssignedChecklistScope(
+          target.rootsContext,
+          protocol.linkedChecklistItem,
+          protocol.delegatedTask?.root,
+        );
+        if (input.paths !== undefined) {
+          if (input.paths.length === 0) {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message:
+                "Explicit 'paths' selection must contain at least one path; omit 'paths' to verify the full diff.",
+            });
+          }
+          yield* assertPathsWithinAssignedChecklistScope(
+            target.rootsContext,
+            assignedScope,
+            target.cwd,
+            { mode: "verify", paths: input.paths },
+          );
+        } else {
+          yield* assertPathsWithinAssignedChecklistScope(
+            target.rootsContext,
+            assignedScope,
+            target.cwd,
+            { mode: "verify_root_only" },
+          );
+        }
+      }
       const pinnedVerifyCmd = protocol.linkedChecklistItem?.verifyCmd?.trim() || undefined;
       if (
         input.verifyCmd !== undefined &&
@@ -421,6 +516,34 @@ const handlers = {
         isIndependentReviewer: access.isIndependentReviewer,
         isWorktreeIsolated: target.isWorktreeIsolated,
       });
+      if (protocol.isBoundNonReviewerDelegate && protocol.linkedChecklistItem !== undefined) {
+        const assignedScope = yield* resolveAssignedChecklistScope(
+          target.rootsContext,
+          protocol.linkedChecklistItem,
+          protocol.delegatedTask?.root,
+        );
+        if (assignedScope.hasExplicitFiles) {
+          if (input.files === undefined || input.files.length === 0) {
+            return yield* new OrchestratorMcpFailure({
+              code: "capability_denied",
+              message: `Scoped verification for checklist item '${assignedScope.checklistItemId}' requires explicit files within the assigned file scope; pass assigned files or use ec_verify_diff for pinned verification.`,
+            });
+          }
+          yield* assertPathsWithinAssignedChecklistScope(
+            target.rootsContext,
+            assignedScope,
+            target.cwd,
+            { mode: "verify", paths: input.files },
+          );
+        } else {
+          yield* assertPathsWithinAssignedChecklistScope(
+            target.rootsContext,
+            assignedScope,
+            target.cwd,
+            { mode: "verify_root_only" },
+          );
+        }
+      }
       const maxBytes = yield* resolveCallerInlineCapBytes();
       const reviewVerification = yield* ReviewVerificationService.ReviewVerificationService;
       return yield* reviewVerification

@@ -50,7 +50,9 @@ import * as ServerSettings from "../../../serverSettings.ts";
 import {
   listTeamCompletionReceipts,
   MAX_TEAM_RECEIPTS,
+  mutateTeamChecklist,
   recordTeamCompletionReceipt,
+  recordTeamDelegatedTaskContext,
   releaseTeamReservation,
   reserveTeamFiles,
   teamScratchpadScope,
@@ -9631,4 +9633,444 @@ it.live(
         );
       }),
     ).pipe(Effect.provide(VcsProcess.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
+);
+
+it.effect(
+  "ec_ws_read rejects binary and invalid UTF-8 files before decoding in single and batch reads with structured unsupported error",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-read-binary-" });
+        yield* fs.makeDirectory(path.join(workspaceRoot, "src"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "src", "valid.ts"),
+          "export const ok = 'héllo';\n",
+        );
+        yield* fs.writeFile(
+          path.join(workspaceRoot, "src", "bom.txt"),
+          Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("bom-line\n", "utf8")]),
+        );
+        yield* fs.writeFile(
+          path.join(workspaceRoot, "src", "nul-head.bin"),
+          new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]),
+        );
+        const tailBytes = new Uint8Array(1600);
+        tailBytes.fill(0x61);
+        tailBytes[1500] = 0x00;
+        yield* fs.writeFile(path.join(workspaceRoot, "src", "nul-tail.bin"), tailBytes);
+        yield* fs.writeFile(
+          path.join(workspaceRoot, "src", "invalid-utf8.bin"),
+          new Uint8Array([0xff, 0xfe, 0x80, 0x81, 0x61]),
+        );
+
+        const parseUnsupported = (failure: unknown) => {
+          expect(failure).toMatchObject({ code: "invalid_request" });
+          const message = String((failure as { readonly message: string }).message);
+          return JSON.parse(message) as Record<string, unknown>;
+        };
+
+        yield* Effect.gen(function* () {
+          const singleNulHead = parseUnsupported(
+            yield* call("ec_ws_read", { path: "src/nul-head.bin" }),
+          );
+          expect(singleNulHead).toMatchObject({
+            status: "unsupported",
+            operation: "ec_ws_read",
+            path: "src/nul-head.bin",
+            reason: expect.any(String),
+            needed: expect.any(String),
+          });
+
+          const singleNulTail = parseUnsupported(
+            yield* call("ec_ws_read", { path: "src/nul-tail.bin" }),
+          );
+          expect(singleNulTail).toMatchObject({
+            status: "unsupported",
+            operation: "ec_ws_read",
+            path: "src/nul-tail.bin",
+            reason: expect.any(String),
+            needed: expect.any(String),
+          });
+
+          const singleInvalidUtf8 = parseUnsupported(
+            yield* call("ec_ws_read", { path: "src/invalid-utf8.bin" }),
+          );
+          expect(singleInvalidUtf8).toMatchObject({
+            status: "unsupported",
+            operation: "ec_ws_read",
+            path: "src/invalid-utf8.bin",
+            reason: expect.any(String),
+            needed: expect.any(String),
+          });
+
+          const batchBinary = parseUnsupported(
+            yield* call("ec_ws_read", {
+              reads: [{ path: "src/valid.ts" }, { path: "src/nul-head.bin" }],
+            }),
+          );
+          expect(batchBinary).toMatchObject({
+            status: "unsupported",
+            operation: "ec_ws_read",
+            slice: "reads[1] ('src/nul-head.bin')",
+            path: "src/nul-head.bin",
+            reason: expect.any(String),
+            needed: expect.any(String),
+          });
+
+          const batchInvalidUtf8 = parseUnsupported(
+            yield* call("ec_ws_read", {
+              reads: [{ path: "src/valid.ts" }, { path: "src/invalid-utf8.bin" }],
+            }),
+          );
+          expect(batchInvalidUtf8).toMatchObject({
+            status: "unsupported",
+            operation: "ec_ws_read",
+            slice: "reads[1] ('src/invalid-utf8.bin')",
+            path: "src/invalid-utf8.bin",
+            reason: expect.any(String),
+            needed: expect.any(String),
+          });
+
+          // Rejected batches must not record dedup entries for earlier text slices.
+          const validText = expectText(yield* call("ec_ws_read", { path: "src/valid.ts" }));
+          expect(validText).toContain("export const ok = 'héllo';");
+          expect(validText).not.toContain("unchanged since earlier");
+
+          const bomText = expectText(yield* call("ec_ws_read", { path: "src/bom.txt" }));
+          expect(bomText).toContain("\uFEFFbom-line");
+        }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_ws_replace enforces exact normalized delegated checklist file scope and bound root on edit and create while preserving leader, worktree, symlink and reservation semantics",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-scope-main-" });
+        const alternateRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-scope-alt-" });
+        const worktreeRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-scope-wt-" });
+        const configDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-scope-cfg-" });
+
+        for (const root of [workspaceRoot, alternateRoot, worktreeRoot]) {
+          yield* fs.makeDirectory(path.join(root, "src", "sub"), { recursive: true });
+          yield* fs.writeFileString(
+            path.join(root, "src", "allowed.ts"),
+            "export const v = 'initial';\n",
+          );
+          yield* fs.writeFileString(
+            path.join(root, "src", "other.ts"),
+            "export const other = 'untouched';\n",
+          );
+        }
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "src", "allowed.ts.bak"),
+          "export const bak = 'untouched';\n",
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "src", "secret.ts"),
+          "export const secret = 'untouched';\n",
+        );
+
+        const symlinkAllowedPath = path.join(workspaceRoot, "src", "linked.ts");
+        const symlinksSupported = yield* Effect.try({
+          try: () =>
+            NodeFS.symlinkSync(path.join(workspaceRoot, "src", "secret.ts"), symlinkAllowedPath),
+          catch: () => "unsupported" as const,
+        }).pipe(
+          Effect.as(true),
+          Effect.orElseSucceed(() => false),
+        );
+
+        const wtChildThreadId = ThreadId.make("thread:wt-coder");
+        const configLayer = ServerConfig.ServerConfig.layerTest(workspaceRoot, configDir);
+        const scope = yield* teamScratchpadScope(parentThreadId).pipe(Effect.provide(configLayer));
+        const { items } = yield* mutateTeamChecklist(scope, {
+          action: "set",
+          items: [
+            {
+              text: "Shared scoped item",
+              status: "in_progress",
+              owner: "Coder",
+              root: workspaceRoot,
+              files: [
+                "./src/allowed.ts",
+                "src\\created.ts",
+                ...(symlinksSupported ? ["src/linked.ts"] : []),
+              ],
+            },
+            {
+              text: "Worktree scoped item",
+              status: "in_progress",
+              owner: "Coder",
+              root: workspaceRoot,
+              files: ["src/allowed.ts"],
+            },
+          ],
+        }).pipe(Effect.provide(configLayer));
+        const sharedItemId = items[0]!.id;
+        const wtItemId = items[1]!.id;
+
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: NodeId.make("task-shared-coder"),
+          childThreadId,
+          checklistItemId: sharedItemId,
+          ownerRole: "implementation",
+          baseSha: null,
+          root: workspaceRoot,
+        }).pipe(Effect.provide(configLayer));
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: NodeId.make("task-wt-coder"),
+          childThreadId: wtChildThreadId,
+          checklistItemId: wtItemId,
+          ownerRole: "implementation",
+          baseSha: null,
+          root: worktreeRoot,
+        }).pipe(Effect.provide(configLayer));
+
+        const shells: Record<string, OrchestrationV2ThreadShell> = {
+          [parentThreadId]: { ...liveThreadShell(parentThreadId), projectId, title: "Leader" },
+          [childThreadId]: {
+            ...liveThreadShell(childThreadId),
+            projectId,
+            title: "Shared Coder",
+            lineage: {
+              rootThreadId: parentThreadId,
+              parentThreadId,
+              relationshipToParent: "subagent",
+            },
+          },
+          [wtChildThreadId]: {
+            ...liveThreadShell(wtChildThreadId),
+            projectId,
+            title: "Worktree Coder",
+            worktreePath: worktreeRoot,
+            lineage: {
+              rootThreadId: parentThreadId,
+              parentThreadId,
+              relationshipToParent: "subagent",
+            },
+          },
+          [siblingThreadId]: {
+            ...liveThreadShell(siblingThreadId),
+            projectId,
+            title: "Sibling Coder",
+            lineage: {
+              rootThreadId: parentThreadId,
+              parentThreadId,
+              relationshipToParent: "subagent",
+            },
+          },
+        };
+
+        let prepareMissingCalls = 0;
+        const layerFor = (callerId: ThreadId, options?: { readonly mockCreate?: boolean }) =>
+          makeLayer({
+            callerId,
+            subagent: callerId !== parentThreadId,
+            workspaceRoot,
+            shells,
+            configLayer,
+            serverSettings: {
+              ...DEFAULT_SERVER_SETTINGS,
+              additionalWorkspaceRoots: [alternateRoot],
+            },
+            ...(options?.mockCreate === true
+              ? {
+                  workspaceFileSystem: {
+                    prepareMissing: (input) =>
+                      Effect.sync(() => {
+                        prepareMissingCalls += 1;
+                        return {
+                          publish: Effect.succeed({
+                            relativePath: input.relativePath,
+                            line: 1,
+                            endLine: 1,
+                            removedLines: 0,
+                            addedLines: 1,
+                            before: "",
+                            after: input.newText,
+                            changed: true,
+                          }),
+                        };
+                      }),
+                  },
+                }
+              : {}),
+          });
+
+        // 1. Shared Coder edit in-scope (including normalized path spelling) succeeds.
+        const inScopeEdit = expectText(
+          yield* call("ec_ws_replace", {
+            path: "./src/sub/../allowed.ts",
+            line: 1,
+            old: "'initial'",
+            new: "'updated'",
+          }).pipe(Effect.provide(layerFor(childThreadId))),
+        );
+        expect(inScopeEdit).toContain("OK src/allowed.ts");
+        expect(yield* fs.readFileString(path.join(workspaceRoot, "src", "allowed.ts"))).toBe(
+          "export const v = 'updated';\n",
+        );
+
+        // 2. Shared Coder edit out-of-scope (sibling file, prefix-similar file, wrong root) is denied before mutation.
+        const outOfScopeEdit = yield* call("ec_ws_replace", {
+          path: "src/other.ts",
+          line: 1,
+          old: "'untouched'",
+          new: "'hijacked'",
+        }).pipe(Effect.provide(layerFor(childThreadId)));
+        expect(outOfScopeEdit).toMatchObject({ code: "capability_denied" });
+        expect(yield* fs.readFileString(path.join(workspaceRoot, "src", "other.ts"))).toBe(
+          "export const other = 'untouched';\n",
+        );
+
+        const prefixSuffixEdit = yield* call("ec_ws_replace", {
+          path: "src/allowed.ts.bak",
+          line: 1,
+          old: "'untouched'",
+          new: "'hijacked'",
+        }).pipe(Effect.provide(layerFor(childThreadId)));
+        expect(prefixSuffixEdit).toMatchObject({ code: "capability_denied" });
+        expect(yield* fs.readFileString(path.join(workspaceRoot, "src", "allowed.ts.bak"))).toBe(
+          "export const bak = 'untouched';\n",
+        );
+
+        const wrongRootEdit = yield* call("ec_ws_replace", {
+          root: alternateRoot,
+          path: "src/allowed.ts",
+          line: 1,
+          old: "'initial'",
+          new: "'hijacked-alt'",
+        }).pipe(Effect.provide(layerFor(childThreadId)));
+        expect(wrongRootEdit).toMatchObject({ code: "capability_denied" });
+        expect(yield* fs.readFileString(path.join(alternateRoot, "src", "allowed.ts"))).toBe(
+          "export const v = 'initial';\n",
+        );
+
+        // 3. Symlink at an allowed path targeting an unassigned file is denied before mutation.
+        if (symlinksSupported) {
+          const symlinkEdit = yield* call("ec_ws_replace", {
+            path: "src/linked.ts",
+            line: 1,
+            old: "'untouched'",
+            new: "'via-symlink'",
+          }).pipe(Effect.provide(layerFor(childThreadId)));
+          expect(symlinkEdit).toMatchObject({ code: "capability_denied" });
+          expect(yield* fs.readFileString(path.join(workspaceRoot, "src", "secret.ts"))).toBe(
+            "export const secret = 'untouched';\n",
+          );
+        }
+
+        // 4. Shared Coder create (old === "") enforces exact assigned allowlist before prepareMissing.
+        const outOfScopeCreate = yield* call("ec_ws_replace", {
+          path: "src/unassigned-new.ts",
+          old: "",
+          new: "export const nope = 1;\n",
+        }).pipe(
+          Effect.provide(layerFor(childThreadId, { mockCreate: true })),
+          Effect.provideService(HostProcess.Platform, "win32"),
+        );
+        expect(outOfScopeCreate).toMatchObject({ code: "capability_denied" });
+        expect(prepareMissingCalls).toBe(0);
+
+        const inScopeCreate = expectText(
+          yield* call("ec_ws_replace", {
+            path: "./src/created.ts",
+            old: "",
+            new: "export const created = 1;",
+          }).pipe(
+            Effect.provide(layerFor(childThreadId, { mockCreate: true })),
+            Effect.provideService(HostProcess.Platform, "win32"),
+          ),
+        );
+        expect(inScopeCreate).toContain("OK src/created.ts");
+        expect(prepareMissingCalls).toBe(1);
+
+        // 5. Reservations still apply to in-scope edits.
+        const reservation = yield* reserveTeamFiles(scope, {
+          ownerThreadId: siblingThreadId,
+          ownerLabel: "Sibling Coder",
+          root: workspaceRoot,
+          files: ["src/allowed.ts"],
+          mode: "block",
+          ttlMinutes: 10,
+        }).pipe(Effect.provide(configLayer));
+        const blockedByReservation = yield* call("ec_ws_replace", {
+          path: "src/allowed.ts",
+          line: 1,
+          old: "'updated'",
+          new: "'blocked'",
+        }).pipe(Effect.provide(layerFor(childThreadId)));
+        expect(blockedByReservation).toMatchObject({ code: "capability_denied" });
+        expect(String((blockedByReservation as { readonly message: string }).message)).toContain(
+          reservation.reservation.id,
+        );
+        yield* releaseTeamReservation(scope, {
+          reservationId: reservation.reservation.id,
+          callerThreadId: siblingThreadId,
+        }).pipe(Effect.provide(configLayer));
+
+        // 6. Isolated worktree Coder can edit its assigned file inside worktree, not other files or main root.
+        const wtInScope = expectText(
+          yield* call("ec_ws_replace", {
+            path: "src/allowed.ts",
+            line: 1,
+            old: "'initial'",
+            new: "'wt-updated'",
+          }).pipe(Effect.provide(layerFor(wtChildThreadId))),
+        );
+        expect(wtInScope).toContain("OK src/allowed.ts");
+        expect(yield* fs.readFileString(path.join(worktreeRoot, "src", "allowed.ts"))).toBe(
+          "export const v = 'wt-updated';\n",
+        );
+
+        const wtOutOfScope = yield* call("ec_ws_replace", {
+          path: "src/other.ts",
+          line: 1,
+          old: "'untouched'",
+          new: "'wt-hijacked'",
+        }).pipe(Effect.provide(layerFor(wtChildThreadId)));
+        expect(wtOutOfScope).toMatchObject({ code: "capability_denied" });
+        expect(yield* fs.readFileString(path.join(worktreeRoot, "src", "other.ts"))).toBe(
+          "export const other = 'untouched';\n",
+        );
+
+        const wtWrongRoot = yield* call("ec_ws_replace", {
+          root: workspaceRoot,
+          path: "src/allowed.ts",
+          line: 1,
+          old: "'updated'",
+          new: "'wt-escape'",
+        }).pipe(Effect.provide(layerFor(wtChildThreadId)));
+        expect(wtWrongRoot).toMatchObject({ code: "capability_denied" });
+
+        // 7. Top-level Leader remains authorized across roots and files.
+        const leaderEditOther = expectText(
+          yield* call("ec_ws_replace", {
+            path: "src/other.ts",
+            line: 1,
+            old: "'untouched'",
+            new: "'leader-ok'",
+          }).pipe(Effect.provide(layerFor(parentThreadId))),
+        );
+        expect(leaderEditOther).toContain("OK src/other.ts");
+
+        const leaderEditAlt = expectText(
+          yield* call("ec_ws_replace", {
+            root: alternateRoot,
+            path: "src/allowed.ts",
+            line: 1,
+            old: "'initial'",
+            new: "'leader-alt-ok'",
+          }).pipe(Effect.provide(layerFor(parentThreadId))),
+        );
+        expect(leaderEditAlt).toContain("OK src/allowed.ts");
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
 );

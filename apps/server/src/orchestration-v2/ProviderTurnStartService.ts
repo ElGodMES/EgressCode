@@ -55,7 +55,11 @@ import {
   isSlashCommandPrompt,
   sanitizeRationaleSummary,
 } from "@egresscode/provider-core/adaptiveRouter";
-import type { AdaptiveInstructionOptions } from "@egresscode/provider-core/server/orchestrationInstructions";
+import {
+  formatSessionCheckoutLine,
+  hasSessionCheckoutTag,
+  type AdaptiveInstructionOptions,
+} from "@egresscode/provider-core/server/orchestrationInstructions";
 import {
   hasAgentTeamLeadPreamble,
   initialAgentTeamRequest,
@@ -1170,12 +1174,36 @@ export const layer: Layer.Layer<
       ExecutionTelemetryMonitor.ExecutionTelemetryMonitor,
     );
     const layerHostEnvironmentProbe = yield* Effect.serviceOption(HostEnvironmentProbe);
+    const layerVcsProcess = yield* Effect.serviceOption(VcsProcess.VcsProcess);
     const layerServerEnvironmentIdentity = yield* Effect.serviceOption(ServerEnvironmentIdentity);
     const loadHostEnvironmentXml = Option.isNone(layerHostEnvironmentProbe)
       ? Effect.undefined
       : layerHostEnvironmentProbe.value
           .getFormattedXml()
           .pipe(Effect.catchCause(() => Effect.undefined));
+    const observeSessionGitBranch = Effect.fn("ProviderTurnStartService.observeSessionGitBranch")(
+      function* (cwd: string) {
+        if (Option.isNone(layerVcsProcess)) return undefined;
+        const result = yield* layerVcsProcess.value
+          .run({
+            operation: "ProviderTurnStartService.observeSessionGitBranch",
+            command: "git",
+            args: ["branch", "--show-current"],
+            cwd,
+            allowNonZeroExit: true,
+            timeoutMs: 1_500,
+          })
+          .pipe(Effect.catchCause(() => Effect.undefined));
+        if (result === undefined) {
+          return undefined;
+        }
+        if (result.exitCode !== 0) {
+          return "unknown";
+        }
+        const branch = result.stdout.trim();
+        return branch.length > 0 ? branch : "detached";
+      },
+    );
     const buildDelegatedCompletionBanner = Effect.fn(
       "ProviderTurnStartService.buildDelegatedCompletionBanner",
     )(function* (input: {
@@ -2420,6 +2448,9 @@ export const layer: Layer.Layer<
       readonly isTurnOne: boolean;
       readonly telemetryMonitor: ExecutionTelemetryMonitor.ExecutionTelemetryMonitor["Service"];
       readonly isStartingAttempt: () => Effect.Effect<boolean, unknown>;
+      readonly reserveSessionCheckoutBytes?: (
+        ceilingBytes: number | undefined,
+      ) => Effect.Effect<number>;
     }) {
       const { projection, run, providerThread, session, providerMessage, resolvedRuntimePolicy } =
         input;
@@ -2721,6 +2752,14 @@ export const layer: Layer.Layer<
             usageSaver: usageSaverSettings,
             ...(knownModelWindow != null ? { contextWindowTokens: knownModelWindow } : {}),
           });
+          const checkoutOverheadBytes =
+            boundWorkspaceRoot === undefined || input.reserveSessionCheckoutBytes === undefined
+              ? 0
+              : yield* input.reserveSessionCheckoutBytes(hardCeiling);
+          const effectiveHardCeiling =
+            hardCeiling === undefined
+              ? undefined
+              : Math.max(0, hardCeiling - checkoutOverheadBytes);
           if (!trackingRestricted) {
             const unrestricted = yield* provideLessonSeedStorage(
               loadSimContext({
@@ -2738,9 +2777,9 @@ export const layer: Layer.Layer<
               }),
             );
             if (
-              hardCeiling === undefined ||
+              effectiveHardCeiling === undefined ||
               unrestricted.text === undefined ||
-              utf8ByteLength(unrestricted.text) <= hardCeiling
+              utf8ByteLength(unrestricted.text) <= effectiveHardCeiling
             ) {
               return unrestricted;
             }
@@ -2749,7 +2788,7 @@ export const layer: Layer.Layer<
             text: undefined,
             selectedSimMemory: [],
           };
-          if (hardCeiling !== undefined && hardCeiling <= 0) {
+          if (effectiveHardCeiling !== undefined && effectiveHardCeiling <= 0) {
             return emptyTeamSelection;
           }
           const rawSelectiveBudget = resolveAdaptiveContextByteBudget({
@@ -2760,9 +2799,9 @@ export const layer: Layer.Layer<
             baseBudgetBytes: 4_096,
           });
           const selectiveBudget =
-            hardCeiling === undefined
+            effectiveHardCeiling === undefined
               ? rawSelectiveBudget
-              : Math.min(hardCeiling, rawSelectiveBudget);
+              : Math.min(effectiveHardCeiling, rawSelectiveBudget);
           const rawSelectiveNote = (yield* provideLessonSeedStorage(
             loadSelectiveModeContext({
               decision: entryInput.decision,
@@ -2777,16 +2816,17 @@ export const layer: Layer.Layer<
           ))?.note;
           const selectiveNote =
             rawSelectiveNote !== undefined &&
-            (hardCeiling === undefined || utf8ByteLength(rawSelectiveNote) <= hardCeiling)
+            (effectiveHardCeiling === undefined ||
+              utf8ByteLength(rawSelectiveNote) <= effectiveHardCeiling)
               ? rawSelectiveNote
               : undefined;
           const selectiveBytes = selectiveNote === undefined ? 0 : utf8ByteLength(selectiveNote);
           const separatorBytes = selectiveNote === undefined ? 0 : 2;
           const guidanceOverheadBytes = utf8ByteLength(PREINJECTED_ROOT_CONTEXT_GUIDANCE) + 2;
           const maxWorkspaceBlockBytes =
-            hardCeiling === undefined
+            effectiveHardCeiling === undefined
               ? undefined
-              : Math.max(0, hardCeiling - selectiveBytes - separatorBytes);
+              : Math.max(0, effectiveHardCeiling - selectiveBytes - separatorBytes);
           const workspaceMaxBytes =
             maxWorkspaceBlockBytes === undefined
               ? undefined
@@ -2853,6 +2893,11 @@ export const layer: Layer.Layer<
           };
         },
       );
+
+      const adaptiveContextCeilingBytes = resolveAdaptiveContextCeilingBytes({
+        usageSaver: usageSaverSettings,
+        ...(knownModelWindow != null ? { contextWindowTokens: knownModelWindow } : {}),
+      });
 
       if (input.isTurnOne) {
         const effectiveRoles = normalizeAgentRoles(
@@ -2950,6 +2995,7 @@ export const layer: Layer.Layer<
             boundWorkspaceRoot,
             activeTeamSlot,
             pendingAdaptiveCommit,
+            adaptiveContextCeilingBytes,
           };
         }
         const byteBudget = resolveAdaptiveContextByteBudget({
@@ -2999,6 +3045,7 @@ export const layer: Layer.Layer<
             boundWorkspaceRoot,
             activeTeamSlot,
             pendingAdaptiveCommit,
+            adaptiveContextCeilingBytes,
           };
         }
         if (!isPureNative) {
@@ -3006,14 +3053,22 @@ export const layer: Layer.Layer<
           const scratchpadRoot = decision.activatedCapabilities.includes("scratchpad")
             ? yield* resolveTargetRoot(effectiveMessageText)
             : undefined;
-          const adaptiveContextNote = (yield* loadSelectiveModeContext({
-            decision,
-            teamScope,
-            taskText: effectiveMessageText,
-            scratchpadRoot,
-            boundWorkspaceRoot,
-            maxBytes: byteBudget,
-          }))?.note;
+          const checkoutOverheadBytes =
+            boundWorkspaceRoot === undefined || input.reserveSessionCheckoutBytes === undefined
+              ? 0
+              : yield* input.reserveSessionCheckoutBytes(adaptiveContextCeilingBytes);
+          const effectiveByteBudget = Math.max(0, byteBudget - checkoutOverheadBytes);
+          const adaptiveContextNote =
+            effectiveByteBudget <= 64
+              ? undefined
+              : (yield* loadSelectiveModeContext({
+                  decision,
+                  teamScope,
+                  taskText: effectiveMessageText,
+                  scratchpadRoot,
+                  boundWorkspaceRoot,
+                  maxBytes: effectiveByteBudget,
+                }))?.note;
           const pendingAdaptiveCommit: PendingAdaptiveCommit = {
             scopeKey,
             teamThreadId,
@@ -3040,6 +3095,7 @@ export const layer: Layer.Layer<
             boundWorkspaceRoot,
             activeTeamSlot,
             pendingAdaptiveCommit,
+            adaptiveContextCeilingBytes,
           };
         }
         const pendingAdaptiveCommit: PendingAdaptiveCommit = {
@@ -3068,6 +3124,7 @@ export const layer: Layer.Layer<
           boundWorkspaceRoot,
           activeTeamSlot,
           pendingAdaptiveCommit,
+          adaptiveContextCeilingBytes,
         };
       }
 
@@ -3105,7 +3162,12 @@ export const layer: Layer.Layer<
         makeFreshSoloWorkspaceContextLoader,
         loadTeamEntryContext,
       });
-      return { ...followUpResult, boundWorkspaceRoot, activeTeamSlot };
+      return {
+        ...followUpResult,
+        boundWorkspaceRoot,
+        activeTeamSlot,
+        adaptiveContextCeilingBytes,
+      };
     });
 
     // Build draining callbacks outside startup scope so they cannot retain full thread history.
@@ -4003,6 +4065,9 @@ export const layer: Layer.Layer<
         ? delegatedInstructionOptions(delegatedRoleFromPrompt(firstUserMessage?.text))
         : undefined;
       let hostEnvironmentNote: string | undefined;
+      let sessionCheckoutNote: string | undefined;
+      let sessionCheckoutProbed = false;
+      let adaptiveContextCeilingBytes: number | undefined;
       const targetRun = resumeSource ?? run;
       const firstRun = projection.runs.reduce<OrchestrationV2Run | undefined>(
         (earliest, candidate) =>
@@ -4017,6 +4082,62 @@ export const layer: Layer.Layer<
         firstUserMessage?.id === providerMessage.id &&
         firstRun?.id === targetRun.id &&
         deliveredProviderTurns.length === 0;
+      const sessionCheckoutCwd =
+        resolvedRuntimePolicy.cwd?.trim() ||
+        projection.thread.worktreePath?.trim() ||
+        boundRunWorkspaceRoot(projection.runs)?.trim() ||
+        undefined;
+      const baseCanInjectSessionCheckout =
+        Option.isSome(layerVcsProcess) &&
+        providerMessage.role === "user" &&
+        projection.thread.lineage.sideChat !== true &&
+        !manualResume &&
+        providerMessage.text.trim().length > 0 &&
+        !goalCommand &&
+        !isCompactionCommandMessage(providerMessage) &&
+        !isSlashCommand &&
+        sessionCheckoutCwd !== undefined &&
+        sessionCheckoutCwd.length > 0 &&
+        !hasSessionCheckoutTag(providerMessage.text);
+      const minSessionCheckoutBytes =
+        sessionCheckoutCwd !== undefined && sessionCheckoutCwd.length > 0
+          ? utf8ByteLength(formatSessionCheckoutLine({ cwd: sessionCheckoutCwd, branch: "x" }))
+          : undefined;
+      const ensureSessionCheckoutNote = Effect.fn(
+        "ProviderTurnStartService.ensureSessionCheckoutNote",
+      )(function* (maxBytes?: number) {
+        if (!baseCanInjectSessionCheckout || sessionCheckoutCwd === undefined) {
+          return undefined;
+        }
+        if (
+          maxBytes !== undefined &&
+          minSessionCheckoutBytes !== undefined &&
+          minSessionCheckoutBytes > maxBytes
+        ) {
+          sessionCheckoutNote = undefined;
+          return undefined;
+        }
+        if (!sessionCheckoutProbed) {
+          sessionCheckoutProbed = true;
+          const observedBranch = yield* observeSessionGitBranch(sessionCheckoutCwd);
+          if (observedBranch !== undefined) {
+            sessionCheckoutNote = formatSessionCheckoutLine({
+              cwd: sessionCheckoutCwd,
+              branch: observedBranch,
+            });
+          }
+        }
+        if (
+          sessionCheckoutNote !== undefined &&
+          maxBytes !== undefined &&
+          utf8ByteLength(sessionCheckoutNote) > maxBytes
+        ) {
+          sessionCheckoutNote = undefined;
+        }
+        return sessionCheckoutNote;
+      });
+      const isFreshNativeSessionCandidate =
+        providerThread.nativeThreadRef === null && deliveredProviderTurns.length === 0;
       const telemetryMonitor = yield* resolveTelemetryMonitor;
       let loadFreshSessionOrientation:
         | ((usedBytes?: number) => Effect.Effect<
@@ -4036,6 +4157,7 @@ export const layer: Layer.Layer<
           ) => Effect.Effect<PreinjectedRootContextSelection | undefined, unknown>)
         | undefined;
       let isSoloWorkspaceRoute = false;
+      let isPureNativeAdaptive = false;
       let adaptiveBoundWorkspaceRoot: string | undefined;
       let authorizedTeamSlot: string | null = null;
       let pendingAdaptiveCommit: PendingAdaptiveCommit | undefined;
@@ -4062,7 +4184,16 @@ export const layer: Layer.Layer<
           isTurnOne,
           telemetryMonitor,
           isStartingAttempt: () => isCurrentAttemptInStatus("starting"),
+          ...(isFreshNativeSessionCandidate && baseCanInjectSessionCheckout
+            ? {
+                reserveSessionCheckoutBytes: (ceilingBytes: number | undefined) =>
+                  ensureSessionCheckoutNote(ceilingBytes).pipe(
+                    Effect.map((line) => (line === undefined ? 0 : utf8ByteLength(line) + 2)),
+                  ),
+              }
+            : {}),
         });
+        adaptiveContextCeilingBytes = adaptiveResult.adaptiveContextCeilingBytes;
         teamContext = adaptiveResult.teamContext;
         preinjectedLessons =
           "preinjectedLessons" in adaptiveResult ? adaptiveResult.preinjectedLessons : undefined;
@@ -4082,6 +4213,9 @@ export const layer: Layer.Layer<
             : undefined;
         isSoloWorkspaceRoute =
           "isSoloWorkspaceRoute" in adaptiveResult && adaptiveResult.isSoloWorkspaceRoute === true;
+        isPureNativeAdaptive =
+          adaptiveResult.decision.resolvedMode === "native" &&
+          adaptiveResult.decision.activatedCapabilities.length === 0;
         adaptiveBoundWorkspaceRoot =
           "boundWorkspaceRoot" in adaptiveResult ? adaptiveResult.boundWorkspaceRoot : undefined;
         authorizedTeamSlot =
@@ -4462,6 +4596,7 @@ export const layer: Layer.Layer<
           restartNote,
           modelSwitchNote,
           hostEnvironmentNote,
+          sessionCheckoutNote,
           teamContext,
           adaptiveContextNote,
           compactionLedgerNote,
@@ -6881,6 +7016,41 @@ export const layer: Layer.Layer<
             ? undefined
             : `${HOST_ENVIRONMENT_GUIDANCE}\n\n${hostEnvironmentXml}`;
       }
+      // Deliver one concise checkout line (actual cwd + observed git branch) per fresh native session
+      // without extra FS stat probes or exceeding tight adaptive context ceilings.
+      const nativeSessionHasDeliveredTurn =
+        nativeThreadHasTurns ||
+        (sameNativeThread &&
+          deliveredProviderTurns.some((turn) => turn.providerThreadId === providerThread.id));
+      const checkoutAlreadyTagged = [
+        userText,
+        hostEnvironmentNote,
+        teamContext,
+        adaptiveContextNote,
+      ].some((part) => part !== undefined && hasSessionCheckoutTag(part));
+      const skipNoProbeSessionCheckout =
+        isRootUserTurn && (isPureNativeAdaptive || adaptiveBoundWorkspaceRoot === undefined);
+      if (
+        nativeSessionHasDeliveredTurn ||
+        skipNoProbeSessionCheckout ||
+        userText.trim().length === 0 ||
+        checkoutAlreadyTagged
+      ) {
+        sessionCheckoutNote = undefined;
+      } else if (baseCanInjectSessionCheckout) {
+        const existingCoordinationText = [teamContext, adaptiveContextNote]
+          .filter(Boolean)
+          .join("\n\n");
+        const existingCoordinationBytes =
+          existingCoordinationText.length === 0 ? 0 : utf8ByteLength(existingCoordinationText) + 2;
+        const remainingForCheckout =
+          adaptiveContextCeilingBytes === undefined
+            ? undefined
+            : Math.max(0, adaptiveContextCeilingBytes - existingCoordinationBytes);
+        yield* ensureSessionCheckoutNote(remainingForCheckout);
+      }
+      const sessionCheckoutUsedBytes =
+        sessionCheckoutNote === undefined ? 0 : utf8ByteLength(sessionCheckoutNote) + 2;
       let pendingWorkspaceOnlyOrientation:
         | {
             readonly note: string;
@@ -6899,7 +7069,8 @@ export const layer: Layer.Layer<
           return;
         }
         const freshOrientation = yield* loadFreshSessionOrientation(
-          adaptiveContextNote === undefined ? 0 : utf8ByteLength(adaptiveContextNote) + 2,
+          (adaptiveContextNote === undefined ? 0 : utf8ByteLength(adaptiveContextNote) + 2) +
+            sessionCheckoutUsedBytes,
         );
         if (!(yield* isCurrentAttemptInStatus("starting"))) {
           return;
@@ -6938,7 +7109,8 @@ export const layer: Layer.Layer<
           return;
         }
         const usedStateBytes =
-          adaptiveContextNote === undefined ? 0 : utf8ByteLength(adaptiveContextNote) + 2;
+          (adaptiveContextNote === undefined ? 0 : utf8ByteLength(adaptiveContextNote) + 2) +
+          sessionCheckoutUsedBytes;
         const soloSelection = yield* loadFreshSoloWorkspaceContext(usedStateBytes);
         if (!(yield* isCurrentAttemptInStatus("starting"))) {
           return;

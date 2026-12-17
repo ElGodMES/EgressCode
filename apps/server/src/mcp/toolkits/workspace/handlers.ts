@@ -26,6 +26,8 @@ import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import {
   findOverlappingTeamReservations,
+  findTeamDelegatedTaskContextByChildThread,
+  readTeamChecklist,
   readTeamCompletionReceiptPatch,
   resolveTeamThreadId,
   type TeamReservationOverlap,
@@ -1343,7 +1345,7 @@ const resolveSelectedWritableWorkspaceRoot = Effect.fn(
       message: `Workspace root '${selected}' is read-only for this worktree-isolated thread. Writes are confined to '${context.defaultRoot}'.`,
     });
   }
-  if (!creating) return { root: selected, registeredWorktree: false };
+  if (!creating) return { root: selected, registeredWorktree: false, context };
   const configured = context.configuredPublisherRoots.find(
     (candidate) => candidate.replaceAll("\\", "/") === selected.replaceAll("\\", "/"),
   );
@@ -1358,7 +1360,7 @@ const resolveSelectedWritableWorkspaceRoot = Effect.fn(
         "Missing-file creation requires an exact configured workspace or registered worktree.",
     });
   }
-  return { root: selectedRoot, registeredWorktree };
+  return { root: selectedRoot, registeredWorktree, context };
 });
 
 const acquireSelectedWorkspaceAuthority = Effect.fn(
@@ -1628,6 +1630,214 @@ export const resolveInsideWorkspace = Effect.fn("WorkspaceHandlers.resolveInside
   },
 );
 
+const normalizeAssignedChecklistFilePath = (
+  rawPath: string,
+  options: {
+    readonly caseInsensitive: boolean;
+    readonly boundRoot?: string | undefined;
+    readonly realBoundRoot?: string | undefined;
+  },
+): string | undefined => {
+  if (rawPath.includes("\0")) return undefined;
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0) return undefined;
+  let candidate = trimmed;
+  if (isAbsolutePath(trimmed)) {
+    const relative =
+      (options.boundRoot !== undefined
+        ? relativeWithinRoot(options.boundRoot, trimmed)
+        : undefined) ??
+      (options.realBoundRoot !== undefined
+        ? relativeWithinRoot(options.realBoundRoot, trimmed)
+        : undefined);
+    if (relative === undefined || relative.length === 0) return undefined;
+    candidate = relative;
+  }
+  const parts: Array<string> = [];
+  for (const segment of candidate.replaceAll("\\", "/").split("/")) {
+    if (segment.length === 0 || segment === ".") continue;
+    if (segment === "..") {
+      if (parts.length === 0) return undefined;
+      parts.pop();
+      continue;
+    }
+    parts.push(segment);
+  }
+  if (parts.length === 0) return undefined;
+  const normalized = parts.join("/");
+  return options.caseInsensitive ? normalized.toLowerCase() : normalized;
+};
+
+interface AssignedChecklistScope {
+  readonly checklistItemId: string;
+  readonly boundRoot: string;
+  readonly hasExplicitFiles: boolean;
+  readonly allowedFiles: ReadonlySet<string> | undefined;
+  readonly caseInsensitive: boolean;
+}
+
+const isSameAllowedRoot = (
+  rootsContext: WorkspaceRootsContext,
+  rootA: string,
+  rootB: string,
+): boolean => {
+  if (normalizeRootForComparison(rootA) === normalizeRootForComparison(rootB)) return true;
+  const realA = rootsContext.realPathByAllowedRoot.get(rootA);
+  const realB = rootsContext.realPathByAllowedRoot.get(rootB);
+  return (
+    realA !== undefined &&
+    realB !== undefined &&
+    normalizeRootForComparison(realA) === normalizeRootForComparison(realB)
+  );
+};
+
+export const resolveAssignedChecklistScope = Effect.fn(
+  "WorkspaceHandlers.resolveAssignedChecklistScope",
+)(function* (
+  rootsContext: WorkspaceRootsContext,
+  checklistItem: {
+    readonly id: string;
+    readonly root?: string | undefined;
+    readonly files?: ReadonlyArray<string> | undefined;
+  },
+  delegatedRoot?: string | undefined,
+) {
+  let boundRoot: string;
+  if (rootsContext.isWorktreeIsolated) {
+    boundRoot = rootsContext.defaultRoot;
+  } else {
+    const rawBoundRoot = delegatedRoot?.trim() || checklistItem.root?.trim() || undefined;
+    if (rawBoundRoot !== undefined) {
+      const resolved = yield* resolvePathWithinAllowedRoots(rootsContext, rawBoundRoot);
+      if (resolved === undefined || !rootsContext.allowedRoots.includes(resolved)) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: `Assigned root '${rawBoundRoot}' for checklist item '${checklistItem.id}' is outside the calling thread's allowed workspace roots.`,
+        });
+      }
+      boundRoot = resolved;
+    } else {
+      boundRoot = rootsContext.defaultRoot;
+    }
+  }
+  const caseInsensitive =
+    isWindowsShapedRoot(boundRoot) || (yield* HostProcess.Platform) === "win32";
+  const realBoundRoot = rootsContext.realPathByAllowedRoot.get(boundRoot);
+  if (checklistItem.files === undefined || checklistItem.files.length === 0) {
+    return {
+      checklistItemId: checklistItem.id,
+      boundRoot,
+      hasExplicitFiles: false,
+      allowedFiles: undefined,
+      caseInsensitive,
+    } satisfies AssignedChecklistScope;
+  }
+  const allowedFiles = new Set<string>();
+  for (const file of checklistItem.files) {
+    const normalized = normalizeAssignedChecklistFilePath(file, {
+      caseInsensitive,
+      boundRoot,
+      realBoundRoot,
+    });
+    if (normalized !== undefined) allowedFiles.add(normalized);
+  }
+  return {
+    checklistItemId: checklistItem.id,
+    boundRoot,
+    hasExplicitFiles: true,
+    allowedFiles,
+    caseInsensitive,
+  } satisfies AssignedChecklistScope;
+});
+
+export const assertPathsWithinAssignedChecklistScope = Effect.fn(
+  "WorkspaceHandlers.assertPathsWithinAssignedChecklistScope",
+)(function* (
+  rootsContext: WorkspaceRootsContext,
+  assignedScope: AssignedChecklistScope,
+  targetCwd: string,
+  options:
+    | { readonly mode: "write"; readonly relativePath: string }
+    | { readonly mode: "verify_root_only" }
+    | { readonly mode: "verify"; readonly paths: ReadonlyArray<string> },
+) {
+  let cwdRelativeToBoundRoot = "";
+  if (options.mode === "write") {
+    if (!isSameAllowedRoot(rootsContext, targetCwd, assignedScope.boundRoot)) {
+      return yield* new OrchestratorMcpFailure({
+        code: "capability_denied",
+        message: `Workspace root '${targetCwd}' is outside the bound root '${assignedScope.boundRoot}' for checklist item '${assignedScope.checklistItemId}'.`,
+      });
+    }
+  } else if (!isSameAllowedRoot(rootsContext, targetCwd, assignedScope.boundRoot)) {
+    const realBoundRoot = rootsContext.realPathByAllowedRoot.get(assignedScope.boundRoot);
+    const relativeCwd =
+      relativeWithinRoot(assignedScope.boundRoot, targetCwd) ??
+      (realBoundRoot !== undefined ? relativeWithinRoot(realBoundRoot, targetCwd) : undefined);
+    if (relativeCwd === undefined) {
+      return yield* new OrchestratorMcpFailure({
+        code: "capability_denied",
+        message: `Requested cwd '${targetCwd}' is outside the bound root '${assignedScope.boundRoot}' for checklist item '${assignedScope.checklistItemId}'.`,
+      });
+    }
+    cwdRelativeToBoundRoot = relativeCwd;
+  }
+
+  if (!assignedScope.hasExplicitFiles || options.mode === "verify_root_only") {
+    return;
+  }
+  const allowedFiles = assignedScope.allowedFiles!;
+  if (options.mode === "write") {
+    const normalized = normalizeAssignedChecklistFilePath(options.relativePath, {
+      caseInsensitive: assignedScope.caseInsensitive,
+    });
+    if (normalized === undefined || !allowedFiles.has(normalized)) {
+      return yield* new OrchestratorMcpFailure({
+        code: "capability_denied",
+        message: `Path '${options.relativePath}' is outside the assigned file scope for checklist item '${assignedScope.checklistItemId}'.`,
+      });
+    }
+    return;
+  }
+
+  const path = yield* Path.Path;
+  const allowMsysDrive = path.sep === "\\" || isWindowsShapedRoot(assignedScope.boundRoot);
+  for (const rawPath of options.paths) {
+    if (rawPath.includes("\0") || rawPath.trim().length === 0) {
+      return yield* new OrchestratorMcpFailure({
+        code: "capability_denied",
+        message: `Verification target '${rawPath}' is outside the assigned file scope for checklist item '${assignedScope.checklistItemId}'.`,
+      });
+    }
+    const sanitized = sanitizePathInput(rawPath, { allowMsysDrive });
+    const candidateForBoundRoot =
+      !isAbsolutePath(sanitized) && cwdRelativeToBoundRoot.length > 0
+        ? `${cwdRelativeToBoundRoot}/${sanitized}`
+        : sanitized;
+    const resolved = yield* resolveInsideWorkspace(
+      assignedScope.boundRoot,
+      candidateForBoundRoot,
+    ).pipe(
+      Effect.mapError(
+        () =>
+          new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: `Verification target '${rawPath}' is outside the assigned file scope for checklist item '${assignedScope.checklistItemId}'.`,
+          }),
+      ),
+    );
+    const normalized = normalizeAssignedChecklistFilePath(resolved.relative, {
+      caseInsensitive: assignedScope.caseInsensitive,
+    });
+    if (normalized === undefined || !allowedFiles.has(normalized)) {
+      return yield* new OrchestratorMcpFailure({
+        code: "capability_denied",
+        message: `Verification target '${rawPath}' is outside the assigned file scope for checklist item '${assignedScope.checklistItemId}'.`,
+      });
+    }
+  }
+});
+
 const directoryFingerprint = Effect.fn("WorkspaceHandlers.directoryFingerprint")(function* (
   rootAbsolute: string,
 ) {
@@ -1795,6 +2005,50 @@ const isBinaryBytes = (bytes: Uint8Array): boolean => {
     if (bytes[index] === 0) return true;
   }
   return false;
+};
+
+const workspaceReadUtf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+const binaryReadUnsupportedFailure = (input: {
+  readonly path: string;
+  readonly reason: string;
+  readonly sliceLabel?: string | undefined;
+}): OrchestratorMcpFailure =>
+  invalidRequest(
+    JSON.stringify({
+      status: "unsupported",
+      operation: "ec_ws_read",
+      ...(input.sliceLabel === undefined ? {} : { slice: input.sliceLabel }),
+      path: input.path,
+      reason: input.reason,
+      needed:
+        "UTF-8 text file without NUL bytes; inspect binary files with a binary-aware tool instead of ec_ws_read.",
+    }),
+  );
+
+const decodeWorkspaceReadText = (input: {
+  readonly bytes: Uint8Array;
+  readonly path: string;
+  readonly sliceLabel?: string | undefined;
+}): Effect.Effect<string, OrchestratorMcpFailure> => {
+  if (isBinaryBytes(input.bytes) || input.bytes.includes(0)) {
+    return Effect.fail(
+      binaryReadUnsupportedFailure({
+        path: input.path,
+        sliceLabel: input.sliceLabel,
+        reason: "Binary file detected (contains NUL bytes) before UTF-8 decoding.",
+      }),
+    );
+  }
+  return Effect.try({
+    try: () => workspaceReadUtf8Decoder.decode(input.bytes),
+    catch: () =>
+      binaryReadUnsupportedFailure({
+        path: input.path,
+        sliceLabel: input.sliceLabel,
+        reason: "Binary or non-UTF-8 file detected (invalid UTF-8 byte sequence).",
+      }),
+  });
 };
 
 const isBinaryText = (text: string) => text.slice(0, 1024).includes("\u0000");
@@ -4224,7 +4478,10 @@ const handlers = {
                 `'${singlePath}' is ${bytes.byteLength} bytes; reads are capped at ${MAX_READ_FILE_BYTES} bytes. Use ec_ws_search to locate the section you need.`,
               );
             }
-            const text = Buffer.from(bytes).toString("utf8");
+            const text = yield* decodeWorkspaceReadText({
+              bytes,
+              path: scope.relative,
+            });
             const mtimeMs = Option.getOrUndefined(info.mtime)?.getTime() ?? 0;
             const loaded: LoadedReadFile = {
               sizeBytes: bytes.byteLength,
@@ -4367,7 +4624,11 @@ const handlers = {
                 );
               }
               aggregateSourceBytes += bytes.byteLength;
-              const text = Buffer.from(bytes).toString("utf8");
+              const text = yield* decodeWorkspaceReadText({
+                bytes,
+                path: scope.relative,
+                sliceLabel,
+              });
               const mtimeMs = Option.getOrUndefined(info.mtime)?.getTime() ?? 0;
               loaded = {
                 sizeBytes: bytes.byteLength,
@@ -4643,16 +4904,76 @@ const handlers = {
     (input: Tool.Parameters<typeof WorkspaceToolkit.tools.ec_ws_replace>) =>
       Effect.gen(function* () {
         const creating = input.old === "";
-        const { root } = yield* resolveSelectedWritableWorkspaceRoot(input.root, creating);
-        const authority = creating
-          ? yield* acquireSelectedWorkspaceAuthority(input.root, root)
-          : undefined;
+        const { root, context: rootsContext } = yield* resolveSelectedWritableWorkspaceRoot(
+          input.root,
+          creating,
+        );
         const targetScope = creating
           ? yield* resolveCreateTarget(root, input.path)
           : yield* resolveInsideWorkspace(root, input.path);
         if (targetScope.relative.length === 0) {
           return yield* invalidRequest(`Path '${input.path}' is not a file in the workspace.`);
         }
+        const invocation = yield* McpInvocationContext.McpInvocationContext;
+        const callerId = invocation.thread?.threadId;
+        const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+        let teamScope: Effect.Success<ReturnType<typeof teamScratchpadScope>> | undefined;
+        if (callerId !== undefined && Option.isSome(serverConfig)) {
+          const teamThreadId = yield* resolveTeamThreadId(callerId);
+          if (teamThreadId !== null) {
+            teamScope = yield* teamScratchpadScope(teamThreadId).pipe(
+              Effect.provideService(ServerConfig.ServerConfig, serverConfig.value),
+            );
+            if (callerId !== teamThreadId) {
+              const delegatedTask = yield* findTeamDelegatedTaskContextByChildThread(
+                teamScope,
+                callerId,
+              ).pipe(
+                Effect.mapError(
+                  () =>
+                    new OrchestratorMcpFailure({
+                      code: "capability_denied",
+                      message: "Delegated task assignment could not be verified; write denied.",
+                    }),
+                ),
+              );
+              if (delegatedTask?.checklistItemId !== undefined) {
+                const checklist = yield* readTeamChecklist(teamScope, {
+                  projectEvidence: false,
+                }).pipe(
+                  Effect.mapError(
+                    () =>
+                      new OrchestratorMcpFailure({
+                        code: "capability_denied",
+                        message: `Assigned checklist item '${delegatedTask.checklistItemId}' could not be read; write denied.`,
+                      }),
+                  ),
+                );
+                const assignedItem = checklist.items.find(
+                  (entry) => entry.id === delegatedTask.checklistItemId,
+                );
+                if (assignedItem === undefined) {
+                  return yield* new OrchestratorMcpFailure({
+                    code: "capability_denied",
+                    message: `Assigned checklist item '${delegatedTask.checklistItemId}' was not found; write denied.`,
+                  });
+                }
+                const assignedScope = yield* resolveAssignedChecklistScope(
+                  rootsContext,
+                  assignedItem,
+                  delegatedTask.root,
+                );
+                yield* assertPathsWithinAssignedChecklistScope(rootsContext, assignedScope, root, {
+                  mode: "write",
+                  relativePath: targetScope.relative,
+                });
+              }
+            }
+          }
+        }
+        const authority = creating
+          ? yield* acquireSelectedWorkspaceAuthority(input.root, root)
+          : undefined;
         const files = yield* WorkspaceFileSystem.WorkspaceFileSystem;
         const pending =
           authority !== undefined
@@ -4675,25 +4996,14 @@ const handlers = {
                   ),
                 )
             : undefined;
-        let overlaps: ReadonlyArray<TeamReservationOverlap> = [];
-        const invocation = yield* McpInvocationContext.McpInvocationContext;
-        const callerId = invocation.thread?.threadId;
-        const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
-        if (callerId !== undefined && Option.isSome(serverConfig)) {
-          const teamThreadId = yield* resolveTeamThreadId(callerId);
-          if (teamThreadId !== null) {
-            overlaps = yield* teamScratchpadScope(teamThreadId).pipe(
-              Effect.flatMap((teamScope) =>
-                findOverlappingTeamReservations(teamScope, {
-                  root,
-                  files: [targetScope.relative],
-                  excludeOwnerThreadId: callerId,
-                }),
-              ),
-              Effect.provideService(ServerConfig.ServerConfig, serverConfig.value),
-            );
-          }
-        }
+        const overlaps: ReadonlyArray<TeamReservationOverlap> =
+          teamScope !== undefined && callerId !== undefined && Option.isSome(serverConfig)
+            ? yield* findOverlappingTeamReservations(teamScope, {
+                root,
+                files: [targetScope.relative],
+                excludeOwnerThreadId: callerId,
+              }).pipe(Effect.provideService(ServerConfig.ServerConfig, serverConfig.value))
+            : [];
         const blocking = overlaps.find((item) => item.reservation.mode === "block");
         if (blocking !== undefined) {
           const ownerDisplay = blocking.reservation.ownerLabel

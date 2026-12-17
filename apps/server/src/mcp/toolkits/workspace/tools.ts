@@ -103,7 +103,7 @@ export const WorkspaceToolkit = Toolkit.make(
   }),
   workspaceTool("ec_ws_search", {
     title: "Search workspace",
-    description: "Regex/literal:true. files_only: group/glob.",
+    description: "Text regex/literal:true; files_only: count/glob.",
     parameters: {
       files_only: Schema.optional(Schema.Boolean),
       query: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500))),
@@ -145,7 +145,7 @@ export const WorkspaceToolkit = Toolkit.make(
   }).annotate(UnadvertisedAliases, new Set(["include_diagnostics", "includeDiagnostics"])),
   workspaceTool("ec_ws_read", {
     title: "Read slices",
-    description: "1-based, end incl, max_lines wins (def 200). Omit `<line>| ` in ec_ws_replace.",
+    description: "Text 1-based incl, max_lines wins (def200). Omit `<line>| ` in ec_ws_replace.",
     parameters: {
       root: WorkspaceRoot,
       path: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000))),

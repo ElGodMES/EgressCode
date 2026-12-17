@@ -1386,11 +1386,10 @@ describe("delegatedRootContext", () => {
             '`eccode.ec_scratchpad` (`action: "append"`)',
             "`eccode.ec_checklist`",
             'Find `eccode.ec_build_hint` via tool_search. Check with action:"check", absolute path, relative files.',
-            "`eccode.ec_diff` (paths)",
-            "`eccode.ec_verify` (files)",
           ]) {
             expect(orchestrator).toContain(snippet);
           }
+          expect(orchestrator).not.toContain("`eccode.ec_diff` (paths)");
           for (const toolName of ORCHESTRATOR_PREINJECTED_TOOL_NAMES) {
             expect(orchestrator).toContain(`- \`${toolName}(`);
           }

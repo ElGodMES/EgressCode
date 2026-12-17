@@ -33,12 +33,6 @@ import {
 import * as Effect from "effect/Effect";
 
 import { hasHostEnvironmentTag } from "../environment/HostEnvironmentProbe.ts";
-import {
-  DEFAULT_READ_LINES,
-  MAX_BATCH_READ_LINES,
-  MAX_BATCH_READ_SLICES,
-  MAX_READ_LINES,
-} from "./toolkits/workspace/limits.ts";
 
 export {
   delegatedRoleFromPrompt,
@@ -457,44 +451,26 @@ const LEAF_INSPECTOR_TOOL_GUARDRAIL = `You are a leaf Inspector delegate (read-o
 
 const PLANNER_TOOL_SURFACE_GUARDRAIL = `Initial MCP tools: ec_ws_map, ec_ws_search, ec_ws_symbols, ec_ws_read, ec_lesson_*, ec_scratchpad, ec_checklist, ec_build_hint, delegate_task, task_status. PR, issue, CI, preview, theme, and workbench tools are omitted up front; use tool_search when deferred. Never call run_command or mcp_filesystem_* (permission denials abort ACP turns; use ec_ws_*).`;
 
+// Workspace read/search/verify limits live in the shared static ecAgentContract section.
 const INSPECTOR_TOOL_MAP = [
   "Native -> eccode tools (`eccode.*`):",
-  "- Search -> `eccode.ec_ws_search` (limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend] spans).",
-  `- Read -> \`eccode.ec_ws_read\` (<=${MAX_BATCH_READ_SLICES} slices/call, max_lines<=${MAX_READ_LINES} (default ${DEFAULT_READ_LINES}, ${MAX_BATCH_READ_LINES}-line batch cap), { path, symbol, context_lines? }, force: true only to reread, omit \`<line>| \`).`,
   "- Tree/symbols/recent -> `eccode.ec_ws_map`, `eccode.ec_ws_symbols`, `eccode.ec_ws_recent`.",
   '- Shared context -> `eccode.ec_scratchpad` (`action: "read"` only).',
 ].join("\n");
-const WORKSPACE_SEARCH_GUIDE =
-  "`ec_ws_search`: limit=20, context_lines=1 (<=5), cursor:string, [kind name Lstart-Lend].";
-const WORKSPACE_READ_GUIDE = `\`ec_ws_read\`: <=${MAX_BATCH_READ_SLICES} slices/call, max_lines<=${MAX_READ_LINES} (${DEFAULT_READ_LINES} def/${MAX_BATCH_READ_LINES} batch), {path,symbol,context_lines?}, force:true to reread.`;
-const VERIFY_GUIDE = "`ec_verify(files) ec_verify_diff(paths) ec_diff(paths,cursor:string)`.";
 
 const PLANNER_TOOL_MAP = [
   "Native -> eccode tools:",
   '- `ec_checklist`, `ec_scratchpad` (`action: "append"`), `ec_build_hint`.',
-  "- `ec_ws_map`, `ec_ws_symbols` (defs/refs).",
-  `- ${WORKSPACE_SEARCH_GUIDE}`,
-  `- ${WORKSPACE_READ_GUIDE}`,
 ].join("\n");
 
 const CODER_TOOL_MAP = [
   "Native -> eccode tools:",
-  `- ${WORKSPACE_SEARCH_GUIDE}`,
-  `- ${WORKSPACE_READ_GUIDE}`,
-  "- `ec_ws_replace`: multi-line, omit `<line>| `.",
-  `- ${VERIFY_GUIDE}`,
   '- `ec_scratchpad` (`action: "append"`), `ec_checklist`.',
   "- Do not build. Find `ec_build_hint` via tool_search. Check with absolute path + relative files. Report blockers.",
   "- Use ec_lesson_add only for recurring pitfalls.",
 ].join("\n");
 
-const REVIEWER_TOOL_MAP = [
-  "Native -> eccode tools:",
-  `- ${VERIFY_GUIDE}`,
-  '- `ec_checklist` ("read" only).',
-  `- ${WORKSPACE_SEARCH_GUIDE}`,
-  `- ${WORKSPACE_READ_GUIDE}`,
-].join("\n");
+const REVIEWER_TOOL_MAP = ["Native -> eccode tools:", '- `ec_checklist` ("read" only).'].join("\n");
 
 const DELEGATED_CHECKPOINT_GUIDANCE =
   'Checkpoint: only after a source-backed finding or verification changing the next step, call ec_scratchpad(action: "append", kind: "checkpoint", root: <primary root>, files: [<one canonical relative file>], verified: false) with one-line Finding:, Evidence:, and Next:, then put Checkpoint: <entryId> alone on line 1 of final handoff. Do not checkpoint routine reads, guesses, or repeated observations.';
