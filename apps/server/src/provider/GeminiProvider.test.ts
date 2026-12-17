@@ -16,6 +16,9 @@ import {
   RunId,
   ThreadId,
   TrimmedNonEmptyString,
+  type OrchestrationV2AppThread,
+  type OrchestrationV2ProviderThread,
+  type OrchestrationV2Run,
   type ServerProvider,
   type ServerSettings,
 } from "@egresscode/contracts";
@@ -23,7 +26,11 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
 import type * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
-import { OpenAIAccounting } from "@egresscode/provider-openai/server";
+import {
+  OpenAIAccounting,
+  OpenAIProviderHost,
+  type OpenAIThreadAuthority,
+} from "@egresscode/provider-openai/server";
 import * as TestProviderHost from "@egresscode/provider-testing/TestProviderHost";
 import { it as effectIt } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
@@ -31,6 +38,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
@@ -40,20 +48,26 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import { describe, expect } from "vite-plus/test";
 
+import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import * as GeminiAccountingServer from "../usage/GeminiAccounting.ts";
 import * as OpenAIAccountingServer from "../usage/OpenAIAccounting.ts";
 import { GeminiDriver } from "./Drivers/GeminiDriver.ts";
+import { authorizeGeminiToolExecution, buildAuthorizedGeminiTools } from "./GeminiToolPolicy.ts";
 import {
   buildVertexCountTokensUrl,
   buildVertexExpressCountTokensUrl,
   buildVertexExpressStreamGenerateContentUrl,
   buildVertexStreamGenerateContentUrl,
+  GEMINI_DRIVER_KIND,
   GeminiTestTransport,
   redactGeminiSecrets,
   type GeminiTestTransportService,
 } from "./GeminiVertexClient.ts";
+import * as OpenAICommandHostLive from "./OpenAICommandHostLive.ts";
 import { deriveProviderInstanceConfigMap } from "./ProviderInstanceRegistryHydration.ts";
 
 const makeSseStream = (
@@ -137,13 +151,17 @@ const makeTurnInput = (input: {
   readonly attemptId: RunAttemptId;
   readonly runOrdinal: number;
   readonly runtimeMode?: "approval-required" | "auto-accept-edits" | "full-access";
+  readonly maxRuntimeMode?: "approval-required" | "auto-accept-edits" | "full-access";
+  readonly interactionMode?: "default" | "plan";
+  readonly projectId?: ProjectId;
+  readonly cwd?: string;
 }): Parameters<ProviderAdapter.ProviderAdapterV2SessionRuntime["startTurn"]>[0] => ({
   threadId: input.threadId,
   appThread: {
     createdBy: "user",
     creationSource: "web",
     id: input.threadId,
-    projectId: ProjectId.make("proj:gemini-test"),
+    projectId: input.projectId ?? ProjectId.make("proj:gemini-test"),
     title: TrimmedNonEmptyString.make("Gemini test thread"),
     providerInstanceId: input.instanceId,
     modelSelection: {
@@ -151,7 +169,7 @@ const makeTurnInput = (input: {
       model: input.model,
     },
     runtimeMode: input.runtimeMode ?? "approval-required",
-    interactionMode: "default",
+    interactionMode: input.interactionMode ?? "default",
     branch: null,
     worktreePath: null,
     activeProviderThreadId: input.providerThread.id,
@@ -181,8 +199,9 @@ const makeTurnInput = (input: {
   },
   runtimePolicy: {
     runtimeMode: input.runtimeMode ?? "approval-required",
-    interactionMode: "default",
-    cwd: "/workspace",
+    ...(input.maxRuntimeMode !== undefined ? { maxRuntimeMode: input.maxRuntimeMode } : {}),
+    interactionMode: input.interactionMode ?? "default",
+    cwd: input.cwd ?? "/workspace",
   },
   message: {
     messageId: MessageId.make(`msg:${input.runId}`),
@@ -3570,5 +3589,729 @@ describe("GeminiProvider (Vertex AI standalone provider)", () => {
           expect(turn15FirstStream).not.toContain("thoughtSignature");
         }).pipe(Effect.provide(layer), Effect.provideService(GeminiTestTransport, transport));
       }),
+  );
+
+  effectIt.effect(
+    "executes two Gemini run_command calls in Full Access without approval events via real OpenAICommandHostLive, and honors live downgrade, live upgrade, ceiling, missing authority, and supervised MCP denial",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const workspaceDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-gemini-fa-cmd-" });
+          const instanceId = ProviderInstanceId.make("vertex-primary");
+          const threadId = ThreadId.make("thread:gemini-fa-cmd");
+          const projectId = ProjectId.make("proj:gemini-fa-cmd");
+          const mcpToken = "ec-gemini-live-mcp-token";
+          const mcpProviderSessionId = "11111111-2222-4333-8444-555555555555";
+          const now = DateTime.makeUnsafe("2026-12-16T00:00:00.000Z");
+
+          let liveAuthority: OpenAIThreadAuthority = {
+            threadId,
+            projectId,
+            deleted: false,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            worktreePath: null,
+            isSubagent: false,
+            isLinkedEnvironment: false,
+            isIsolatedWorkspace: false,
+            workspaceRoot: workspaceDir,
+            delegatedRoles: [],
+            isIndependentReviewer: false,
+          };
+          let currentProviderThread: OrchestrationV2ProviderThread | undefined;
+          let currentRun: OrchestrationV2Run | undefined;
+          let currentThread: OrchestrationV2AppThread = {
+            createdBy: "user",
+            creationSource: "web",
+            id: threadId,
+            projectId,
+            title: TrimmedNonEmptyString.make("Gemini Full Access Command Thread"),
+            providerInstanceId: instanceId,
+            modelSelection: { instanceId, model: "gemini-3.5-flash" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: {
+              rootThreadId: threadId,
+              parentThreadId: null,
+              relationshipToParent: null,
+            },
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          };
+
+          const streamBodies: Array<Record<string, unknown>> = [];
+          let activeScenario:
+            | "two_commands"
+            | "mid_turn_downgrade"
+            | "mid_turn_upgrade"
+            | "forged_under_ceiling"
+            | "forged_no_authority"
+            | "supervised_mcp_decline" = "two_commands";
+          let scenarioStep = 0;
+
+          const fakeMcp = yield* startFakeMcpServer((name) => {
+            if (activeScenario === "mid_turn_upgrade" && name === "ec_ws_read") {
+              liveAuthority = { ...liveAuthority, runtimeMode: "full-access" };
+              currentThread = { ...currentThread, runtimeMode: "full-access" };
+              return "mcp-read-ok";
+            }
+            return "mcp-edit-applied";
+          });
+
+          const transport: GeminiTestTransportService = {
+            getAccessToken: () => "ya29.gemini-fa-token",
+            fetch: async (urlInput, init) => {
+              const url = String(urlInput);
+              const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+              if (url.endsWith(":countTokens")) {
+                return new Response(JSON.stringify({ totalTokens: 64 }), { status: 200 });
+              }
+              if (!url.includes(":streamGenerateContent?alt=sse")) {
+                return new Response("not found", { status: 404 });
+              }
+              streamBodies.push(body);
+              scenarioStep += 1;
+
+              const makeModelResponse = (parts: ReadonlyArray<Record<string, unknown>>): Response =>
+                new Response(
+                  makeSseStream([
+                    {
+                      responseId: `resp_${activeScenario}_${scenarioStep}`,
+                      candidates: [
+                        {
+                          content: { role: "model", parts },
+                          finishReason: "STOP",
+                        },
+                      ],
+                      usageMetadata: {
+                        promptTokenCount: 64,
+                        cachedContentTokenCount: 0,
+                        candidatesTokenCount: 32,
+                        thoughtsTokenCount: 0,
+                      },
+                    },
+                  ]),
+                  { status: 200, headers: { "Content-Type": "text/event-stream" } },
+                );
+
+              if (activeScenario === "two_commands") {
+                if (scenarioStep === 1) {
+                  return makeModelResponse([
+                    {
+                      functionCall: {
+                        id: "cmd-call-1",
+                        name: "run_command",
+                        args: {
+                          command: process.execPath,
+                          args: ["-e", "console.log('gemini-cmd-one')"],
+                        },
+                      },
+                    },
+                  ]);
+                }
+                if (scenarioStep === 2) {
+                  return makeModelResponse([
+                    {
+                      functionCall: {
+                        id: "cmd-call-2",
+                        name: "run_command",
+                        args: {
+                          command: process.execPath,
+                          args: ["-e", "console.log('gemini-cmd-two')"],
+                        },
+                      },
+                    },
+                  ]);
+                }
+                return makeModelResponse([{ text: "Both local commands completed." }]);
+              }
+
+              if (activeScenario === "mid_turn_downgrade") {
+                if (scenarioStep === 1) {
+                  return makeModelResponse([
+                    {
+                      functionCall: {
+                        id: "dg-call-1",
+                        name: "run_command",
+                        args: {
+                          command: process.execPath,
+                          args: ["-e", "console.log('before-downgrade')"],
+                        },
+                      },
+                    },
+                  ]);
+                }
+                if (scenarioStep === 2) {
+                  // Downgrade live authority before the second command executes.
+                  liveAuthority = { ...liveAuthority, runtimeMode: "approval-required" };
+                  currentThread = { ...currentThread, runtimeMode: "approval-required" };
+                  return makeModelResponse([
+                    {
+                      functionCall: {
+                        id: "dg-call-2",
+                        name: "run_command",
+                        args: {
+                          command: process.execPath,
+                          args: ["-e", "console.log('must-not-run')"],
+                        },
+                      },
+                    },
+                  ]);
+                }
+                return makeModelResponse([{ text: "Stopped after downgrade." }]);
+              }
+
+              if (activeScenario === "mid_turn_upgrade") {
+                if (scenarioStep === 1) {
+                  return makeModelResponse([
+                    {
+                      functionCall: {
+                        id: "ug-read-1",
+                        name: "ec_ws_read",
+                        args: { path: "src/app.ts" },
+                      },
+                    },
+                  ]);
+                }
+                if (scenarioStep === 2) {
+                  return makeModelResponse([
+                    {
+                      functionCall: {
+                        id: "ug-cmd-1",
+                        name: "run_command",
+                        args: {
+                          command: process.execPath,
+                          args: ["-e", "console.log('after-upgrade')"],
+                        },
+                      },
+                    },
+                  ]);
+                }
+                if (scenarioStep === 3) {
+                  return makeModelResponse([
+                    {
+                      functionCall: {
+                        id: "ug-edit-1",
+                        name: "ec_ws_replace",
+                        args: { path: "src/app.ts", oldText: "a", newText: "b" },
+                      },
+                    },
+                  ]);
+                }
+                return makeModelResponse([{ text: "Completed after upgrade." }]);
+              }
+
+              if (
+                activeScenario === "forged_under_ceiling" ||
+                activeScenario === "forged_no_authority"
+              ) {
+                if (scenarioStep === 1) {
+                  return makeModelResponse([
+                    {
+                      functionCall: {
+                        id: "forged-cmd-1",
+                        name: "run_command",
+                        args: {
+                          command: process.execPath,
+                          args: ["-e", "console.log('must-not-execute')"],
+                        },
+                      },
+                    },
+                  ]);
+                }
+                return makeModelResponse([{ text: "Blocked by policy." }]);
+              }
+
+              // supervised_mcp_decline
+              if (scenarioStep === 1) {
+                return makeModelResponse([
+                  {
+                    functionCall: {
+                      id: "edit-call-1",
+                      name: "ec_ws_replace",
+                      args: { path: "src/app.ts", oldText: "a", newText: "b" },
+                    },
+                  },
+                ]);
+              }
+              return makeModelResponse([{ text: "Edit declined." }]);
+            },
+          };
+
+          const settingsLayer = makeSettingsLayer({
+            ...DEFAULT_SERVER_SETTINGS,
+            geminiApiBudget: {
+              monthlySpendLimitMicroUsd: 5_000_000,
+              billingPeriodAnchorDay: 1,
+              maxConcurrentRequests: 2,
+              maxOutputTokens: 4_096,
+            },
+          });
+
+          const projectionsLayer = Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            findThread: () => Effect.sync(() => currentThread),
+            getRun: () => Effect.sync(() => currentRun),
+            getThreadRecords: ((_tid, _fields, filter) =>
+              Effect.sync(() => {
+                const list = currentProviderThread ? [currentProviderThread] : [];
+                const ids = filter?.providerThreadIds;
+                return {
+                  providerThreads: ids ? list.filter((pt) => ids.includes(pt.id)) : list,
+                };
+              })) as ProjectionStore.ProjectionStoreV2Shape["getThreadRecords"],
+          });
+          const projectStoreLayer = Layer.mock(ProjectStore.ProjectStoreV2)({
+            get: () =>
+              Effect.succeedSome({
+                projectId,
+                title: "Gemini Local Cmd Workspace",
+                hasCustomTitle: false,
+                workspaceRoot: workspaceDir,
+                defaultModelSelection: null,
+                defaultThreadEnvMode: null,
+                autoPull: false,
+                faviconPath: null,
+                projectIcon: null,
+                scripts: [],
+                pinnedAt: null,
+                archivedAt: null,
+                createdAt: "2026-12-16T00:00:00.000Z" as never,
+                updatedAt: "2026-12-16T00:00:00.000Z" as never,
+                deletedAt: null,
+              }),
+          });
+          const mcpRegistryLayer = Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+            resolve: (token) =>
+              Effect.sync(() =>
+                token === mcpToken
+                  ? {
+                      environmentId: EnvironmentId.make("env-local"),
+                      thread: {
+                        threadId,
+                        providerInstanceId: instanceId,
+                        providerSessionId: mcpProviderSessionId,
+                      },
+                      client: undefined,
+                      issuedAt: 1,
+                      requestNamespace: "test",
+                      capabilities: new Set(["orchestration"] as const),
+                    }
+                  : undefined,
+              ),
+          });
+          const commandHostLayer = OpenAICommandHostLive.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                projectionsLayer,
+                projectStoreLayer,
+                mcpRegistryLayer,
+                NodeServices.layer,
+              ),
+            ),
+          );
+          const providerHostLayer = Layer.succeed(OpenAIProviderHost, {
+            resolveThreadIdentity: () => Effect.succeed({ threadId, projectId }),
+            resolveThreadAuthority: () => Effect.sync(() => liveAuthority),
+          });
+
+          const buildLayer = (includeProviderHost: boolean) => {
+            const base = Layer.mergeAll(
+              Sqlite.layerMemory,
+              settingsLayer,
+              NodeCrypto.layer,
+              NodeServices.layer,
+              McpProviderSessions.layer,
+              commandHostLayer,
+              ...(includeProviderHost ? [providerHostLayer] : []),
+              TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
+            );
+            return GeminiAccountingServer.layerLive.pipe(Layer.provideMerge(base));
+          };
+
+          const runScenario = (options: {
+            readonly scenario: typeof activeScenario;
+            readonly runId: string;
+            readonly attemptId: string;
+            readonly ordinal: number;
+            readonly runtimeMode: "approval-required" | "full-access";
+            readonly maxRuntimeMode?: "auto-accept-edits";
+            readonly includeProviderHost?: boolean;
+          }) =>
+            Effect.gen(function* () {
+              activeScenario = options.scenario;
+              scenarioStep = 0;
+              const startBodyIdx = streamBodies.length;
+
+              const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+              yield* mcpSessions.set({
+                environmentId: EnvironmentId.make("env-local"),
+                threadId,
+                providerInstanceId: instanceId,
+                providerSessionId: mcpProviderSessionId,
+                endpoint: fakeMcp.url,
+                authorizationHeader: `Bearer ${mcpToken}`,
+                browserToolsAvailable: false,
+              });
+
+              const instance = yield* GeminiDriver.create({
+                instanceId,
+                displayName: "Vertex Primary",
+                enabled: true,
+                environment: [],
+                config: { enabled: true, authMode: "adc", gcpProjectId: "coding-proj-42" },
+              });
+              const runtime = yield* instance.orchestrationAdapter.openSession({
+                providerSessionId: ProviderSessionId.make(`sess:${options.runId}`),
+                threadId,
+                modelSelection: { instanceId, model: "gemini-3.5-flash" },
+                runtimePolicy: {
+                  runtimeMode: options.runtimeMode,
+                  ...(options.maxRuntimeMode ? { maxRuntimeMode: options.maxRuntimeMode } : {}),
+                  interactionMode: "default",
+                  cwd: workspaceDir,
+                },
+              });
+              const providerThread = yield* runtime.ensureThread({
+                threadId,
+                modelSelection: { instanceId, model: "gemini-3.5-flash" },
+                runtimePolicy: {
+                  runtimeMode: options.runtimeMode,
+                  ...(options.maxRuntimeMode ? { maxRuntimeMode: options.maxRuntimeMode } : {}),
+                  interactionMode: "default",
+                  cwd: workspaceDir,
+                },
+              });
+
+              const runId = RunId.make(options.runId);
+              const attemptId = RunAttemptId.make(options.attemptId);
+              currentProviderThread = { ...providerThread, driver: GEMINI_DRIVER_KIND };
+              currentThread = {
+                ...currentThread,
+                runtimeMode: options.runtimeMode,
+                activeProviderThreadId: providerThread.id,
+              };
+              currentRun = {
+                id: runId,
+                threadId,
+                ordinal: PositiveInt.make(options.ordinal),
+                providerInstanceId: instanceId,
+                modelSelection: { instanceId, model: "gemini-3.5-flash" },
+                providerThreadId: providerThread.id,
+                userMessageId: MessageId.make(`msg:${options.runId}`),
+                rootNodeId: NodeId.make(`node:${options.runId}`),
+                activeAttemptId: attemptId,
+                status: "running",
+                requestedAt: now,
+                startedAt: now,
+                completedAt: null,
+                checkpointId: null,
+                contextHandoffId: null,
+              };
+
+              const seenApprovalRequests: Array<string> = [];
+              const eventsFiber = yield* Effect.forkChild(
+                collectUntilTerminal(runtime, (event) =>
+                  Effect.gen(function* () {
+                    if (
+                      event.type === "runtime_request.updated" &&
+                      event.runtimeRequest.status === "pending"
+                    ) {
+                      seenApprovalRequests.push(event.runtimeRequest.kind);
+                      yield* runtime.respondToRuntimeRequest({
+                        requestId: event.runtimeRequest.id,
+                        decision: "decline",
+                      });
+                    }
+                  }),
+                ),
+              );
+
+              yield* runtime.startTurn(
+                makeTurnInput({
+                  threadId,
+                  providerThread,
+                  instanceId,
+                  model: "gemini-3.5-flash",
+                  text: `Run scenario ${options.scenario}`,
+                  runId,
+                  attemptId,
+                  runOrdinal: options.ordinal,
+                  runtimeMode: options.runtimeMode,
+                  ...(options.maxRuntimeMode ? { maxRuntimeMode: options.maxRuntimeMode } : {}),
+                  projectId,
+                  cwd: workspaceDir,
+                }),
+              );
+
+              const events = yield* Fiber.join(eventsFiber);
+              return {
+                events,
+                seenApprovalRequests,
+                bodies: streamBodies.slice(startBodyIdx),
+              };
+            }).pipe(
+              Effect.provide(buildLayer(options.includeProviderHost ?? true)),
+              Effect.provideService(GeminiTestTransport, transport),
+            );
+
+          // 1) Eligible Full Access Gemini root executes two harmless run_command calls with zero approvals.
+          const twoCmds = yield* runScenario({
+            scenario: "two_commands",
+            runId: "run:fa-two-cmds",
+            attemptId: "attempt:fa-two-cmds",
+            ordinal: 1,
+            runtimeMode: "full-access",
+          });
+          const twoCmdsTerminal = twoCmds.events.find((e) => e.type === "turn.terminal");
+          expect(twoCmdsTerminal?.type === "turn.terminal" && twoCmdsTerminal.status).toBe(
+            "completed",
+          );
+          expect(twoCmds.seenApprovalRequests).toEqual([]);
+          expect(
+            twoCmds.events.filter(
+              (e) =>
+                e.type === "runtime_request.updated" ||
+                (e.type === "node.updated" && e.node.kind === "approval_request") ||
+                (e.type === "turn_item.updated" && e.turnItem.type === "approval_request"),
+            ),
+          ).toEqual([]);
+
+          const completedCommands = twoCmds.events.filter(
+            (e) =>
+              e.type === "turn_item.updated" &&
+              e.turnItem.type === "command_execution" &&
+              e.turnItem.status === "completed",
+          );
+          expect(completedCommands).toHaveLength(2);
+          const commandOutputs = completedCommands.map((e) =>
+            e.type === "turn_item.updated" && e.turnItem.type === "command_execution"
+              ? { exitCode: e.turnItem.exitCode, output: e.turnItem.output }
+              : null,
+          );
+          expect(commandOutputs[0]?.exitCode).toBe(0);
+          expect(commandOutputs[0]?.output).toContain("gemini-cmd-one");
+          expect(commandOutputs[1]?.exitCode).toBe(0);
+          expect(commandOutputs[1]?.output).toContain("gemini-cmd-two");
+
+          const finalAssistant = twoCmds.events.findLast(
+            (e) => e.type === "message.updated" && e.message.role === "assistant",
+          );
+          expect(
+            finalAssistant?.type === "message.updated" ? finalAssistant.message.text : "",
+          ).toBe("Both local commands completed.");
+
+          // Verify native declaration does not claim explicit one-shot consent is required.
+          const declaredTools = (
+            twoCmds.bodies[0]?.tools as ReadonlyArray<{
+              readonly functionDeclarations?: ReadonlyArray<{
+                readonly name: string;
+                readonly description?: string;
+              }>;
+            }>
+          )?.[0]?.functionDeclarations;
+          const runCmdDecl = declaredTools?.find((d) => d.name === "run_command");
+          expect(runCmdDecl).toBeDefined();
+          expect(runCmdDecl?.description?.toLowerCase()).not.toContain("one-shot");
+
+          // 2) Live downgrade mid-turn executes the first command and denies the second with zero approvals.
+          const downgrade = yield* runScenario({
+            scenario: "mid_turn_downgrade",
+            runId: "run:fa-downgrade",
+            attemptId: "attempt:fa-downgrade",
+            ordinal: 2,
+            runtimeMode: "full-access",
+          });
+          expect(downgrade.seenApprovalRequests).toEqual([]);
+          const downgradeCmdItems = downgrade.events.filter(
+            (e) =>
+              e.type === "turn_item.updated" &&
+              e.turnItem.type === "command_execution" &&
+              e.turnItem.status !== "running",
+          );
+          expect(downgradeCmdItems).toHaveLength(2);
+          expect(
+            downgradeCmdItems[0]?.type === "turn_item.updated" &&
+              downgradeCmdItems[0].turnItem.status,
+          ).toBe("completed");
+          expect(
+            downgradeCmdItems[1]?.type === "turn_item.updated" &&
+              downgradeCmdItems[1].turnItem.status,
+          ).toBe("cancelled");
+          expect(
+            downgradeCmdItems[1]?.type === "turn_item.updated" &&
+              downgradeCmdItems[1].turnItem.type === "command_execution"
+              ? downgradeCmdItems[1].turnItem.output
+              : "",
+          ).toContain("denied");
+
+          // 2b) Live upgrade mid-turn (supervised -> full-access during read) exposes & runs run_command and allows ec_ws_replace with zero approvals.
+          liveAuthority = { ...liveAuthority, runtimeMode: "approval-required" };
+          currentThread = { ...currentThread, runtimeMode: "approval-required" };
+          const upgradeMcpCallsBefore = fakeMcp.toolCalls.length;
+          const upgrade = yield* runScenario({
+            scenario: "mid_turn_upgrade",
+            runId: "run:fa-upgrade",
+            attemptId: "attempt:fa-upgrade",
+            ordinal: 6,
+            runtimeMode: "approval-required",
+          });
+          expect(upgrade.seenApprovalRequests).toEqual([]);
+          const upgradeRound1Decls = (
+            upgrade.bodies[0]?.tools as ReadonlyArray<{
+              readonly functionDeclarations?: ReadonlyArray<{ readonly name: string }>;
+            }>
+          )?.[0]?.functionDeclarations;
+          const upgradeRound2Decls = (
+            upgrade.bodies[1]?.tools as ReadonlyArray<{
+              readonly functionDeclarations?: ReadonlyArray<{ readonly name: string }>;
+            }>
+          )?.[0]?.functionDeclarations;
+          expect(upgradeRound1Decls?.some((d) => d.name === "run_command")).toBe(false);
+          expect(upgradeRound2Decls?.some((d) => d.name === "run_command")).toBe(true);
+          const upgradeCmdItem = upgrade.events.find(
+            (e) =>
+              e.type === "turn_item.updated" &&
+              e.turnItem.type === "command_execution" &&
+              e.turnItem.status !== "running",
+          );
+          expect(
+            upgradeCmdItem?.type === "turn_item.updated" && upgradeCmdItem.turnItem.status,
+          ).toBe("completed");
+          expect(
+            upgradeCmdItem?.type === "turn_item.updated" &&
+              upgradeCmdItem.turnItem.type === "command_execution"
+              ? {
+                  exitCode: upgradeCmdItem.turnItem.exitCode,
+                  output: upgradeCmdItem.turnItem.output,
+                }
+              : null,
+          ).toEqual(
+            expect.objectContaining({
+              exitCode: 0,
+              output: expect.stringContaining("after-upgrade"),
+            }),
+          );
+          expect(fakeMcp.toolCalls.slice(upgradeMcpCallsBefore).map((call) => call.name)).toEqual([
+            "ec_ws_read",
+            "ec_ws_replace",
+          ]);
+          const upgradeEditItem = upgrade.events.find(
+            (e) =>
+              e.type === "turn_item.updated" &&
+              e.turnItem.type === "dynamic_tool" &&
+              e.turnItem.toolName === "ec_ws_replace" &&
+              e.turnItem.status !== "running",
+          );
+          expect(
+            upgradeEditItem?.type === "turn_item.updated" && upgradeEditItem.turnItem.status,
+          ).toBe("completed");
+
+          // Reset live authority to full-access for ceiling & missing-authority checks.
+          liveAuthority = { ...liveAuthority, runtimeMode: "full-access" };
+          currentThread = { ...currentThread, runtimeMode: "full-access" };
+
+          // 3) Managed ceiling (maxRuntimeMode: auto-accept-edits) omits run_command and denies forged calls.
+          const ceiling = yield* runScenario({
+            scenario: "forged_under_ceiling",
+            runId: "run:fa-ceiling",
+            attemptId: "attempt:fa-ceiling",
+            ordinal: 3,
+            runtimeMode: "full-access",
+            maxRuntimeMode: "auto-accept-edits",
+          });
+          expect(ceiling.seenApprovalRequests).toEqual([]);
+          const ceilingDecls = (
+            ceiling.bodies[0]?.tools as ReadonlyArray<{
+              readonly functionDeclarations?: ReadonlyArray<{ readonly name: string }>;
+            }>
+          )?.[0]?.functionDeclarations;
+          expect(ceilingDecls?.some((d) => d.name === "run_command")).toBe(false);
+          const ceilingCmd = ceiling.events.find(
+            (e) => e.type === "turn_item.updated" && e.turnItem.type === "command_execution",
+          );
+          expect(ceilingCmd?.type === "turn_item.updated" && ceilingCmd.turnItem.status).toBe(
+            "cancelled",
+          );
+
+          // 4) Missing live authority omits run_command and denies forged calls.
+          const noAuth = yield* runScenario({
+            scenario: "forged_no_authority",
+            runId: "run:fa-no-auth",
+            attemptId: "attempt:fa-no-auth",
+            ordinal: 4,
+            runtimeMode: "full-access",
+            includeProviderHost: false,
+          });
+          expect(noAuth.seenApprovalRequests).toEqual([]);
+          const noAuthDecls = (
+            noAuth.bodies[0]?.tools as ReadonlyArray<{
+              readonly functionDeclarations?: ReadonlyArray<{ readonly name: string }>;
+            }>
+          )?.[0]?.functionDeclarations;
+          expect(noAuthDecls?.some((d) => d.name === "run_command")).toBe(false);
+          const noAuthCmd = noAuth.events.find(
+            (e) => e.type === "turn_item.updated" && e.turnItem.type === "command_execution",
+          );
+          expect(noAuthCmd?.type === "turn_item.updated" && noAuthCmd.turnItem.status).toBe(
+            "cancelled",
+          );
+
+          // 5) Supervised MCP approval & denial remain intact in approval-required mode.
+          liveAuthority = { ...liveAuthority, runtimeMode: "approval-required" };
+          const mcpCallsBefore = fakeMcp.toolCalls.length;
+          const supervisedDecline = yield* runScenario({
+            scenario: "supervised_mcp_decline",
+            runId: "run:supervised-decline",
+            attemptId: "attempt:supervised-decline",
+            ordinal: 5,
+            runtimeMode: "approval-required",
+          });
+          expect(supervisedDecline.seenApprovalRequests).toEqual(["file-change"]);
+          expect(fakeMcp.toolCalls.length).toBe(mcpCallsBefore);
+          const declinedTool = supervisedDecline.events.find(
+            (e) => e.type === "turn_item.updated" && e.turnItem.type === "dynamic_tool",
+          );
+          expect(declinedTool?.type === "turn_item.updated" && declinedTool.turnItem.status).toBe(
+            "cancelled",
+          );
+
+          // 6) Policy matrix denies run_command in plan, linked, isolated, delegated, and reviewer contexts.
+          const restrictedCases = [
+            { interactionMode: "plan" as const },
+            { isLinkedEnvironment: true },
+            { isIsolatedWorkspace: true },
+            { subagent: true },
+            { delegatedRole: "reviewer" },
+            { runtimeMode: "auto-accept-edits" as const },
+          ];
+          for (const overrides of restrictedCases) {
+            const policy = {
+              runtimeMode: "full-access" as const,
+              interactionMode: "default" as const,
+              subagent: false,
+              hasCommandHost: true,
+              ...overrides,
+            };
+            expect(
+              authorizeGeminiToolExecution({
+                toolName: "run_command",
+                mcpCatalog: [],
+                policy,
+              }).decision,
+            ).toBe("deny");
+            expect(buildAuthorizedGeminiTools({ mcpCatalog: [], policy })).toEqual([]);
+          }
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
   );
 });

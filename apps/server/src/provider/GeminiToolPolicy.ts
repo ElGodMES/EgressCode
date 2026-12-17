@@ -12,7 +12,7 @@ export const GEMINI_LOCAL_RUN_COMMAND_TOOL = "run_command" as const;
 const GEMINI_LOCAL_RUN_COMMAND_DECLARATION: GeminiFunctionDeclaration = {
   name: GEMINI_LOCAL_RUN_COMMAND_TOOL,
   description:
-    "Run a direct local executable with explicit arguments inside the thread's workspace root. Requires explicit one-shot user consent on a local, non-isolated, full-access root.",
+    "Run a direct local executable with explicit arguments inside the thread's workspace root. Available only on a local, non-isolated, non-delegated, full-access root session.",
   parameters: {
     type: "object",
     properties: {
@@ -153,7 +153,7 @@ const REVIEWER_BLOCKED_TOOLS = new Set([
 const DIAGNOSTIC_OR_EXEC_NAME_PATTERN =
   /(?:^|_)(?:verify|diagnostic|diagnostics|exec|execute|shell|command|terminal_write|run_)(?:$|_)/i;
 
-function resolveEffectiveGeminiRuntimeMode(
+export function resolveEffectiveGeminiRuntimeMode(
   runtimeMode: RuntimeMode,
   maxRuntimeMode?: RuntimeMode,
 ): Exclude<RuntimeMode, "auto"> {
@@ -320,13 +320,7 @@ function evaluateGeminiToolPolicy(
           "Local command execution requires a local, non-isolated, non-delegated, full-access root session.",
       };
     }
-    return {
-      decision: "require_approval",
-      category,
-      requestKind: "command",
-      oneShotOnly: true,
-      reason: "Explicit one-shot user approval is required before running a local command.",
-    };
+    return { decision: "allow", category };
   }
 
   if (category === "file_edit") {

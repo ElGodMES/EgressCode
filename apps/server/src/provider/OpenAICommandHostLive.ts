@@ -25,6 +25,8 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
+import { GEMINI_DRIVER_KIND } from "./GeminiVertexClient.ts";
 
 const ACTIVE_COMMAND_RUN_STATUSES = new Set(["running", "starting", "waiting", "interrupting"]);
 const FORCE_KILL_AFTER = Duration.seconds(2);
@@ -114,18 +116,14 @@ export const layer: Layer.Layer<
     const fs = yield* FileSystem.FileSystem;
     const platform = yield* HostProcess.Platform;
     const hostEnv = yield* HostProcess.Environment;
+    const serverSettings = Option.getOrUndefined(
+      yield* Effect.serviceOption(ServerSettingsService),
+    );
 
     const run = Effect.fn("OpenAICommandHostLive.run")(function* (
       input: OpenAICommandRunInput,
       onOutput?: (chunk: string) => void,
     ): Effect.fn.Return<OpenAICommandResult, OpenAICommandError> {
-      if (!input.explicitOneShotConsent) {
-        return yield* new OpenAICommandError({
-          code: "consent_required",
-          detail: "Unconfined host command execution requires explicit one-shot user consent.",
-        });
-      }
-
       const trimmedCommand = input.command.trim();
       if (trimmedCommand.length === 0 || /[\r\n\0]/.test(trimmedCommand)) {
         return yield* new OpenAICommandError({
@@ -199,6 +197,14 @@ export const layer: Layer.Layer<
             "Unconfined host command execution is permitted only on non-plan full-access threads.",
         });
       }
+      const managedMaxRuntimeMode = serverSettings?.managedPolicy?.limits?.maxRuntimeMode;
+      if (managedMaxRuntimeMode !== undefined && managedMaxRuntimeMode !== "full-access") {
+        return yield* new OpenAICommandError({
+          code: "forbidden_context",
+          detail:
+            "Unconfined host command execution is blocked by the managed runtime-mode ceiling.",
+        });
+      }
       if (thread.worktreePath !== null) {
         return yield* new OpenAICommandError({
           code: "forbidden_context",
@@ -227,6 +233,38 @@ export const layer: Layer.Layer<
           code: "stale_attempt",
           detail: "Run or attempt is no longer active; refusing stale command execution.",
         });
+      }
+
+      if (!input.explicitOneShotConsent) {
+        // Without explicit one-shot consent, allow only an active root run bound to a verified Gemini provider thread.
+        const boundProviderThreadId = liveRun.providerThreadId;
+        let verifiedGeminiFullAccess = false;
+        if (
+          boundProviderThreadId !== null &&
+          thread.providerInstanceId === input.instanceId &&
+          thread.activeProviderThreadId === boundProviderThreadId
+        ) {
+          const providerRecords = yield* projections
+            .getThreadRecords(input.threadId, ["providerThreads"], {
+              providerThreadIds: [boundProviderThreadId],
+            })
+            .pipe(Effect.orElseSucceed(() => undefined));
+          const providerThread = providerRecords?.providerThreads.find(
+            (candidate) => candidate.id === boundProviderThreadId,
+          );
+          verifiedGeminiFullAccess =
+            providerThread !== undefined &&
+            providerThread.driver === GEMINI_DRIVER_KIND &&
+            providerThread.appThreadId === input.threadId &&
+            providerThread.ownerNodeId === null &&
+            providerThread.providerInstanceId === input.instanceId;
+        }
+        if (!verifiedGeminiFullAccess) {
+          return yield* new OpenAICommandError({
+            code: "consent_required",
+            detail: "Unconfined host command execution requires explicit one-shot user consent.",
+          });
+        }
       }
 
       const projectOpt = yield* projectStore.get(thread.projectId).pipe(

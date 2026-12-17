@@ -54,6 +54,7 @@ import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
+import { ServerSettingsService } from "../serverSettings.ts";
 import {
   calculateGeminiUsageCost,
   GeminiGateError,
@@ -72,6 +73,7 @@ import {
   authorizeGeminiToolExecution,
   buildAuthorizedGeminiTools,
   GEMINI_LOCAL_RUN_COMMAND_TOOL,
+  resolveEffectiveGeminiRuntimeMode,
   type GeminiToolPolicyContext,
 } from "./GeminiToolPolicy.ts";
 import {
@@ -713,6 +715,7 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
   const commandHost: OpenAICommandHostService | undefined = Option.getOrUndefined(
     yield* Effect.serviceOption(OpenAICommandHost),
   );
+  const serverSettings = Option.getOrUndefined(yield* Effect.serviceOption(ServerSettingsService));
 
   // Per-providerThread conversation histories live across session restarts in this process.
   const threadHistoriesRef = yield* Ref.make(new Map<string, ThreadHistoryState>());
@@ -1394,22 +1397,62 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
                     } satisfies GeminiToolPolicyContext,
                   };
                 }
+                const validAuthority =
+                  authority !== undefined && authority.projectId === input.appThread.projectId
+                    ? authority
+                    : undefined;
+                const managedMaxRuntimeMode = serverSettings?.managedPolicy?.limits?.maxRuntimeMode;
+                const effectiveMaxRuntimeMode =
+                  input.runtimePolicy.maxRuntimeMode !== undefined &&
+                  managedMaxRuntimeMode !== undefined
+                    ? resolveEffectiveGeminiRuntimeMode(
+                        input.runtimePolicy.maxRuntimeMode,
+                        managedMaxRuntimeMode,
+                      )
+                    : (input.runtimePolicy.maxRuntimeMode ?? managedMaxRuntimeMode);
+                const effectiveRuntimeMode = resolveEffectiveGeminiRuntimeMode(
+                  validAuthority?.runtimeMode ?? input.runtimePolicy.runtimeMode,
+                  effectiveMaxRuntimeMode,
+                );
+                const effectiveInteractionMode =
+                  input.runtimePolicy.interactionMode === "plan" ||
+                  validAuthority?.interactionMode === "plan"
+                    ? "plan"
+                    : input.runtimePolicy.interactionMode;
+                const delegatedRole = mcpDelegatedRole ?? input.adaptiveInstructions?.delegatedRole;
+                const normalizedDelegatedRole = delegatedRole?.trim().toLowerCase();
                 const approvedSessionFileEdits = yield* Ref.get(sessionApprovedFileEditsRef);
                 return {
                   deleted: false,
-                  workspaceRoot: authority?.workspaceRoot ?? input.runtimePolicy.cwd,
+                  workspaceRoot: validAuthority?.workspaceRoot ?? input.runtimePolicy.cwd,
                   policy: {
-                    runtimeMode: authority?.runtimeMode ?? input.runtimePolicy.runtimeMode,
-                    maxRuntimeMode: input.runtimePolicy.maxRuntimeMode,
-                    interactionMode:
-                      authority?.interactionMode ?? input.runtimePolicy.interactionMode,
-                    subagent: authority?.isSubagent ?? mcpSubagent,
-                    delegatedRole: authority?.delegatedRoles[0] ?? mcpDelegatedRole,
-                    ancestorRoles: authority?.delegatedRoles.slice(1),
-                    isIndependentReviewer: authority?.isIndependentReviewer,
-                    isLinkedEnvironment: authority?.isLinkedEnvironment,
-                    isIsolatedWorkspace: authority?.isIsolatedWorkspace,
-                    hasCommandHost: commandHost !== undefined && mcpAvailable,
+                    runtimeMode: effectiveRuntimeMode,
+                    maxRuntimeMode: effectiveMaxRuntimeMode,
+                    interactionMode: effectiveInteractionMode,
+                    subagent:
+                      validAuthority?.isSubagent === true ||
+                      mcpSubagent ||
+                      input.appThread.lineage.relationshipToParent === "subagent" ||
+                      input.appThread.delegatedFrom != null,
+                    delegatedRole,
+                    ancestorRoles: validAuthority?.delegatedRoles,
+                    isIndependentReviewer:
+                      validAuthority?.isIndependentReviewer === true ||
+                      normalizedDelegatedRole === "reviewer" ||
+                      normalizedDelegatedRole === "security-reviewer",
+                    isLinkedEnvironment:
+                      validAuthority?.isLinkedEnvironment === true ||
+                      input.appThread.linkOrigin != null ||
+                      input.appThread.delegatedFrom != null,
+                    isIsolatedWorkspace:
+                      validAuthority?.isIsolatedWorkspace === true ||
+                      input.appThread.worktreePath !== null,
+                    hasCommandHost:
+                      commandHost !== undefined &&
+                      mcpAvailable &&
+                      mcpSessionSecretHeader !== undefined &&
+                      mcpProviderSessionId !== undefined &&
+                      validAuthority !== undefined,
                     allowedMarketplaceIds: mcpAllowedMarketplaces,
                     approvedSessionFileEdits,
                   } satisfies GeminiToolPolicyContext,
