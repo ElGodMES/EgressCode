@@ -159,3 +159,44 @@ a case that fails on the previous behavior.
 - Use `docs/user/` for what a feature does, how to start, and unintuitive decisions in product
   language. Update it when usage changes. Keep maintainer setup, release, and debugging in
   `docs/operations/` and installed-server guidance in user docs.
+
+## Build command
+
+After the reviewed commit is pushed.
+
+From `C:\Github\EgressCode`, use PowerShell 5.1.
+
+```powershell
+$out = "release\"
+
+$env:ECCODE_DESKTOP_SIGNED = 'false'
+$env:ECCODE_DESKTOP_SKIP_BUILD = 'false'
+$env:ECCODE_DESKTOP_MOCK_UPDATES = 'false'
+
+.\node_modules\.bin\vp.cmd run dist:desktop:win:x64 --build-version 0.#.## --output-dir $out --keep-stage
+```
+
+Expected installer `release\EgressCode-0.#.##-x64.exe`.
+
+## Confirmed behavior
+
+- [package.json:55](C:/Github/EgressCode/package.json:55) selects Windows, NSIS and x64. No additional platform flags are required.
+- Both [desktop](C:/Github/EgressCode/apps/desktop/package.json:3) and [server](C:/Github/EgressCode/apps/server/package.json:3) are version `0.1.49`. Explicitly pinning that version avoids the [stable-tag override](C:/Github/EgressCode/scripts/lib/tagged-source-version.ts:16).
+- The [packager](C:/Github/EgressCode/scripts/build-desktop-artifact.ts:3973) rebuilds the application and embeds the abbreviated Git HEAD as [`eccodeCommitHash`](C:/Github/EgressCode/scripts/build-desktop-artifact.ts:4200). Electron-builder always receives [`--publish never`](C:/Github/EgressCode/scripts/build-desktop-artifact.ts:4353).
+- The default output is `release/`. [Artifact copying](C:/Github/EgressCode/scripts/build-desktop-artifact.ts:4450) recursively removes conflicting destinations. The fresh commit-specific directory protects existing installers and updater metadata.
+- [Windows prerequisites](C:/Github/EgressCode/docs/operations/development.md:326) include Python 3, Cargo, `x86_64-pc-windows-msvc`, Visual Studio C++ Build Tools, Windows SDK and x64 Spectre libraries. Electron-builder downloads NSIS. The checkout's `vp.cmd` supplies the build entry point. WSL embedding is optional and omitted.
+
+## Read-only verification
+
+Require a successful build exit and the built-in [Windows payload validation](C:/Github/EgressCode/scripts/build-desktop-artifact.ts:4388). Then inspect the installer without executing it.
+
+```powershell
+$exe = Join-Path $out 'EgressCode-0.#.##-x64.exe'
+Get-Item -LiteralPath $exe | Select-Object FullName,Length,LastWriteTime
+Get-FileHash -LiteralPath $exe -Algorithm SHA256
+Get-AuthenticodeSignature -LiteralPath $exe | Select-Object Status
+```
+
+Inspect the retained temporary stage's `app\dist\win-unpacked\resources\app.asar` using the existing [`@electron/asar`](C:/Github/EgressCode/scripts/package.json:17) dependency. Read its embedded package manifest and require `version` and `buildVersion` to equal `0.1.49`, with `eccodeCommitHash` exactly matching `$head`. Reject `unknown`. Confirm the staged installer and copied installer have identical SHA-256 hashes.
+
+**Stop condition** — Report the installer path, size, SHA-256, unsigned status and embedded commit. No publication or version bump. This survey inspected source only. Host prerequisites, existing artifacts and build success remain unverified.
