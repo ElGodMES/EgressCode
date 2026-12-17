@@ -3056,6 +3056,32 @@ describe("GeminiProvider (Vertex AI standalone provider)", () => {
                 });
               }
               if (activePlan.mode === "loop_forever") {
+                if (planStep > 30) {
+                  return new Response(
+                    makeSseStream([
+                      {
+                        responseId: `resp_${activePlan.prefix}_fallback_${planStep}`,
+                        candidates: [
+                          {
+                            content: {
+                              role: "model",
+                              parts: [
+                                { text: "Finite safety fallback after 30 identical rounds." },
+                              ],
+                            },
+                            finishReason: "STOP",
+                          },
+                        ],
+                        usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 15 },
+                      },
+                    ]),
+                    { status: 200, headers: { "Content-Type": "text/event-stream" } },
+                  );
+                }
+                const canonicalArgs =
+                  planStep % 2 === 0
+                    ? { mode: "read", path: `src/stuck_${activePlan.prefix}.ts` }
+                    : { path: `src/stuck_${activePlan.prefix}.ts`, mode: "read" };
                 return new Response(
                   makeSseStream([
                     {
@@ -3074,7 +3100,7 @@ describe("GeminiProvider (Vertex AI standalone provider)", () => {
                                 functionCall: {
                                   id: `fc_${activePlan.prefix}_${planStep}`,
                                   name: "ec_ws_read",
-                                  args: { path: `src/step_${planStep}.ts` },
+                                  args: canonicalArgs,
                                 },
                                 thoughtSignature: `sig_fc_${activePlan.prefix}_${planStep}`,
                               },
@@ -3277,7 +3303,9 @@ describe("GeminiProvider (Vertex AI standalone provider)", () => {
           expect(turn1.turnStreams).toHaveLength(25);
           expect(turn1.terminal?.type === "turn.terminal" && turn1.terminal.status).toBe("failed");
           if (turn1.terminal?.type === "turn.terminal" && turn1.terminal.status === "failed") {
-            expect(turn1.terminal.failure.message).toContain("25 tool rounds");
+            expect(turn1.terminal.failure.message).toContain(
+              "25 consecutive identical tool rounds without progress",
+            );
           }
 
           // 2. Sibling Thread B must not receive Thread A's recovered task.
@@ -3587,6 +3615,597 @@ describe("GeminiProvider (Vertex AI standalone provider)", () => {
           expect(turn15FirstStream).not.toContain("functionResponse");
           expect(turn15FirstStream).not.toContain("failed thought");
           expect(turn15FirstStream).not.toContain("thoughtSignature");
+        }).pipe(Effect.provide(layer), Effect.provideService(GeminiTestTransport, transport));
+      }),
+  );
+
+  effectIt.live(
+    "continues progressing tool rounds past 25 with ordered history and accounting, resets no-progress streaks on input or result changes, and enforces cancellation, quota, and budget limits",
+    () =>
+      Effect.gen(function* () {
+        let pollCounter = 0;
+        const fakeMcp = yield* startFakeMcpServer((_name, args) => {
+          const path = String(args.path ?? "");
+          if (path === "src/poll.ts") {
+            pollCounter += 1;
+            return `poll update #${pollCounter}`;
+          }
+          if (path === "src/constant.ts") {
+            return "constant unchanged output";
+          }
+          return `read ok ${path}`;
+        });
+
+        type ProgressPlan =
+          | {
+              readonly mode: "distinct_reads";
+              readonly totalToolRounds: number;
+              readonly finalReply: string;
+            }
+          | {
+              readonly mode: "changing_results";
+              readonly totalToolRounds: number;
+              readonly finalReply: string;
+            }
+          | {
+              readonly mode: "streak_reset";
+              readonly finalReply: string;
+            }
+          | {
+              readonly mode: "quota_after";
+              readonly failAtStep: number;
+              readonly maxSteps: number;
+            }
+          | { readonly mode: "complete_once"; readonly replyText: string };
+
+        let activePlan: ProgressPlan = { mode: "complete_once", replyText: "unused" };
+        let planStep = 0;
+        let countStepGate:
+          | { readonly afterStreamStep: number; readonly promise: Promise<void> }
+          | undefined;
+
+        const countRequests: Array<Record<string, unknown>> = [];
+        const streamRequests: Array<Record<string, unknown>> = [];
+
+        const makeToolRoundResponse = (
+          prefix: string,
+          step: number,
+          args: Record<string, unknown>,
+        ) =>
+          new Response(
+            makeSseStream([
+              {
+                responseId: `resp_${prefix}_${step}`,
+                candidates: [
+                  {
+                    content: {
+                      role: "model",
+                      parts: [
+                        {
+                          thought: true,
+                          text: `thought ${prefix} #${step}`,
+                          thoughtSignature: `sig_${prefix}_${step}`,
+                        },
+                        {
+                          functionCall: {
+                            id: `fc_${prefix}_${step}`,
+                            name: "ec_ws_read",
+                            args,
+                          },
+                          thoughtSignature: `sig_fc_${prefix}_${step}`,
+                        },
+                      ],
+                    },
+                    finishReason: "STOP",
+                  },
+                ],
+                usageMetadata: {
+                  promptTokenCount: 100,
+                  candidatesTokenCount: 15,
+                  thoughtsTokenCount: 5,
+                },
+              },
+            ]),
+            { status: 200, headers: { "Content-Type": "text/event-stream" } },
+          );
+
+        const makeFinalResponse = (replyText: string) =>
+          new Response(
+            makeSseStream([
+              {
+                responseId: `resp_done_${streamRequests.length}`,
+                candidates: [
+                  {
+                    content: {
+                      role: "model",
+                      parts: [{ text: replyText }],
+                    },
+                    finishReason: "STOP",
+                  },
+                ],
+                usageMetadata: {
+                  promptTokenCount: 100,
+                  candidatesTokenCount: 20,
+                  thoughtsTokenCount: 0,
+                },
+              },
+            ]),
+            { status: 200, headers: { "Content-Type": "text/event-stream" } },
+          );
+
+        const transport: GeminiTestTransportService = {
+          getAccessToken: () => "ya29.progress-token",
+          fetch: async (input, init) => {
+            const url = String(input);
+            const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+            if (url.endsWith(":countTokens")) {
+              if (parsed.systemInstruction !== undefined) {
+                const gate = countStepGate;
+                if (gate && planStep === gate.afterStreamStep) {
+                  await new Promise<void>((resolve, reject) => {
+                    const signal = init?.signal;
+                    if (signal?.aborted) {
+                      reject(new DOMException("Aborted", "AbortError"));
+                      return;
+                    }
+                    const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+                    signal?.addEventListener("abort", onAbort, { once: true });
+                    void gate.promise.then(() => {
+                      signal?.removeEventListener("abort", onAbort);
+                      resolve();
+                    });
+                  });
+                }
+                countRequests.push(parsed);
+              }
+              return new Response(JSON.stringify({ totalTokens: 150 }), { status: 200 });
+            }
+            if (url.includes(":streamGenerateContent?alt=sse")) {
+              streamRequests.push(parsed);
+              planStep += 1;
+              if (activePlan.mode === "distinct_reads") {
+                if (planStep <= activePlan.totalToolRounds) {
+                  return makeToolRoundResponse("distinct", planStep, {
+                    path: `src/file_${planStep}.ts`,
+                  });
+                }
+                return makeFinalResponse(activePlan.finalReply);
+              }
+              if (activePlan.mode === "changing_results") {
+                if (planStep <= activePlan.totalToolRounds) {
+                  return makeToolRoundResponse("poll", planStep, { path: "src/poll.ts" });
+                }
+                return makeFinalResponse(activePlan.finalReply);
+              }
+              if (activePlan.mode === "streak_reset") {
+                // 24 identical (reordered keys), 1 different (step 25), 24 identical, then final answer.
+                if (planStep <= 24 || (planStep >= 26 && planStep <= 49)) {
+                  const args =
+                    planStep % 2 === 0
+                      ? { mode: "read", path: "src/constant.ts" }
+                      : { path: "src/constant.ts", mode: "read" };
+                  return makeToolRoundResponse("streak", planStep, args);
+                }
+                if (planStep === 25) {
+                  return makeToolRoundResponse("streak", planStep, {
+                    path: "src/reset_breaker.ts",
+                    mode: "read",
+                  });
+                }
+                return makeFinalResponse(activePlan.finalReply);
+              }
+              if (activePlan.mode === "quota_after") {
+                if (planStep === activePlan.failAtStep) {
+                  return new Response(
+                    JSON.stringify({ error: { message: "Quota exceeded for model." } }),
+                    { status: 429 },
+                  );
+                }
+                if (planStep < activePlan.maxSteps) {
+                  return makeToolRoundResponse("quota", planStep, {
+                    path: `src/quota_${planStep}.ts`,
+                  });
+                }
+                return makeFinalResponse("Finite fallback after quota plan.");
+              }
+              return makeFinalResponse(activePlan.replyText);
+            }
+            return new Response("not found", { status: 404 });
+          },
+        };
+
+        const settingsLayer = makeSettingsLayer({
+          ...DEFAULT_SERVER_SETTINGS,
+          geminiApiBudget: {
+            monthlySpendLimitMicroUsd: 50_000_000,
+            billingPeriodAnchorDay: 1,
+            maxConcurrentRequests: 4,
+            maxOutputTokens: 4_096,
+          },
+        });
+        const baseLayer = Layer.mergeAll(
+          Sqlite.layerMemory,
+          settingsLayer,
+          NodeCrypto.layer,
+          NodeServices.layer,
+          McpProviderSessions.layer,
+          Layer.mergeAll(
+            TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
+            NodeCrypto.layer,
+          ),
+        );
+        const layer = GeminiAccountingServer.layerLive.pipe(Layer.provideMerge(baseLayer));
+
+        yield* Effect.gen(function* () {
+          const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+          const geminiAccounting = yield* GeminiAccountingServer.GeminiAccounting;
+          const serverSettings = yield* ServerSettingsService;
+          const instanceId = ProviderInstanceId.make("gemini-progress");
+          const threadId = ThreadId.make("thread:gemini-progress");
+          const sessionId = ProviderSessionId.make("sess:gemini-progress");
+
+          yield* mcpSessions.set({
+            environmentId: EnvironmentId.make("env-local"),
+            threadId,
+            providerInstanceId: instanceId,
+            providerSessionId: sessionId,
+            endpoint: fakeMcp.url,
+            authorizationHeader: "Bearer ec-mcp-progress-secret",
+            browserToolsAvailable: false,
+          });
+
+          const instance = yield* GeminiDriver.create({
+            instanceId,
+            displayName: "Gemini Progress",
+            enabled: true,
+            environment: [],
+            config: { enabled: true, authMode: "adc", gcpProjectId: "progress-proj-1" },
+          });
+
+          const runtime = yield* instance.orchestrationAdapter.openSession({
+            providerSessionId: sessionId,
+            threadId,
+            modelSelection: { instanceId, model: "gemini-3.1-flash-lite" },
+            runtimePolicy: {
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              cwd: "/workspace",
+            },
+          });
+
+          const providerThread = yield* runtime.ensureThread({
+            threadId,
+            modelSelection: { instanceId, model: "gemini-3.1-flash-lite" },
+            runtimePolicy: {
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              cwd: "/workspace",
+            },
+          });
+
+          const runTurn = (opts: {
+            readonly text: string;
+            readonly tag: string;
+            readonly ordinal: number;
+            readonly plan: ProgressPlan;
+            readonly gate?: { readonly afterStreamStep: number; readonly promise: Promise<void> };
+            readonly onEvent?: Parameters<typeof collectUntilTerminal>[1];
+          }) =>
+            Effect.gen(function* () {
+              activePlan = opts.plan;
+              planStep = 0;
+              countStepGate = opts.gate;
+              const startCount = countRequests.length;
+              const startStream = streamRequests.length;
+              const startMcpCalls = fakeMcp.toolCalls.length;
+              const eventsFiber = yield* Effect.forkChild(
+                collectUntilTerminal(runtime, opts.onEvent),
+              );
+              yield* runtime.startTurn(
+                makeTurnInput({
+                  threadId,
+                  providerThread,
+                  instanceId,
+                  model: "gemini-3.1-flash-lite",
+                  text: opts.text,
+                  runId: RunId.make(`run:${opts.tag}`),
+                  attemptId: RunAttemptId.make(`attempt:${opts.tag}`),
+                  runOrdinal: opts.ordinal,
+                }),
+              );
+              const events = yield* Fiber.join(eventsFiber);
+              const terminals = events.filter((e) => e.type === "turn.terminal");
+              const lastTurnUpdate = [...events]
+                .reverse()
+                .find(
+                  (
+                    e,
+                  ): e is Extract<
+                    ProviderAdapter.ProviderAdapterV2Event,
+                    { type: "provider_turn.updated" }
+                  > => e.type === "provider_turn.updated",
+                );
+              const finalAssistant = [...events]
+                .reverse()
+                .find(
+                  (
+                    e,
+                  ): e is Extract<
+                    ProviderAdapter.ProviderAdapterV2Event,
+                    { type: "message.updated" }
+                  > => e.type === "message.updated" && e.message.role === "assistant",
+                );
+              return {
+                events,
+                terminals,
+                terminal: terminals[0],
+                providerTurn: lastTurnUpdate?.providerTurn,
+                finalAssistantText: finalAssistant?.message.text ?? "",
+                turnCounts: countRequests.slice(startCount),
+                turnStreams: streamRequests.slice(startStream),
+                mcpCalls: fakeMcp.toolCalls.slice(startMcpCalls),
+              };
+            });
+
+          // 1. 28 distinct tool reads complete in one turn past 25 with ordered history and full accounting.
+          const distinctTurn = yield* runTurn({
+            text: "Inspect all 28 modules and summarize.",
+            tag: "prog-distinct",
+            ordinal: 1,
+            plan: {
+              mode: "distinct_reads",
+              totalToolRounds: 28,
+              finalReply: "Completed 28 distinct reads.",
+            },
+          });
+          expect(distinctTurn.terminals).toHaveLength(1);
+          expect(
+            distinctTurn.terminal?.type === "turn.terminal" && distinctTurn.terminal.status,
+          ).toBe("completed");
+          expect(distinctTurn.finalAssistantText).toBe("Completed 28 distinct reads.");
+          expect(distinctTurn.turnCounts).toHaveLength(29);
+          expect(distinctTurn.turnStreams).toHaveLength(29);
+          expect(distinctTurn.mcpCalls).toHaveLength(28);
+          expect(distinctTurn.mcpCalls.map((c) => c.args.path)).toEqual(
+            Array.from({ length: 28 }, (_, idx) => `src/file_${idx + 1}.ts`),
+          );
+
+          const finalDistinctContents = distinctTurn.turnStreams[28]!.contents as ReadonlyArray<{
+            readonly role: string;
+            readonly parts: ReadonlyArray<Record<string, unknown>>;
+          }>;
+          expect(finalDistinctContents).toHaveLength(1 + 28 * 2);
+          expect(finalDistinctContents[0]!.role).toBe("user");
+          for (let step = 1; step <= 28; step += 1) {
+            const modelEntry = finalDistinctContents[step * 2 - 1]!;
+            const responseEntry = finalDistinctContents[step * 2]!;
+            expect(modelEntry.role).toBe("model");
+            expect(responseEntry.role).toBe("user");
+            const fcPart = modelEntry.parts.find((p) => "functionCall" in p) as
+              | { readonly functionCall: { readonly args: { readonly path: string } } }
+              | undefined;
+            const frPart = responseEntry.parts[0] as {
+              readonly functionResponse: { readonly response: { readonly output: string } };
+            };
+            expect(fcPart?.functionCall.args.path).toBe(`src/file_${step}.ts`);
+            expect(frPart.functionResponse.response.output).toBe(`read ok src/file_${step}.ts`);
+          }
+
+          expect(distinctTurn.providerTurn?.turnTokenUsage).toMatchObject({
+            usageStatus: "complete",
+            inputTokens: 29 * 100,
+            outputTokens: 28 * 20 + 20,
+            reasoningTokens: 28 * 5,
+          });
+          const distinctAttr = yield* geminiAccounting.listAttribution({
+            providerInstanceId: instanceId,
+          });
+          expect(distinctAttr[0]?.settledRequestCount).toBe(29);
+          const distinctSnap = yield* geminiAccounting.snapshot({ scope: "application" });
+          expect(distinctSnap.unresolvedRequestCount).toBe(0);
+          expect(distinctSnap.activeConcurrentRequests).toBe(0);
+          expect(distinctSnap.settledSpendMicroUsd).toBeGreaterThan(0);
+
+          // Follow-up turn receives committed ordered history including final answer.
+          const followUpTurn = yield* runTurn({
+            text: "Confirm the count.",
+            tag: "prog-followup",
+            ordinal: 2,
+            plan: { mode: "complete_once", replyText: "Confirmed 28." },
+          });
+          expect(
+            followUpTurn.terminal?.type === "turn.terminal" && followUpTurn.terminal.status,
+          ).toBe("completed");
+          const followUpContents = followUpTurn.turnStreams[0]!.contents as ReadonlyArray<{
+            readonly role: string;
+            readonly parts: ReadonlyArray<{ readonly text?: string }>;
+          }>;
+          expect(followUpContents).toHaveLength(1 + 28 * 2 + 2);
+          expect(followUpContents[followUpContents.length - 2]).toEqual({
+            role: "model",
+            parts: [{ text: "Completed 28 distinct reads." }],
+          });
+          expect(followUpContents[followUpContents.length - 1]).toEqual({
+            role: "user",
+            parts: [{ text: "Confirm the count." }],
+          });
+
+          // 2. Identical tool call with changing visible results progresses past 25.
+          const changingResultsTurn = yield* runTurn({
+            text: "Poll until ready.",
+            tag: "prog-poll",
+            ordinal: 3,
+            plan: {
+              mode: "changing_results",
+              totalToolRounds: 27,
+              finalReply: "Polling converged after 27 updates.",
+            },
+          });
+          expect(changingResultsTurn.terminals).toHaveLength(1);
+          expect(
+            changingResultsTurn.terminal?.type === "turn.terminal" &&
+              changingResultsTurn.terminal.status,
+          ).toBe("completed");
+          expect(changingResultsTurn.turnStreams).toHaveLength(28);
+          expect(changingResultsTurn.finalAssistantText).toBe(
+            "Polling converged after 27 updates.",
+          );
+
+          // 3. Streak reset: 24 identical (reordered keys, changing ids/thoughts/signatures) -> 1 different -> 24 identical -> finish.
+          const streakResetTurn = yield* runTurn({
+            text: "Check repeated read with reset in middle.",
+            tag: "prog-reset",
+            ordinal: 4,
+            plan: {
+              mode: "streak_reset",
+              finalReply: "Reset streak completed after 49 tool rounds.",
+            },
+          });
+          expect(streakResetTurn.terminals).toHaveLength(1);
+          expect(
+            streakResetTurn.terminal?.type === "turn.terminal" && streakResetTurn.terminal.status,
+          ).toBe("completed");
+          expect(streakResetTurn.turnStreams).toHaveLength(50);
+          expect(streakResetTurn.finalAssistantText).toBe(
+            "Reset streak completed after 49 tool rounds.",
+          );
+
+          // 4. Later cancellation past 25 interrupts cleanly without runaway rounds.
+          let completedToolItems = 0;
+          let activeTurnId:
+            | Parameters<
+                ProviderAdapter.ProviderAdapterV2SessionRuntime["interruptTurn"]
+              >[0]["providerTurnId"]
+            | undefined;
+          let interruptSent = false;
+          let releaseCancelGate!: () => void;
+          const cancelGatePromise = new Promise<void>((resolve) => {
+            releaseCancelGate = resolve;
+          });
+          const cancelledTurn = yield* runTurn({
+            text: "Long sequence interrupted past 25.",
+            tag: "prog-cancel",
+            ordinal: 5,
+            plan: {
+              mode: "distinct_reads",
+              totalToolRounds: 40,
+              finalReply: "Should not finish after interrupt.",
+            },
+            gate: { afterStreamStep: 27, promise: cancelGatePromise },
+            onEvent: (event) =>
+              Effect.gen(function* () {
+                if (event.type === "provider_turn.updated") {
+                  activeTurnId = event.providerTurn.id;
+                }
+                if (
+                  event.type === "turn_item.updated" &&
+                  event.turnItem.type === "dynamic_tool" &&
+                  event.turnItem.status === "completed"
+                ) {
+                  completedToolItems += 1;
+                  if (completedToolItems === 27 && !interruptSent && activeTurnId !== undefined) {
+                    interruptSent = true;
+                    yield* runtime.interruptTurn({
+                      providerThread,
+                      providerTurnId: activeTurnId,
+                    });
+                    releaseCancelGate();
+                  }
+                }
+              }),
+          });
+          expect(cancelledTurn.terminals).toHaveLength(1);
+          expect(
+            cancelledTurn.terminal?.type === "turn.terminal" && cancelledTurn.terminal.status,
+          ).toBe("interrupted");
+          expect(cancelledTurn.turnStreams).toHaveLength(27);
+
+          // 5. Real provider quota error (429) past 25 fails cleanly and does not arm no-progress recovery.
+          const quotaTask = "Quota-limited task past 25 rounds.";
+          const quotaTurn = yield* runTurn({
+            text: quotaTask,
+            tag: "prog-quota",
+            ordinal: 6,
+            plan: { mode: "quota_after", failAtStep: 27, maxSteps: 35 },
+          });
+          expect(quotaTurn.terminals).toHaveLength(1);
+          expect(quotaTurn.turnStreams).toHaveLength(27);
+          expect(quotaTurn.terminal?.type === "turn.terminal" && quotaTurn.terminal.status).toBe(
+            "failed",
+          );
+          if (
+            quotaTurn.terminal?.type === "turn.terminal" &&
+            quotaTurn.terminal.status === "failed"
+          ) {
+            expect(quotaTurn.terminal.failure.class).toBe("usage_limit");
+            expect(quotaTurn.terminal.failure.code).toBe("quota_exceeded");
+          }
+
+          const postQuotaContinue = yield* runTurn({
+            text: "Continue",
+            tag: "prog-quota-continue",
+            ordinal: 7,
+            plan: { mode: "complete_once", replyText: "No stale recovery after quota." },
+          });
+          expect(JSON.stringify(postQuotaContinue.turnStreams[0]!.contents)).not.toContain(
+            quotaTask,
+          );
+
+          // 6. Real local spend budget limit past 25 blocks dispatch with spend_limit_exceeded.
+          let budgetToolsDone = 0;
+          let budgetTightened = false;
+          let releaseBudgetGate!: () => void;
+          const budgetGatePromise = new Promise<void>((resolve) => {
+            releaseBudgetGate = resolve;
+          });
+          const budgetTurn = yield* runTurn({
+            text: "Budget-limited task past 25 rounds.",
+            tag: "prog-budget",
+            ordinal: 8,
+            plan: {
+              mode: "distinct_reads",
+              totalToolRounds: 35,
+              finalReply: "Should be blocked by budget.",
+            },
+            gate: { afterStreamStep: 26, promise: budgetGatePromise },
+            onEvent: (event) =>
+              Effect.gen(function* () {
+                if (
+                  event.type === "turn_item.updated" &&
+                  event.turnItem.type === "dynamic_tool" &&
+                  event.turnItem.status === "completed"
+                ) {
+                  budgetToolsDone += 1;
+                  if (budgetToolsDone === 26 && !budgetTightened) {
+                    budgetTightened = true;
+                    yield* serverSettings
+                      .updateSettings({
+                        geminiApiBudget: {
+                          monthlySpendLimitMicroUsd: 1,
+                          billingPeriodAnchorDay: 1,
+                          maxConcurrentRequests: 4,
+                          maxOutputTokens: 4_096,
+                        },
+                      })
+                      .pipe(Effect.orDie);
+                    releaseBudgetGate();
+                  }
+                }
+              }),
+          });
+          expect(budgetTurn.terminals).toHaveLength(1);
+          expect(budgetTurn.turnCounts).toHaveLength(27);
+          expect(budgetTurn.turnStreams).toHaveLength(26);
+          expect(budgetTurn.terminal?.type === "turn.terminal" && budgetTurn.terminal.status).toBe(
+            "failed",
+          );
+          if (
+            budgetTurn.terminal?.type === "turn.terminal" &&
+            budgetTurn.terminal.status === "failed"
+          ) {
+            expect(budgetTurn.terminal.failure.class).toBe("usage_limit");
+            expect(budgetTurn.terminal.failure.code).toBe("spend_limit_exceeded");
+          }
         }).pipe(Effect.provide(layer), Effect.provideService(GeminiTestTransport, transport));
       }),
   );

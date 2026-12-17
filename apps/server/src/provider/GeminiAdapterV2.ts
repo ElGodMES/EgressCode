@@ -41,6 +41,7 @@ import {
   type OpenAIMcpToolDefinition,
   type OpenAIProviderHostService,
 } from "@egresscode/provider-openai/server";
+import { stableStringify } from "@egresscode/shared/relaySigning";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -93,7 +94,7 @@ import {
   type GeminiVertexAuth,
 } from "./GeminiVertexClient.ts";
 
-const DEFAULT_MAX_TOOL_ROUNDS = 25;
+const MAX_IDENTICAL_NO_PROGRESS_TOOL_ROUNDS = 25;
 const MAX_TOOL_OUTPUT_CHARS = 48_000;
 const MAX_COMMAND_OUTPUT_DISPLAY_CHARS = 32_000;
 const ALLOWED_RUN_COMMAND_KEYS = new Set(["command", "args", "cwd", "timeoutMs"]);
@@ -208,7 +209,6 @@ export interface GeminiAdapterRuntimeContext {
   readonly gcpProjectId: string;
   readonly auth?: GeminiAuth | undefined;
   readonly accounting?: GeminiAccountingService | undefined;
-  readonly maxToolRounds?: number | undefined;
 }
 
 const isGeminiGateError = Schema.is(GeminiGateError);
@@ -272,6 +272,24 @@ function safeJsonStringify(value: unknown): string {
   } catch {
     return "{}";
   }
+}
+
+interface ExecutedToolCallFingerprint {
+  readonly name: string;
+  readonly args: Readonly<Record<string, unknown>>;
+  readonly output: string;
+}
+
+function buildToolRoundProgressSignature(
+  calls: ReadonlyArray<ExecutedToolCallFingerprint>,
+): string {
+  return stableStringify(
+    calls.map((entry) => ({
+      name: entry.name,
+      args: entry.args,
+      output: entry.output,
+    })),
+  );
 }
 
 function toSafeProviderFailure(
@@ -704,7 +722,6 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
   context: GeminiAdapterRuntimeContext,
 ): Effect.fn.Return<ProviderAdapter.ProviderAdapterV2["Service"], never, Scope.Scope> {
   const authMode = context.authMode ?? "adc";
-  const maxToolRounds = Math.max(1, Math.trunc(context.maxToolRounds ?? DEFAULT_MAX_TOOL_ROUNDS));
   const testTransport = Option.getOrUndefined(yield* Effect.serviceOption(GeminiTestTransport));
   const mcpSessions = Option.getOrUndefined(
     yield* Effect.serviceOption(McpProviderSessions.McpProviderSessions),
@@ -1612,7 +1629,9 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
               systemText.trim().length > 0 ? { parts: [{ text: systemText }] } : undefined;
 
             try {
-              for (let logicalStep = 0; logicalStep < maxToolRounds; logicalStep += 1) {
+              let lastToolRoundSignature: string | undefined;
+              let identicalToolRoundStreak = 0;
+              for (let logicalStep = 0; ; logicalStep += 1) {
                 if (yield* Ref.get(activeState.interruptRequested)) {
                   yield* emitTerminalOnce({ status: "interrupted", reason: "Turn interrupted." });
                   return;
@@ -2160,6 +2179,7 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
                 }
 
                 const responseParts: Array<GeminiPart> = [];
+                const executedToolCalls: Array<ExecutedToolCallFingerprint> = [];
                 for (let callIdx = 0; callIdx < functionCalls.length; callIdx += 1) {
                   const call = functionCalls[callIdx]!;
                   if (yield* Ref.get(activeState.interruptRequested)) {
@@ -2445,12 +2465,33 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
                     }
                   }
 
+                  executedToolCalls.push({
+                    name: call.name,
+                    args: toolArgs,
+                    output: toolOutput,
+                  });
                   responseParts.push({
                     functionResponse: {
                       ...(call.id ? { id: call.id } : {}),
                       name: call.name,
                       response: { output: toolOutput },
                     },
+                  });
+                }
+
+                const roundSignature = buildToolRoundProgressSignature(executedToolCalls);
+                if (roundSignature === lastToolRoundSignature) {
+                  identicalToolRoundStreak += 1;
+                } else {
+                  lastToolRoundSignature = roundSignature;
+                  identicalToolRoundStreak = 1;
+                }
+                if (identicalToolRoundStreak >= MAX_IDENTICAL_NO_PROGRESS_TOOL_ROUNDS) {
+                  history.pendingRoundLimitUserTexts.length = 0;
+                  history.pendingRoundLimitUserTexts.push(...userTurnTexts);
+                  return yield* new GeminiClientError({
+                    kind: "invalid_request",
+                    detail: `Gemini API turn stopped after ${MAX_IDENTICAL_NO_PROGRESS_TOOL_ROUNDS} consecutive identical tool rounds without progress.`,
                   });
                 }
 
@@ -2462,13 +2503,6 @@ export const makeGeminiAdapterV2 = Effect.fn("GeminiAdapterV2.make")(function* (
                   providerTurn: buildProviderTurn("running", null),
                 });
               }
-
-              history.pendingRoundLimitUserTexts.length = 0;
-              history.pendingRoundLimitUserTexts.push(...userTurnTexts);
-              return yield* new GeminiClientError({
-                kind: "invalid_request",
-                detail: `Gemini API turn exceeded the maximum of ${maxToolRounds} tool rounds.`,
-              });
             } finally {
               if (mcpClient && !mcpClientClosed) {
                 mcpClientClosed = true;
