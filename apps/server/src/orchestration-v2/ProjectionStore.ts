@@ -105,6 +105,11 @@ import type * as Statement from "effect/sql/Statement";
 
 import { MCP_APP_OUTPUT_KEY } from "@egresscode/shared/mcpApp";
 import { threadHtmlRenderAttachmentIds } from "../attachmentStore.ts";
+import {
+  summarizeThreadUsage,
+  type ThreadPricing,
+  type ThreadUsageGroup,
+} from "../usage/threadUsage.ts";
 import { DELEGATED_TASK_MESSAGE_CONDITION } from "./delegatedTaskMessage.ts";
 import {
   DEFERRED_COMMAND_MESSAGE_CONDITION,
@@ -573,6 +578,7 @@ export interface ProjectionStoreV2Shape {
   ) => Effect.Effect<OrchestrationV2ThreadHistoryPage, ProjectionStoreV2Error>;
   readonly getThreadUsage: (
     threadId: ThreadId,
+    loadPricing?: Effect.Effect<ThreadPricing>,
   ) => Effect.Effect<OrchestrationV2ThreadUsage, ProjectionStoreV2Error>;
   readonly getThreadUsageMembership: (
     threadId: ThreadId,
@@ -6753,44 +6759,63 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
 
     const getThreadUsage: ProjectionStoreV2Shape["getThreadUsage"] = Effect.fn(
       "ProjectionStore.getThreadUsage",
-    )(function* (threadId) {
-      const [usage] = yield* sql<OrchestrationV2ThreadUsage>`
+    )(function* (threadId, loadPricing) {
+      const groups = yield* sql<ThreadUsageGroup>`
         ${threadUsageMembersCte(threadId)},
-        usage_members AS (SELECT thread_id FROM usage_edges WHERE pending = 0),
         recorded_turns AS (
-          SELECT
-            CASE WHEN json_extract(payload_json, '$.turnTokenUsage.usageStatus') = 'complete'
-              THEN json_extract(payload_json, '$.turnTokenUsage') END AS usage,
-            (unixepoch(completed_at, 'subsec') - unixepoch(started_at, 'subsec')) * 1000 AS elapsed
-          FROM orchestration_v2_projection_provider_turns
-          WHERE thread_id IN (SELECT thread_id FROM usage_members)
+          SELECT turn.provider_turn_id,
+            CASE WHEN json_extract(turn.payload_json, '$.turnTokenUsage.usageStatus') = 'complete'
+              THEN json_extract(turn.payload_json, '$.turnTokenUsage') END AS usage,
+            COALESCE(json_extract(turn.payload_json, '$.model'),
+              json_extract(run.payload_json, '$.modelSelection.model')) AS fallback_model,
+            json_extract(turn.payload_json, '$.nativeTurnRef.driver') AS driver,
+            json_extract(run.payload_json, '$.modelSelection.options') AS options,
+            (unixepoch(turn.completed_at, 'subsec') - unixepoch(turn.started_at, 'subsec')) * 1000 AS elapsed
+          FROM usage_edges AS member
+          LEFT JOIN orchestration_v2_projection_provider_turns AS turn ON turn.thread_id = member.thread_id
+          LEFT JOIN orchestration_v2_projection_run_attempts AS attempt
+            ON attempt.attempt_id = turn.run_attempt_id AND attempt.thread_id = turn.thread_id
+          LEFT JOIN orchestration_v2_projection_runs AS run
+            ON run.run_id = attempt.run_id AND run.thread_id = attempt.thread_id
+          WHERE member.pending = 0
         ),
         counted_turns AS (
-          SELECT usage,
+          SELECT provider_turn_id, usage, driver, options,
+            CASE WHEN json_array_length(usage, '$.models') > 1 OR json_extract(usage, '$.localCommand') THEN NULL
+              ELSE COALESCE(json_extract(usage, '$.models[0]'), fallback_model) END AS model,
+            json_extract(usage, '$.inputTokens') AS input,
+            json_extract(usage, '$.cachedInputTokens') AS cached,
+            json_extract(usage, '$.cacheCreationTokens') AS writes,
             CASE WHEN elapsed >= 0 THEN CAST(ROUND(elapsed) AS INTEGER) END AS duration,
-            CASE WHEN json_extract(usage, '$.cost.amount') > 0
+            CASE WHEN json_extract(usage, '$.cost.amount') >= 0
               THEN json_extract(usage, '$.cost') END AS price
           FROM recorded_turns
         )
-        SELECT COUNT(*) AS "turnCount",
+        SELECT model, driver, options,
+          COUNT(provider_turn_id) AS "turnCount",
           COUNT(usage) AS "countedTurns",
           COUNT(duration) AS "timedTurns",
-          SUM(json_extract(usage, '$.inputTokens')) AS "inputTokens",
+          SUM(input) AS "inputTokens",
           SUM(json_extract(usage, '$.outputTokens')) AS "outputTokens",
           SUM(duration) AS "durationMs",
-          COALESCE(SUM(json_extract(usage, '$.cachedInputTokens')), 0) AS "cachedInputTokens",
+          COUNT(cached) AS "cacheRecordedTurns",
+          COUNT(*) FILTER (WHERE cached = 0) AS "zeroCacheTurns",
+          COALESCE(SUM(MIN(input, cached)), 0) AS "cachedInputTokens",
+          COALESCE(SUM(MIN(MAX(input - COALESCE(cached, 0), 0), writes)), 0) AS "cacheCreationTokens",
           COALESCE(SUM(json_extract(usage, '$.reasoningTokens')), 0) AS "reasoningTokens",
           COALESCE(SUM(json_extract(usage, '$.otherUsage.inputTokens')), 0) +
             COALESCE(SUM(json_extract(usage, '$.otherUsage.outputTokens')), 0) AS "otherTokens",
-          CASE WHEN COUNT(DISTINCT json_extract(price, '$.currency')) = 1
-            THEN SUM(json_extract(price, '$.amount')) END AS "costAmount",
-          CASE WHEN COUNT(DISTINCT json_extract(price, '$.currency')) = 1
-            THEN MIN(json_extract(price, '$.currency')) END AS "costCurrency"
+          SUM(json_extract(price, '$.amount')) AS "costAmount",
+          json_extract(price, '$.currency') AS "costCurrency"
         FROM counted_turns
-        HAVING EXISTS (SELECT 1 FROM usage_members)
+        GROUP BY model, driver, options, "costCurrency"
       `.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })));
-      if (usage === undefined) return yield* new ProjectionStoreThreadNotFoundError({ threadId });
-      return usage;
+      if (groups.length === 0) return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+      const pricing =
+        loadPricing && groups.some((group) => group.countedTurns > 0 && group.model !== null)
+          ? yield* loadPricing
+          : undefined;
+      return summarizeThreadUsage(groups, pricing);
     });
 
     const getMessageCount: ProjectionStoreV2Shape["getMessageCount"] = (threadId) =>

@@ -2,7 +2,6 @@ import type {
   UsageCategoryCost,
   UsageCostSource,
   UsageModelPriceOverride,
-  UsageTokenTotals,
 } from "@egresscode/contracts";
 
 import type { UsageRecord, UsageSpeed } from "@egresscode/provider-core/server/usage";
@@ -251,13 +250,16 @@ function mergeAliasRate(a: ModelRate, b: ModelRate): ModelRate | null {
   return speeds === null || contextTiers === null ? null : { ...speeds, contextTiers };
 }
 
-function promptTokens(totals: UsageTokenTotals): number {
+function promptTokens(record: PricedRecord): number {
+  // A turn can span many requests. Only a single prompt can trigger a long-context tier.
+  if (record.aggregate) return 0;
+  const { totals } = record;
   return totals.uncachedInputTokens + totals.cachedInputTokens + totals.cacheCreationTokens;
 }
 
 // A tier without the requested speed keeps the base tier's rate for that speed.
-function ratesAt(rate: ModelRate, speed: UsageSpeed, totals: UsageTokenTotals): TokenRates {
-  const prompt = promptTokens(totals);
+function ratesAt(rate: ModelRate, speed: UsageSpeed, record: PricedRecord): TokenRates {
+  const prompt = promptTokens(record);
   const tier = rate.contextTiers.find((tier) => prompt > tier.thresholdTokens)?.rate;
   if (speed === "standard") return tier ?? rate;
   return tier?.[speed] ?? rate[speed] ?? tier ?? rate;
@@ -335,7 +337,7 @@ export type PricedRecord = Pick<
   | "reportedCostUsd"
   | "estimatedCategoryCostUsd"
   | "estimatedCacheSavingsUsd"
->;
+> & { readonly aggregate?: boolean };
 
 function recordRate(table: RateTable, record: PricedRecord): ModelRate | null {
   const rate = record.rateModel === undefined ? null : lookupRate(table, record.rateModel);
@@ -421,7 +423,7 @@ export function priceUsage(
       : unsplitUsage(reported, "providerReported");
   }
 
-  const rates = ratesAt(rate, record.speed, totals);
+  const rates = ratesAt(rate, record.speed, record);
   const cacheSavingsUsd =
     totals.cachedInputTokens * (rates.inputCostPerToken - rates.cacheReadCostPerToken);
   const listCost = costByCategory(record, rates);
@@ -432,7 +434,7 @@ export function priceUsage(
   const premiumUsd =
     record.speed === "standard"
       ? 0
-      : listCostUsd - sumCategories(costByCategory(record, ratesAt(rate, "standard", totals)));
+      : listCostUsd - sumCategories(costByCategory(record, ratesAt(rate, "standard", record)));
   const scale = reported === null ? 1 : reported / listCostUsd;
   return {
     costUsd: reported ?? listCostUsd,

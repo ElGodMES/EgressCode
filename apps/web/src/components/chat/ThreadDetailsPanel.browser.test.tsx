@@ -251,6 +251,10 @@ it("opens a persisted thread's usage at default settings and shows partial recor
       otherTokens: 20,
       costAmount: 0.03,
       costCurrency: "USD",
+      pricedTurns: 2,
+      costEstimated: true,
+      cacheSavingsUsd: 0.0012,
+      cacheSavingsTurns: 1,
     },
   });
   useRightPanelStore.getState().setThreadPanelOpen(threadRef, "inline", false);
@@ -264,7 +268,9 @@ it("opens a persisted thread's usage at default settings and shows partial recor
   await expect.element(usage.getByLabelText("Turn time: 1m 31s")).toBeVisible();
   await expect.element(usage.getByText("Turns with token counts: 2 / 5")).toBeVisible();
   await expect.element(usage.getByText("Turns with timing: 4 / 5")).toBeVisible();
-  await expect.element(usage.getByLabelText("Cost: $0.03")).toBeVisible();
+  await expect.element(usage.getByLabelText("Cost: ≈$0.03")).toBeVisible();
+  await expect.element(usage.getByLabelText("Cached tokens: 60")).toBeVisible();
+  await expect.element(usage.getByLabelText("Cache savings: ≈$0.0012 (1/2)")).toBeVisible();
   await expect
     .element(screen.getByRole("region", { name: "Usage limits" }))
     .not.toBeInTheDocument();

@@ -38,6 +38,7 @@ import * as ServerSettings from "../serverSettings.ts";
 
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import { ProjectEnrichmentService } from "../project/ProjectEnrichmentService.ts";
+import { UsageService } from "../usage/UsageService.ts";
 import * as OrchestrationHttp from "./http.ts";
 import { EventSinkV2 } from "./EventSink.ts";
 import * as ProjectStore from "./ProjectStore.ts";
@@ -156,6 +157,7 @@ const serveOrchestrationHttp = (allowed: () => boolean) =>
     });
     const routes = HttpApiBuilder.layer(TranscriptTestApi).pipe(
       Layer.provide(OrchestrationHttp.layer),
+      Layer.provide(Layer.mock(UsageService)({})),
       Layer.provide(ConversationExportService.layer.pipe(Layer.provide(ProjectionStore.layer))),
       Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "conversation-export-http-" })),
       Layer.provide(

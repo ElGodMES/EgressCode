@@ -27,6 +27,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { AsyncResult } from "effect/reactivity";
 import { msg, useGT, useLocale, useMessages } from "gt-react";
 import { createThreadUsageAtom } from "@egresscode/client-runtime/state/orchestration";
+import { formatThreadUsageMetrics } from "@egresscode/client-runtime/state/usage";
 import {
   computeOpenAIBudgetSummary,
   formatMicroUsd,
@@ -40,7 +41,6 @@ import { usePrimarySettings } from "../../hooks/useSettings";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import type { ContextWindowSnapshot } from "@egresscode/client-runtime/state/context-window";
 import { formatContextWindowTokens } from "../../lib/contextWindow";
-import { formatUsd } from "./turnUsage";
 import { connectionAtomRuntime } from "../../connection/runtime";
 import { environmentThreadDetails } from "../../state/threads";
 import { cn } from "../../lib/utils";
@@ -361,12 +361,10 @@ export function ThreadDetailsTokenUsage({ threadRef }: { readonly threadRef: Sco
         total: number.format(usage.turnCount),
       })
     : null;
-  const cost =
-    usage?.costAmount != null && usage.costCurrency !== null
-      ? usage.costCurrency === "USD"
-        ? formatUsd(usage.costAmount)
-        : `${number.format(usage.costAmount)} ${usage.costCurrency}`
-      : null;
+  const metrics = usage && usage.countedTurns > 0 ? formatThreadUsageMetrics(usage, locale) : null;
+  const cachedInput = metrics?.cachedTokens
+    ? gt("{count} cached input (included in input)", { count: metrics.cachedTokens })
+    : null;
 
   return (
     <ThreadDetailsSection
@@ -398,13 +396,7 @@ export function ThreadDetailsTokenUsage({ threadRef }: { readonly threadRef: Sco
             tooltip={
               <>
                 <span>{tokenCoverage}</span>
-                {usage.cachedInputTokens > 0 ? (
-                  <span className="text-muted-foreground">
-                    {gt("{count} cached input (included in input)", {
-                      count: number.format(usage.cachedInputTokens),
-                    })}
-                  </span>
-                ) : null}
+                {cachedInput ? <span className="text-muted-foreground">{cachedInput}</span> : null}
                 {usage.reasoningTokens > 0 ? (
                   <span className="text-muted-foreground">
                     {gt("{count} reasoning (included in output)", {
@@ -436,14 +428,36 @@ export function ThreadDetailsTokenUsage({ threadRef }: { readonly threadRef: Sco
           }
           tooltip={timeCoverage ?? unavailable}
         />
-        {cost !== null ? (
-          <UsageRow
-            label={gt("Cost")}
-            fill={null}
-            tone={null}
-            value={cost}
-            tooltip={gt("Cost reported by the provider")}
-          />
+        {metrics ? (
+          <>
+            <UsageRow
+              label={gt("Cost")}
+              fill={null}
+              tone={null}
+              value={metrics.cost ?? gt("Unavailable")}
+              tooltip={
+                metrics.cost === null
+                  ? gt("Unavailable")
+                  : usage?.costEstimated
+                    ? gt("Estimated API cost after cache discounts. Your bill may differ.")
+                    : gt("Cost reported by the provider")
+              }
+            />
+            <UsageRow
+              label={gt("Cached tokens")}
+              fill={null}
+              tone={null}
+              value={metrics.cachedTokens ?? unavailable}
+              tooltip={cachedInput ?? unavailable}
+            />
+            <UsageRow
+              label={gt("Cache savings")}
+              fill={null}
+              tone={null}
+              value={metrics.savings ?? gt("Unavailable")}
+              tooltip={gt("Estimated savings from cache reads compared with full input prices.")}
+            />
+          </>
         ) : null}
         {usage && usage.countedTurns < usage.turnCount ? (
           <p className="col-span-3 px-2.5 pt-1 text-muted-foreground">{tokenCoverage}</p>

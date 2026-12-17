@@ -47,6 +47,8 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
+import { UsageService } from "../usage/UsageService.ts";
+import { parseRateTable } from "../usage/usagePricing.ts";
 import { subscribeOrchestrationV2Thread } from "../ws.ts";
 import * as OrchestrationHttp from "./http.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -418,6 +420,8 @@ function recordedTurn(
         usageScope: "main_agent",
         inputTokens,
         outputTokens,
+        models: ["example"],
+        cachedInputTokens: 10,
         hasSubagents: false,
       },
     },
@@ -495,6 +499,19 @@ const withHttp = <A>(
     const context = yield* Effect.context<Layer.Success<typeof TestLayer>>();
     const appLayer = HttpApiBuilder.layer(OrchestrationApi).pipe(
       Layer.provide(OrchestrationHttp.layer),
+      Layer.provide(
+        Layer.mock(UsageService)({
+          threadPricing: Effect.succeed({
+            rates: parseRateTable({
+              example: {
+                input_cost_per_token: 0.25,
+                cache_read_input_token_cost: 0.125,
+                output_cost_per_token: 0.5,
+              },
+            }),
+          }),
+        }),
+      ),
       Layer.provide(Layer.mock(ConversationExportService)({})),
       Layer.provide(auth(allowRead)),
       Layer.provide(Layer.succeedContext(context)),
@@ -550,15 +567,20 @@ it.layer(TestLayer)("compact bounded snapshot transport", (it) => {
       const child = await get(`/api/orchestration/threads/${encodeURIComponent(LONG_CHILD)}/usage`);
       assert.strictEqual(parent.status, 200);
       assert.strictEqual(child.status, 200);
-      const unpriced = {
-        cachedInputTokens: 0,
+      const priced = {
         reasoningTokens: 0,
         otherTokens: 0,
-        costAmount: null,
-        costCurrency: null,
+        costCurrency: "USD",
+        costEstimated: true,
       };
       assert.deepEqual(await parent.json(), {
-        ...unpriced,
+        ...priced,
+        costAmount: 43,
+        pricedTurns: 2,
+        cachedInputTokens: 20,
+        cacheRecordedTurns: 2,
+        cacheSavingsUsd: 2.5,
+        cacheSavingsTurns: 2,
         turnCount: 2,
         countedTurns: 2,
         timedTurns: 2,
@@ -567,7 +589,13 @@ it.layer(TestLayer)("compact bounded snapshot transport", (it) => {
         durationMs: 3_015,
       });
       assert.deepEqual(await child.json(), {
-        ...unpriced,
+        ...priced,
+        costAmount: 12.5,
+        pricedTurns: 1,
+        cachedInputTokens: 10,
+        cacheRecordedTurns: 1,
+        cacheSavingsUsd: 1.25,
+        cacheSavingsTurns: 1,
         turnCount: 1,
         countedTurns: 1,
         timedTurns: 1,

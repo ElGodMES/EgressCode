@@ -1,4 +1,9 @@
-import type { EnvironmentId, UsageModelFilter, UsageSummaryInput } from "@egresscode/contracts";
+import type {
+  EnvironmentId,
+  OrchestrationV2ThreadUsage,
+  UsageModelFilter,
+  UsageSummaryInput,
+} from "@egresscode/contracts";
 import * as Schema from "effect/Schema";
 import type { AtomRegistry } from "effect/reactivity";
 
@@ -8,6 +13,45 @@ import { executeAtomQuery, runAtomCommand, squashAtomCommandFailure } from "./ru
 import type { createServerEnvironmentAtoms } from "./server.ts";
 
 const isEnvironmentRpcUnavailable = Schema.is(EnvironmentRpcUnavailableError);
+
+export function formatThreadUsageMetrics(usage: OrchestrationV2ThreadUsage, locale: string) {
+  const number = new Intl.NumberFormat(locale);
+  const coverage = (turns: number | undefined) =>
+    turns !== undefined && turns < usage.countedTurns
+      ? ` (${number.format(turns)}/${number.format(usage.countedTurns)})`
+      : "";
+  const format = (
+    amount: number | null | undefined,
+    currency: string | null,
+    estimated: boolean,
+    turns: number | undefined,
+  ) => {
+    if (amount == null || currency === null) return null;
+    const value =
+      currency === "USD"
+        ? new Intl.NumberFormat(locale, {
+            style: "currency",
+            currency,
+            minimumFractionDigits: 2,
+            maximumFractionDigits: Math.abs(amount) < 0.01 ? 6 : 2,
+          }).format(amount)
+        : `${number.format(amount)} ${currency}`;
+    return `${estimated ? "≈" : ""}${value}${coverage(turns)}`;
+  };
+  return {
+    cost: format(
+      usage.costAmount,
+      usage.costCurrency,
+      usage.costEstimated === true,
+      usage.pricedTurns,
+    ),
+    cachedTokens:
+      usage.cachedInputTokens > 0 || (usage.cacheRecordedTurns ?? 0) > 0
+        ? number.format(usage.cachedInputTokens) + coverage(usage.cacheRecordedTurns)
+        : null,
+    savings: format(usage.cacheSavingsUsd, "USD", true, usage.cacheSavingsTurns),
+  };
+}
 
 /** The Usage tab asks each environment with that environment's configured model filter. */
 export function usageSummaryInput(

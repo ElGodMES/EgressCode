@@ -48,6 +48,7 @@ import { projectThreadAwarenessV2 } from "@egresscode/shared/agentAwareness";
 import { MCP_APP_OUTPUT_KEY } from "@egresscode/shared/mcpApp";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { parseRateTable } from "../usage/usagePricing.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import {
@@ -4224,8 +4225,14 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         otherTokens: 0,
         costAmount: null,
         costCurrency: null,
+        pricedTurns: 0,
+        costEstimated: false,
+        cacheRecordedTurns: 0,
+        cacheSavingsUsd: null,
+        cacheSavingsTurns: 0,
       };
-      assert.deepEqual(yield* store.getThreadUsage(otherThreadId), empty);
+      const unusedPricing = Effect.die("No model to price");
+      assert.deepEqual(yield* store.getThreadUsage(otherThreadId, unusedPricing), empty);
       yield* writeTurn(otherThreadId, 1, { status: "running" });
       assert.deepEqual(yield* store.getThreadUsage(otherThreadId), { ...empty, turnCount: 1 });
 
@@ -4256,6 +4263,11 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         otherTokens: 15,
         costAmount: 3.75,
         costCurrency: "USD",
+        pricedTurns: 2,
+        costEstimated: false,
+        cacheRecordedTurns: 1,
+        cacheSavingsUsd: null,
+        cacheSavingsTurns: 0,
       };
       assert.deepEqual(yield* store.getThreadUsage(threadId), expected);
 
@@ -4397,6 +4409,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         outputTokens: 72,
         durationMs: 8_000,
         costAmount: 4,
+        pricedTurns: 3,
       };
       assert.deepEqual(yield* store.getThreadUsage(threadId), subtree);
       const membership = yield* store.getThreadUsageMembership(threadId);
@@ -4415,6 +4428,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         durationMs: 4_000,
         costAmount: 0.25,
         costCurrency: "USD",
+        pricedTurns: 1,
       });
       assert.equal(
         (yield* store.getThreadUsage(deleted).pipe(Effect.flip))._tag,
@@ -4444,6 +4458,67 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         costAmount: null,
         costCurrency: null,
       });
+
+      const pricing = Effect.succeed({
+        rates: parseRateTable({
+          example: {
+            input_cost_per_token: 2e-6,
+            cache_read_input_token_cost: 0.2e-6,
+            cache_creation_input_token_cost: 2.5e-6,
+            output_cost_per_token: 10e-6,
+            input_cost_per_token_above_200k_tokens: 4e-6,
+          },
+          "free-reads": {
+            input_cost_per_token: 1.8e-6,
+            cache_read_input_token_cost: 0,
+            output_cost_per_token: 10e-6,
+          },
+        }),
+      });
+      yield* writeTurn(child, 1, {
+        model: "requested",
+        turnTokenUsage: {
+          ...complete,
+          models: ["example"],
+          inputTokens: 1_700_000,
+          cachedInputTokens: 1_000_000,
+          cacheCreationTokens: 200_000,
+          outputTokens: 100_000,
+          reasoningTokens: 80_000,
+        },
+      });
+      const priced = yield* store.getThreadUsage(threadId, pricing);
+      assert.strictEqual(priced.costCurrency, "USD");
+      assert.closeTo(priced.costAmount!, 3.75 + 2.7, 1e-9);
+      assert.strictEqual(priced.costEstimated, true);
+      assert.strictEqual(priced.pricedTurns, 3);
+      assert.closeTo(priced.cacheSavingsUsd!, 1.8, 1e-9);
+
+      yield* writeTurn(child, 2, {
+        model: "free-reads",
+        turnTokenUsage: {
+          ...complete,
+          inputTokens: 500_000,
+          cachedInputTokens: 500_000,
+          cost: { amount: 0, currency: "USD" },
+        },
+      });
+      yield* writeTurn(child, 3, {
+        model: "example",
+        turnTokenUsage: {
+          ...complete,
+          models: ["example", "another-model"],
+          inputTokens: 500_000,
+          cachedInputTokens: 400_000,
+        },
+      });
+      const partial = yield* store.getThreadUsage(child, pricing);
+      assert.strictEqual(partial.countedTurns, 3);
+      assert.strictEqual(partial.pricedTurns, 2);
+      assert.strictEqual(partial.cacheRecordedTurns, 3);
+      assert.closeTo(partial.costAmount!, 2.7, 1e-9);
+      assert.strictEqual(partial.cacheSavingsTurns, 2);
+      assert.closeTo(partial.cacheSavingsUsd!, 2.7, 1e-9);
     }),
   );
 

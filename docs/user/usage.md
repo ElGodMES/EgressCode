@@ -27,8 +27,19 @@ On web and desktop, hover or focus **Total tokens** for cached input (included i
 reasoning (included in output), and other tokens reported by the provider. On mobile, **Thread
 usage** lists cached input and reasoning subsets separately without double-counting them in the
 combined total. The provider's other-token count is listed separately from the input and output
-totals, which already include local delegated subagents' recorded input and output. Cost appears
-separately when the reported costs are in one currency.
+totals, which already include local delegated subagents' recorded input and output.
+
+**Cost** includes cache charges. It uses the provider's reported amount when available. For USD,
+an exact custom model price takes priority, and model rates fill in missing prices.
+**Cached tokens** shows how many input tokens were read from cache. These tokens already count
+toward **Input**. **Cache savings** estimates the discount for those reads compared with paying
+full input rates. The discount is already reflected in the estimated cost.
+
+An **≈** marks an estimate. Thread totals use the recorded model and speed, with base context
+rates because a turn can combine many API requests. These figures can differ from the
+request-level **Usage** page or your bill. A fraction such as **(3/5)** means three of the five
+turns with token counts contributed to that amount. **Unavailable** means there is no usable
+price or cache data, or the cost spans multiple currencies.
 
 For direct **OpenAI API** and **Gemini API** threads, **Thread details** also shows that provider's
 independent server-wide local monthly USD budget (settled estimate, active reservations, unresolved

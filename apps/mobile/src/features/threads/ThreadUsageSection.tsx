@@ -1,4 +1,5 @@
 import type { ScopedThreadRef } from "@egresscode/contracts";
+import { formatThreadUsageMetrics } from "@egresscode/client-runtime/state/usage";
 import { formatDuration } from "@egresscode/shared/orchestrationTimingCopy";
 import { useGT, useLocale, useMessages } from "gt-react-native";
 import { View } from "react-native";
@@ -38,33 +39,13 @@ export function ThreadUsageSection(props: { readonly threadRef: ScopedThreadRef 
     usage.inputTokens !== null && usage.outputTokens !== null
       ? usage.inputTokens + usage.outputTokens
       : null;
-  const formattedCost =
-    usage.costAmount != null && usage.costCurrency !== null
-      ? usage.costCurrency === "USD"
-        ? new Intl.NumberFormat(locale, {
-            style: "currency",
-            currency: "USD",
-            minimumFractionDigits: 2,
-            maximumFractionDigits:
-              Math.abs(usage.costAmount) > 0 && Math.abs(usage.costAmount) < 0.01 ? 4 : 2,
-          }).format(usage.costAmount)
-        : `${number.format(usage.costAmount)} ${usage.costCurrency}`
-      : null;
+  const metrics = formatThreadUsageMetrics(usage, locale);
   const rows = [
     {
       id: "input",
       label: gt("Input tokens"),
       value: usage.inputTokens === null ? notRecorded : number.format(usage.inputTokens),
     },
-    ...(usage.cachedInputTokens > 0
-      ? [
-          {
-            id: "cachedInput",
-            label: gt("Cached input (in input)"),
-            value: number.format(usage.cachedInputTokens),
-          },
-        ]
-      : []),
     {
       id: "output",
       label: gt("Output tokens"),
@@ -92,7 +73,21 @@ export function ThreadUsageSection(props: { readonly threadRef: ScopedThreadRef 
             ? gt("{ms}ms", { ms: 0 })
             : formatDuration(usage.durationMs, m),
     },
-    ...(formattedCost === null ? [] : [{ id: "cost", label: gt("Cost"), value: formattedCost }]),
+    ...(usage.countedTurns > 0
+      ? [
+          { id: "cost", label: gt("Cost"), value: metrics.cost ?? gt("Unavailable") },
+          {
+            id: "cachedInput",
+            label: gt("Cached input (in input)"),
+            value: metrics.cachedTokens ?? notRecorded,
+          },
+          {
+            id: "savings",
+            label: gt("Cache savings"),
+            value: metrics.savings ?? gt("Unavailable"),
+          },
+        ]
+      : []),
   ];
   const coverage = [
     ...(usage.countedTurns < usage.turnCount

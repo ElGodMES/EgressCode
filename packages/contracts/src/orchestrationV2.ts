@@ -1392,6 +1392,11 @@ export const OrchestrationV2ThreadUsage = Schema.Struct({
   otherTokens: NonNegativeInt,
   costAmount: Schema.NullOr(Schema.Number.check(Schema.isFinite())),
   costCurrency: Schema.NullOr(TrimmedNonEmptyString),
+  pricedTurns: Schema.optional(NonNegativeInt),
+  costEstimated: Schema.optional(Schema.Boolean),
+  cacheRecordedTurns: Schema.optional(NonNegativeInt),
+  cacheSavingsUsd: Schema.optional(Schema.NullOr(Schema.Number.check(Schema.isFinite()))),
+  cacheSavingsTurns: Schema.optional(NonNegativeInt),
 });
 export type OrchestrationV2ThreadUsage = typeof OrchestrationV2ThreadUsage.Type;
 

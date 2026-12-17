@@ -123,6 +123,8 @@ describe("ThreadUsageSection", () => {
       ...completeUsage,
       costAmount: 0.0125,
       costCurrency: "USD",
+      cacheSavingsUsd: 0.0012,
+      cacheSavingsTurns: 1,
     });
     expect(screen.container.innerHTML).toContain("Input tokens</span><span>1,200");
     expect(screen.container.innerHTML).toContain("Cached input (in input)</span><span>200");
@@ -131,6 +133,7 @@ describe("ThreadUsageSection", () => {
     expect(screen.container.innerHTML).toContain("Total tokens</span><span>1,500");
     expect(screen.container.innerHTML).toContain("Turn time</span><span>12s");
     expect(screen.container.innerHTML).toContain("Cost</span><span>$0.01");
+    expect(screen.container.innerHTML).toContain("Cache savings</span><span>≈$0.0012 (1/2)");
   });
 
   it("keeps the selected thread's partial usage when the previous thread responds late", async () => {
@@ -144,11 +147,14 @@ describe("ThreadUsageSection", () => {
       countedTurns: 1,
       timedTurns: 3,
       inputTokens: 0,
+      cachedInputTokens: 0,
+      cacheRecordedTurns: 1,
       outputTokens: null,
       durationMs: 0,
     });
     const partialView = screen.container.innerHTML;
     expect(partialView).toContain("Input tokens</span><span>0");
+    expect(partialView).toContain("Cached input (in input)</span><span>0");
     expect(partialView).toContain("Output tokens</span><span>Not recorded");
     expect(partialView).not.toContain("Total tokens");
     expect(partialView).toContain("Turn time</span><span>0ms");

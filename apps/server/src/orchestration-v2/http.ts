@@ -21,6 +21,7 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { traceLocalHandlerWork } from "../cloud/traceRelayRequest.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
+import { UsageService } from "../usage/UsageService.ts";
 import * as ConversationExportService from "./ConversationExportService.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import {
@@ -59,6 +60,7 @@ export const layer = HttpApiBuilder.group(
     const projectStore = yield* ProjectStore.ProjectStoreV2;
     const projectEnrichment = yield* ProjectEnrichmentService.ProjectEnrichmentService;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+    const usageService = yield* UsageService;
 
     const enrichProjectShells = Effect.fn("http.orchestration.enrichProjectShells")(
       (projects: ReadonlyArray<OrchestrationProjectShell>) =>
@@ -211,17 +213,19 @@ export const layer = HttpApiBuilder.group(
         Effect.fn("environment.orchestration.threadUsage")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
           yield* requireEnvironmentScope(AuthOrchestrationReadScope);
-          return yield* projectionStore.getThreadUsage(args.params.threadId).pipe(
-            traceLocalHandlerWork,
-            Effect.catch(
-              Effect.fnUntraced(function* (cause) {
-                if (ProjectionStore.isThreadNotFound(cause)) {
-                  return yield* failEnvironmentNotFound("thread_not_found");
-                }
-                return yield* failEnvironmentInternal("orchestration_thread_usage_failed", cause);
-              }),
-            ),
-          );
+          return yield* projectionStore
+            .getThreadUsage(args.params.threadId, usageService.threadPricing)
+            .pipe(
+              traceLocalHandlerWork,
+              Effect.catch(
+                Effect.fnUntraced(function* (cause) {
+                  if (ProjectionStore.isThreadNotFound(cause)) {
+                    return yield* failEnvironmentNotFound("thread_not_found");
+                  }
+                  return yield* failEnvironmentInternal("orchestration_thread_usage_failed", cause);
+                }),
+              ),
+            );
         }),
       )
       .handle(

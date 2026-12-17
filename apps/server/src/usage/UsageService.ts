@@ -41,6 +41,7 @@ import type {
   UsageRecord,
 } from "@egresscode/provider-core/server/usage";
 import { canonicalModelFilter, resolveModelAliases, UsageAggregator } from "./usageAggregation.ts";
+import type { ThreadPricing } from "./threadUsage.ts";
 import {
   createOverrideRateTable,
   isUnlistedModel,
@@ -164,6 +165,7 @@ export class UsageService extends Context.Service<
   {
     readonly readSummary: (input: UsageSummaryInput) => Effect.Effect<UsageSummary, UsageReadError>;
     readonly refreshRates: Effect.Effect<UsagePricing>;
+    readonly threadPricing: Effect.Effect<ThreadPricing>;
   }
 >()("ec/usage/UsageService") {}
 
@@ -453,6 +455,19 @@ export const make = Effect.gen(function* () {
         }),
     ),
   );
+
+  const threadPricing = Effect.gen(function* () {
+    const fetch = yield* startRatesLoad(false);
+    // Serve saved rates during a refresh. Only the first load needs the network result.
+    if (fetch !== null && currentRates.rates.size === 0) yield* Deferred.await(fetch.loaded);
+    const settings = yield* readSettings.pipe(Effect.orElseSucceed(() => null));
+    return {
+      rates: currentRates.rates,
+      priceOverrides: createOverrideRateTable(settings?.usagePriceOverrides ?? {}),
+      modelAliases: resolveModelAliases(settings?.usageModelAliases ?? {}),
+      rateModel: (provider, model) => providerRateModels.get(provider)?.(model),
+    } satisfies ThreadPricing;
+  }).pipe(Effect.withSpan("UsageService.threadPricing"));
 
   const usageInstances = Effect.fn("UsageService.usageInstances")(function* <Config>(
     driver: ProviderDriver<Config, unknown, unknown>,
@@ -1570,7 +1585,7 @@ export const make = Effect.gen(function* () {
     return yield* Deferred.await(deferred);
   });
 
-  return { readSummary, refreshRates, awaitPersisted } as const;
+  return { readSummary, refreshRates, threadPricing, awaitPersisted } as const;
 });
 
 export const layer = Layer.effect(UsageService, make);
