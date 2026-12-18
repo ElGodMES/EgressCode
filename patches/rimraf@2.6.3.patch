@@ -1,0 +1,52 @@
+diff --git a/rimraf.js b/rimraf.js
+index e80dd10..abf7845 100644
+--- a/rimraf.js
++++ b/rimraf.js
+@@ -4,7 +4,9 @@ rimraf.sync = rimrafSync
+ var assert = require("assert")
+ var path = require("path")
+ var fs = require("fs")
++var util = require("util")
+ var glob = require("glob")
++var globAsync = util.callbackify(glob.glob)
+ var _0666 = parseInt('666', 8)
+ 
+ var defaultGlobOpts = {
+@@ -59,14 +61,16 @@ function rimraf (p, options, cb) {
+   var errState = null
+   var n = 0
+ 
+-  if (options.disableGlob || !glob.hasMagic(p))
++  var globOpts = Object.assign({ windowsPathsNoEscape: isWindows }, options.glob)
++
++  if (options.disableGlob || !glob.hasMagic(p, globOpts))
+     return afterGlob(null, [p])
+ 
+   options.lstat(p, function (er, stat) {
+     if (!er)
+       return afterGlob(null, [p])
+ 
+-    glob(p, options.glob, afterGlob)
++    globAsync(p, globOpts, afterGlob)
+   })
+ 
+   function next (er) {
+@@ -270,14 +274,16 @@ function rimrafSync (p, options) {
+ 
+   var results
+ 
+-  if (options.disableGlob || !glob.hasMagic(p)) {
++  var globOpts = Object.assign({ windowsPathsNoEscape: isWindows }, options.glob)
++
++  if (options.disableGlob || !glob.hasMagic(p, globOpts)) {
+     results = [p]
+   } else {
+     try {
+       options.lstatSync(p)
+       results = [p]
+     } catch (er) {
+-      results = glob.sync(p, options.glob)
++      results = glob.globSync(p, globOpts)
+     }
+   }
+ 

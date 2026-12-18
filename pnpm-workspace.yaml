@@ -132,8 +132,11 @@ overrides:
   app-builder-lib: 26.16.1
   electron-updater: 6.8.9
   expo-modules-core: 58.0.30
-  # GHSA-ghv9-86vm-4v8m affects cross-spawn 7.x before 7.1.0.
-  "cross-spawn@>=7.0.0 <7.1.0": 7.1.0
+  # Security fixes for cross-spawn 7.x and semver 5.x/6.x/7.x.
+  "cross-spawn@^7": 7.1.2
+  "semver@^5": 5.7.3
+  "semver@^6": 6.3.2
+  "semver@^7": 7.8.6
   # Security fixes within the existing transitive major versions.
   "node-forge@^1": 1.4.4
   "terser@^5": 5.51.3
@@ -141,15 +144,20 @@ overrides:
   # Upgrade the compatible ASAR and ts-morph dependencies before pinning the affected matchers.
   "@electron/asar@^4": 4.3.4
   "ts-morph>@ts-morph/common@~0.29.0": 0.29.1
-  "@electron/asar@4.3.4>glob": 14.0.6
-  "@expo/cli@58.1.19>glob": 14.0.6
-  "@expo/fingerprint@0.21.9>glob": 14.0.6
-  "@electron/asar@4.3.4>minimatch": 11.0.8
-  "@electron/universal@2.0.3>minimatch": 11.0.8
-  "@expo/fingerprint@0.21.9>minimatch": 11.0.8
-  "@ts-morph/common@0.29.1>minimatch": 11.0.8
-  "app-builder-lib@26.16.1>minimatch": 11.0.8
-  "glob@14.0.6>minimatch": 11.0.8
+  "@electron/asar@3.4.1>glob": 14.0.9
+  "@electron/asar@4.3.4>glob": 14.0.9
+  "@expo/cli@58.1.19>glob": 14.0.9
+  "@expo/fingerprint@0.21.9>glob": 14.0.9
+  "rimraf@2.6.3>glob": 14.0.9
+  "@electron/asar@4.3.4>minimatch": 11.0.10
+  "@electron/universal@2.0.3>minimatch": 11.0.10
+  "@expo/fingerprint@0.21.9>minimatch": 11.0.10
+  "@ts-morph/common@0.29.1>minimatch": 11.0.10
+  "app-builder-lib@26.16.1>minimatch": 11.0.10
+  "glob@14.0.9>minimatch": 11.0.10
+  "css-select@5.2.2>css-what": 8.1.0
+  "css-select@6.0.0>css-what": 8.1.0
+  "svgo@4.1.0>css-what": 8.1.0
   # GHSA-7c32-79xj-j3jp affects tar before 8.0.2.
   "app-builder-lib@26.16.1>tar": 8.0.2
   "node-gyp@12.4.0>tar": 8.0.2
@@ -311,6 +319,9 @@ patchedDependencies:
   react-native-svg@15.16.1: patches/react-native-svg@15.16.1.patch
   # Android: double-tap zoom no longer cancels itself, and taps near a link open it.
   react-native-pdf-jsi@6.1.0: patches/react-native-pdf-jsi@6.1.0.patch
+  # Keep legacy glob callers on glob 14.0.9 (GHSA-c6wh-w8c3-cv3g).
+  "@electron/asar@3.4.1": patches/@electron__asar@3.4.1.patch
+  rimraf@2.6.3: patches/rimraf@2.6.3.patch
   # The MCP Events extension (SEP-3415) on effect/ai, until Effect ships it.
   effect@4.1.5: patches/effect@4.1.5.patch
 
