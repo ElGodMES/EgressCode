@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <strong>Run every coding agent you already pay for from one open-source control plane on desktop, web, and mobile.</strong>
+  <strong>Run every coding agent you already pay for from one Windows-first open-source control plane on desktop and web.</strong>
 </p>
 
 <p align="center">
@@ -45,13 +45,13 @@
 
 ## What is Egress Code
 
-Egress Code is an open-source, local-first control plane for coding agents. A local WebSocket server drives the agents on your workstation, Linux host, or WSL environment while **Desktop** (Electron), **Web**, and **Mobile** (iPhone) clients stay live-synced on the exact same threads.
+Egress Code is an open-source, local-first control plane for coding agents built primarily for **Windows** (with macOS, Linux, and WSL support). A local WebSocket server drives agents on your Windows workstation, WSL environment, or remote host while the **Desktop** (Electron) and **Web** apps stay live-synced on the exact same threads.
 
 ### Why Egress Code
 
 - **Bring your own subscription — zero token tax:** Drive Claude Code, Codex, Antigravity, Cursor, OpenCode, Grok Build, Kiro, Pi, Muse Code, fx, and any [ACP](./docs/user/providers-acp.md) agent with the accounts you already pay for. Switch models mid-thread or pair multiple providers on one task without paying a reseller markup.
 - **Structured engineering, not just a chat box:** Real multi-file changes fail when single prompts drift, clobber files, or skip verification. Egress Code adds adaptive execution modes, isolated Git worktrees, shared visual Scratchpad memory, evidence-gated Checklist DAGs, zero-context independent code reviews, per-turn hidden Git checkpoints, and Usage Saver budgets.
-- **Local-first, multi-surface, and remote-ready:** Execution, credentials, and files stay on your own machine or remote Linux, WSL, or SSH server. Start a build at your desk, check progress from the web, and inspect diffs or approve commands from your phone over LAN, Tailscale, or the built-in EC Connect tunnel.
+- **Local-first and remote-ready:** Execution, credentials, and files stay on your Windows machine, WSL environment, or remote Linux, macOS, or SSH server. Start a build at your desk, check progress from the web, and connect across machines over LAN, Tailscale, or the built-in EC Connect tunnel.
 - **Truly open (MIT):** Inspect every provider adapter and orchestration rule, add custom tools or MCP servers, restyle the UI, and fork or ship your own build.
 
 ## Download and Install
@@ -71,16 +71,16 @@ Prebuilt standalone CLI downloads are coming soon pending `v0.1.51`. Until then,
 
 Once published, the standalone CLI needs no Node.js, npm, or compiler. It downloads the standalone runtime archive from [GitHub Releases](https://github.com/ElGodMES/EgressCode/releases) into `~/.ec/runtime` and links `ec` into `~/.local/bin`:
 
-**macOS (Apple Silicon) and Linux (`x64` / `arm64`):**
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/ElGodMES/EgressCode/main/scripts/install.sh | sh
-```
-
 **Windows (PowerShell):**
 
 ```powershell
 irm https://raw.githubusercontent.com/ElGodMES/EgressCode/main/scripts/install.ps1 | iex
+```
+
+**macOS (Apple Silicon) and Linux (`x64` / `arm64`):**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ElGodMES/EgressCode/main/scripts/install.sh | sh
 ```
 
 Set `ECCODE_CHANNEL=nightly` to track nightly builds or `ECCODE_VERSION` to pin a release. Intel Macs can [run the server from source](./docs/user/install.md#intel-macs).
@@ -101,16 +101,16 @@ Set `ECCODE_CHANNEL=nightly` to track nightly builds or `ECCODE_VERSION` to pin 
 
 Install **Git** and [Vite+](https://viteplus.dev/guide/) (`vp`), which supplies the pinned **Node 26** runtime automatically (`package.json` pins `26.13.1`):
 
-**macOS / Linux:**
-
-```bash
-curl -fsSL https://vite.plus | bash
-```
-
 **Windows (PowerShell):**
 
 ```powershell
 irm https://vite.plus/ps1 | iex
+```
+
+**macOS / Linux:**
+
+```bash
+curl -fsSL https://vite.plus | bash
 ```
 
 Clone the repository, install dependencies, and start the dev server:
@@ -124,12 +124,11 @@ vp run dev
 
 Optionally copy `.env.example` to `.env` if you want to configure EC Connect or mobile/hosted settings; it is not required for local development (never commit `.env`). On Windows, use `node_modules\.bin\vp.cmd` if `vp` is not on your `PATH`. To package local desktop installers from source, run `vp run dist:desktop:win` (or append `:x64` or `:arm64` to select the architecture).
 
-### iPhone companion
+### Developing iPhone Apps from Windows (Optional)
 
-The native React Native companion in [`./apps/mobile`](./apps/mobile) pairs with any running Desktop or CLI server via `ec up` or `ec pair` over LAN, Tailscale, or the built-in tunnel ([remote access](./docs/user/remote-access.md)).
+If you are building an iPhone app from Windows, keep editing and running your coding agents on Windows, and use a **Mac with Xcode** for iOS builds and the iOS Simulator.
 
-- **App Store:** [Get Egress Code for iPhone](https://apps.apple.com/us/app/eccode-remote-claude-more/id6787819824).
-- **Build from source:** Requires **macOS with Xcode** for the iOS Simulator and native iPhone builds. On a Mac, install onto an iOS Simulator with `vp run mobile:install ios`, or onto a physical iPhone by running `vp run ios:dev` from `apps/mobile` (see [`apps/mobile/README.md`](./apps/mobile/README.md)).
+Egress Code's **Device panel** can stream and control an iOS Simulator from a Mac configured as an SSH device host (**Settings → Providers & tools → Device testing**, turn on **Use devices**, then **Add source → Machine over SSH**; requires **macOS with Xcode**, Node **22.12+**, and npm available to non-interactive SSH commands, with key-based auth). Egress Code handles discovery, streaming, and control; arrange iOS app builds, installation, and any dev-server forwarding on the Mac separately. See [Device panel](./docs/user/devices.md) for setup, remote video, and agent access details.
 
 ### Connect a Coding Agent
 
@@ -142,7 +141,7 @@ Open **Settings → Providers & tools**, choose an environment, and enable any i
 | **Cursor**       | Install [Cursor CLI](https://cursor.com/cli), then run `agent login`                                                      | [Cursor](./docs/user/cursor.md)                     |
 | **Antigravity**  | Install and sign in with Google directly from **Settings → Providers & tools**                                            | [Antigravity](./docs/user/providers-antigravity.md) |
 | **OpenCode**     | Install [OpenCode](https://opencode.ai), then run `opencode auth login`                                                   | [OpenCode](./docs/user/providers-opencode.md)       |
-| **Grok Build**   | Install [Grok Build CLI](https://x.ai/cli), then run `grok login`                                                         | [Providers](./docs/user/install.md#providers)       |
+| **Grok Build**   | Install [Grok Build CLI][grok-cli], then run `grok login`                                                                 | [Providers](./docs/user/install.md#providers)       |
 | **Kiro**         | Install [Kiro CLI](https://kiro.dev/docs/cli/), then run `kiro-cli login`                                                 | [Kiro](./docs/user/providers-kiro.md)               |
 | **Pi**           | Install Pi with Node.js 22.19+, then run `pi` and `/login`                                                                | [Pi](./docs/user/providers-pi.md)                   |
 | **Muse Code**    | Install [Muse Code](https://dev.meta.ai/docs/muse-code), run `muse login`, and enable in **Settings → Providers & tools** | [Muse Code](./docs/user/providers-muse.md)          |
@@ -276,7 +275,7 @@ Third-party provider, tool, and service names mentioned in this repository (incl
 See the [MCP marketplace](./docs/user/mcp-marketplace.md) for configuration and usage details.
 
 - **[DBHub](https://github.com/bytebase/dbhub)** (`@bytebase/dbhub`, Bytebase, MIT) — read-only Postgres database MCP server.
-- **[DeepWiki](https://deepwiki.com)** (`https://mcp.deepwiki.com/mcp`) and **[mcp-remote](https://github.com/punkpeye/mcp-remote)** (`mcp-remote`, Glen Maddern, MIT) — public repository documentation and Q&A over remote MCP.
+- **[DeepWiki](https://docs.devin.ai/work-with-devin/deepwiki-mcp)** (`https://mcp.deepwiki.com/mcp`) and **[mcp-remote](https://github.com/punkpeye/mcp-remote)** (`mcp-remote`, Glen Maddern, MIT) — public repository documentation and Q&A over remote MCP.
 - **[Sculta](https://github.com/wrong-nebula/sculta)** (`sculta-3d`, wrong-nebula, **GPL-3.0-or-later**) — optional external MCP server for headless 3D modeling, scene inspection, rendering, and mesh export via `npx`; licensed separately from Egress Code.
 
 ### Protocols & Open-Source Components
@@ -291,3 +290,5 @@ See the [MCP marketplace](./docs/user/mcp-marketplace.md) for configuration and 
 Egress Code itself is licensed under the [MIT License](./LICENSE).
 
 Optional external tools launched separately are covered by their own licenses and are not distributed under Egress Code's MIT license. In particular, **[Sculta](https://github.com/wrong-nebula/sculta)** (`sculta-3d`, invoked optionally via `npx`) is licensed under **GPL-3.0-or-later**. See [third-party-licenses.config.json](./third-party-licenses.config.json) for bundled third-party notices.
+
+[grok-cli]: https://github.com/xai-org/grok-build#installing-the-released-binary
