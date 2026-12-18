@@ -34,6 +34,8 @@ export default function VirtualTablePreview(props: {
       if (widthRef.current !== width) {
         widthRef.current = width;
         setMeasured(null);
+        setLeft(node.scrollLeft);
+        node.style.setProperty("--preview-scroll-left", `${node.scrollLeft}px`);
       }
     };
     update();
@@ -57,31 +59,48 @@ export default function VirtualTablePreview(props: {
   );
   const offsets = [0];
   for (const size of sizes) offsets.push(offsets[offsets.length - 1]! + size);
-  const firstColumn = props.source
-    ? 0
-    : Math.max(0, sizes.findIndex((_, column) => offsets[column + 1]! > left - rowHeader) - 1);
-  const lastColumn = props.source
-    ? 1
-    : Math.min(
-        props.columns,
-        offsets.findIndex((offset) => offset >= left + width - rowHeader) + 1 || props.columns,
-      );
+  const { firstColumn, lastColumn } = props.source
+    ? { firstColumn: 0, lastColumn: 1 }
+    : resolveVisibleColumnWindow(offsets, props.columns, left, width, rowHeader);
   const columns = Array.from(
     { length: Math.max(0, lastColumn - firstColumn) },
     (_, i) => firstColumn + i,
   );
   const offset = (column: number) => offsets[column]!;
+  const firstColumnOffset = offset(firstColumn);
   const tableWidth = props.source ? "100%" : Math.max(width, offset(props.columns) + rowHeader);
   return (
     <div
       ref={ref}
       className="relative min-h-0 flex-1 overflow-x-auto contain-strict"
       onScroll={(event) => {
-        event.currentTarget.style.setProperty(
-          "--preview-scroll-left",
-          `${event.currentTarget.scrollLeft}px`,
+        const nextLeft = event.currentTarget.scrollLeft;
+        event.currentTarget.style.setProperty("--preview-scroll-left", `${nextLeft}px`);
+        if (props.source) return;
+        if (widthRef.current !== width) {
+          setLeft(nextLeft);
+          return;
+        }
+        const nextWindow = resolveVisibleColumnWindow(
+          offsets,
+          props.columns,
+          nextLeft,
+          width,
+          rowHeader,
         );
-        setLeft(event.currentTarget.scrollLeft);
+        setLeft((previousLeft) => {
+          const previousWindow = resolveVisibleColumnWindow(
+            offsets,
+            props.columns,
+            previousLeft,
+            width,
+            rowHeader,
+          );
+          return nextWindow.firstColumn === previousWindow.firstColumn &&
+            nextWindow.lastColumn === previousWindow.lastColumn
+            ? previousLeft
+            : nextLeft;
+        });
       }}
     >
       {props.header && props.columns <= 30 && !measured && width > 0 ? (
@@ -137,7 +156,7 @@ export default function VirtualTablePreview(props: {
               className="relative z-10 flex min-h-[29px] shrink-0 border-b border-border bg-muted/60 font-medium backdrop-blur"
             >
               <div className="sticky left-0 z-10 w-14 shrink-0 border-r border-border bg-background" />
-              <div style={{ width: offset(firstColumn), flexShrink: 0 }} />
+              <div style={{ width: firstColumnOffset, flexShrink: 0 }} />
               {columns.map((column) => (
                 <Tooltip key={column}>
                   <TooltipTrigger
@@ -162,7 +181,7 @@ export default function VirtualTablePreview(props: {
             columnsVisible={columns}
             sizes={sizes}
             rowHeader={rowHeader}
-            firstColumn={firstColumn}
+            firstColumnOffset={firstColumnOffset}
             viewportHeight={size.height - (props.source ? 0 : 29)}
           />
         </div>
@@ -176,7 +195,7 @@ function RowPage(
     columnsVisible: number[];
     sizes: number[];
     rowHeader: number;
-    firstColumn: number;
+    firstColumnOffset: number;
     viewportHeight: number;
     limit?: number;
   },
@@ -228,7 +247,7 @@ function RowPage(
             {!props.source ? (
               <div
                 style={{
-                  width: props.sizes.slice(0, props.firstColumn).reduce((a, b) => a + b, 0),
+                  width: props.firstColumnOffset,
                   flexShrink: 0,
                 }}
               />
@@ -497,6 +516,36 @@ function ScaledRows(props: Omit<Parameters<typeof RowPage>[0], "page">) {
       </div>
     </div>
   );
+}
+
+function resolveVisibleColumnWindow(
+  offsets: ReadonlyArray<number>,
+  columnCount: number,
+  scrollLeft: number,
+  viewportWidth: number,
+  rowHeader: number,
+): { readonly firstColumn: number; readonly lastColumn: number } {
+  const startTarget = scrollLeft - rowHeader;
+  let startLo = 0;
+  let startHi = columnCount;
+  while (startLo < startHi) {
+    const mid = (startLo + startHi) >>> 1;
+    if (offsets[mid + 1]! <= startTarget) startLo = mid + 1;
+    else startHi = mid;
+  }
+  const firstColumn = startLo < columnCount ? Math.max(0, startLo - 1) : 0;
+
+  const endTarget = scrollLeft + viewportWidth - rowHeader;
+  let endLo = 0;
+  let endHi = offsets.length;
+  while (endLo < endHi) {
+    const mid = (endLo + endHi) >>> 1;
+    if (offsets[mid]! < endTarget) endLo = mid + 1;
+    else endHi = mid;
+  }
+  const lastColumn = endLo < offsets.length ? Math.min(columnCount, endLo + 1) : columnCount;
+
+  return { firstColumn, lastColumn };
 }
 
 function columnLabel(index: number): string {

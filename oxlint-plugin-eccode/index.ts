@@ -16,6 +16,8 @@ import noMobileUniwindThemeEscapeHatches from "./rules/no-mobile-uniwind-theme-e
 import noAmbiguousDetailNavigation from "./rules/no-ambiguous-detail-navigation.ts";
 import noMobilePullRequestGlyphLiterals from "./rules/no-mobile-pull-request-glyph-literals.ts";
 import noNativeTitleTooltip from "./rules/no-native-title-tooltip.ts";
+import noOrchestratorAdapterIo from "./rules/no-orchestrator-adapter-io.ts";
+import noSilentOrchestratorRecovery from "./rules/no-silent-orchestrator-recovery.ts";
 import noSparklesIcon from "./rules/no-sparkles-icon.ts";
 import noUnreasonedStateSync from "./rules/no-unreasoned-state-sync.ts";
 import noUntranslatedCopy from "./rules/no-untranslated-copy.ts";
@@ -57,6 +59,8 @@ export default definePlugin({
     "no-ambiguous-detail-navigation": noAmbiguousDetailNavigation,
     "no-mobile-pull-request-glyph-literals": noMobilePullRequestGlyphLiterals,
     "no-native-title-tooltip": noNativeTitleTooltip,
+    "no-orchestrator-adapter-io": noOrchestratorAdapterIo,
+    "no-silent-orchestrator-recovery": noSilentOrchestratorRecovery,
     "no-sparkles-icon": noSparklesIcon,
     "no-unreasoned-state-sync": noUnreasonedStateSync,
     "no-untranslated-copy": noUntranslatedCopy,

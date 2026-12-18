@@ -77,7 +77,7 @@ import BinaryViewer from "./BinaryViewer";
 import { decodeImagePreview } from "./decodeImagePreview";
 import type { BinaryWorkerResult } from "./binaryPreviewProtocol";
 import type { TextPreviewResult } from "./largeTextProtocol";
-import type { ReactElement } from "react";
+import { Profiler, type ReactElement } from "react";
 import type { OfficeWorkerResult } from "./officePreviewProtocol";
 import { previewErrorText } from "./previewFailureMessages";
 
@@ -831,6 +831,108 @@ describe("large text preview recovery", () => {
     });
     await vi.waitFor(check);
     expect(screen.container.textContent).toContain("C19");
+  });
+
+  it("preserves the latest horizontal column window across batched scroll reversals and resize reconciliation", async () => {
+    const header = Array.from({ length: 20 }, (_, i) => "C" + i);
+    let renderCount = 0;
+    const committedWindows: Array<Array<string | null>> = [];
+    const mountedColIndices = (container: HTMLElement) =>
+      Array.from(container.querySelectorAll('[role="columnheader"]')).map((cell) =>
+        cell.getAttribute("aria-colindex"),
+      );
+    let containerRef: HTMLElement | null = null;
+    const onRender = () => {
+      renderCount += 1;
+      if (containerRef) committedWindows.push(mountedColIndices(containerRef));
+    };
+    const renderTable = (viewportWidth: number) => (
+      <Profiler id="virtual-table" onRender={onRender}>
+        <div style={{ display: "flex", height: 400, width: viewportWidth }}>
+          <VirtualTablePreview
+            name="wide.csv"
+            count={2}
+            columns={20}
+            header={header}
+            getRows={() => [header, header]}
+          />
+        </div>
+      </Profiler>
+    );
+    await using screen = await render(renderTable(400));
+    containerRef = screen.container;
+    const outer = () => screen.container.querySelector('[role="table"]')!.parentElement!;
+
+    await vi.waitFor(() => {
+      expect(mountedColIndices(screen.container)).toEqual(["1", "2", "3", "4"]);
+    });
+
+    // Reverse scroll 0 -> 1536 -> 0 in a single browser batch; must never commit stale [10, 16).
+    committedWindows.length = 0;
+    await act(() => {
+      const scroller = outer();
+      scroller.scrollLeft = 1536;
+      scroller.dispatchEvent(new Event("scroll", { bubbles: false }));
+      scroller.scrollLeft = 0;
+      scroller.dispatchEvent(new Event("scroll", { bubbles: false }));
+    });
+    expect(mountedColIndices(screen.container)).toEqual(["1", "2", "3", "4"]);
+    expect(committedWindows).not.toContainEqual(["11", "12", "13", "14", "15", "16"]);
+    expect(outer().style.getPropertyValue("--preview-scroll-left")).toBe("0px");
+
+    // Movement within the same column window updates CSS without re-rendering.
+    const rendersBeforeIntraWindowScroll = renderCount;
+    await act(() => {
+      const scroller = outer();
+      scroller.scrollLeft = 20;
+      scroller.dispatchEvent(new Event("scroll", { bubbles: false }));
+    });
+    expect(outer().style.getPropertyValue("--preview-scroll-left")).toBe("20px");
+    expect(mountedColIndices(screen.container)).toEqual(["1", "2", "3", "4"]);
+    expect(renderCount).toBe(rendersBeforeIntraWindowScroll);
+
+    // Resize reconciles the column window with the live DOM scrollLeft and subsequent reversals.
+    await screen.rerender(renderTable(430));
+    await vi.waitFor(() => {
+      expect(mountedColIndices(screen.container)).toEqual(["1", "2", "3", "4", "5"]);
+    });
+
+    committedWindows.length = 0;
+    await act(() => {
+      const scroller = outer();
+      scroller.scrollLeft = 1536;
+      scroller.dispatchEvent(new Event("scroll", { bubbles: false }));
+      scroller.scrollLeft = 20;
+      scroller.dispatchEvent(new Event("scroll", { bubbles: false }));
+    });
+    expect(mountedColIndices(screen.container)).toEqual(["1", "2", "3", "4", "5"]);
+    expect(committedWindows).not.toContainEqual(["11", "12", "13", "14", "15", "16"]);
+    expect(outer().style.getPropertyValue("--preview-scroll-left")).toBe("20px");
+
+    // Source mode updates CSS scroll position without React re-renders.
+    await screen.rerender(
+      <Profiler id="virtual-source" onRender={onRender}>
+        <div style={{ display: "flex", height: 400, width: 400 }}>
+          <VirtualTablePreview
+            name="wide.log"
+            count={2}
+            columns={1}
+            source
+            getRows={() => [["x".repeat(400)], ["y".repeat(400)]]}
+          />
+        </div>
+      </Profiler>,
+    );
+    const sourceOuter = () => screen.container.querySelector('[role="region"]')!.parentElement!;
+    await vi.waitFor(() => {
+      expect(sourceOuter()).toBeTruthy();
+    });
+    const rendersBeforeSourceScroll = renderCount;
+    await act(() => {
+      sourceOuter().dispatchEvent(new Event("scroll", { bubbles: false }));
+    });
+    expect(sourceOuter().style.getPropertyValue("--preview-scroll-left")).toBe("0px");
+    expect(renderCount).toBe(rendersBeforeSourceScroll);
   });
 
   it("reveals and highlights requested source lines again for a new request", async () => {

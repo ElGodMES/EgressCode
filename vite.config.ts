@@ -420,6 +420,15 @@ export default defineConfig({
         rules: { "eccode/no-raw-mcp-registration": "off" },
       },
       {
+        files: ["apps/server/src/mcp/Orchestrator*.ts"],
+        excludeFiles: ["**/*.{test,spec,testkit}.{ts,tsx}"],
+        rules: { "eccode/no-silent-orchestrator-recovery": "error" },
+      },
+      {
+        files: ["apps/server/src/mcp/OrchestratorMcpService.ts"],
+        rules: { "eccode/no-orchestrator-adapter-io": "error" },
+      },
+      {
         files: ["apps/web/src/**"],
         excludeFiles: ["apps/web/src/components/ui/**"],
         rules: {
