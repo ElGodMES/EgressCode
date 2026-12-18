@@ -56,15 +56,20 @@ Egress Code is an open-source, local-first control plane for coding agents. A lo
 
 ## Download and Install
 
-### Desktop App (Recommended)
+### Desktop App (Coming Soon)
 
-Download the latest release from [GitHub Releases](https://github.com/ElGodMES/EgressCode/releases):
+Prebuilt desktop installers are coming soon pending `v0.1.51` (no `v0.1.51` installer is published on
+[GitHub Releases](https://github.com/ElGodMES/EgressCode/releases) yet). Until then, use
+[Build and Run from Source](#build-and-run-from-source).
 
-Choose the Windows `x64` or `arm64` NSIS installer (`.exe`) for your machine. It includes the local server and `ec` command, with support for WSL environments. On macOS and Linux, use the standalone CLI and web app.
+Once published, choose the Windows `x64` or `arm64` NSIS installer (`.exe`) for your machine. It includes the local server and `ec` command, with support for WSL environments. On macOS and Linux, use the standalone CLI and web app.
 
-### Standalone CLI (`ec`)
+### Standalone CLI (`ec`) (Coming Soon)
 
-The standalone CLI needs no Node.js, npm, or compiler. It downloads the standalone runtime archive from GitHub Releases into `~/.ec/runtime` and links `ec` into `~/.local/bin`:
+Prebuilt standalone CLI downloads are coming soon pending `v0.1.51`. Until then, use
+[Build and Run from Source](#build-and-run-from-source).
+
+Once published, the standalone CLI needs no Node.js, npm, or compiler. It downloads the standalone runtime archive from [GitHub Releases](https://github.com/ElGodMES/EgressCode/releases) into `~/.ec/runtime` and links `ec` into `~/.local/bin`:
 
 **macOS (Apple Silicon) and Linux (`x64` / `arm64`):**
 
@@ -94,7 +99,7 @@ Set `ECCODE_CHANNEL=nightly` to track nightly builds or `ECCODE_VERSION` to pin 
 
 ### Build and Run from Source
 
-Install [Vite+](https://viteplus.dev/guide/) (`vp`), which supplies the pinned Node 26 runtime automatically:
+Install **Git** and [Vite+](https://viteplus.dev/guide/) (`vp`), which supplies the pinned **Node 26** runtime automatically (`package.json` pins `26.13.1`):
 
 **macOS / Linux:**
 
@@ -117,14 +122,14 @@ vp i
 vp run dev
 ```
 
-On Windows, use `node_modules\.bin\vp.cmd` if `vp` is not on your `PATH`. To package local desktop installers from source, run `vp run dist:desktop:win` (or append `:x64` or `:arm64` to select the architecture).
+Optionally copy `.env.example` to `.env` if you want to configure EC Connect or mobile/hosted settings; it is not required for local development (never commit `.env`). On Windows, use `node_modules\.bin\vp.cmd` if `vp` is not on your `PATH`. To package local desktop installers from source, run `vp run dist:desktop:win` (or append `:x64` or `:arm64` to select the architecture).
 
 ### iPhone companion
 
 The native React Native companion in [`./apps/mobile`](./apps/mobile) pairs with any running Desktop or CLI server via `ec up` or `ec pair` over LAN, Tailscale, or the built-in tunnel ([remote access](./docs/user/remote-access.md)).
 
 - **App Store:** [Get Egress Code for iPhone](https://apps.apple.com/us/app/eccode-remote-claude-more/id6787819824).
-- **Build from source:** On a Mac, install onto an iOS Simulator with `vp run mobile:install ios`, or onto a physical iPhone by running `vp run ios:dev` from `apps/mobile` (see [`apps/mobile/README.md`](./apps/mobile/README.md)).
+- **Build from source:** Requires **macOS with Xcode** for the iOS Simulator and native iPhone builds. On a Mac, install onto an iOS Simulator with `vp run mobile:install ios`, or onto a physical iPhone by running `vp run ios:dev` from `apps/mobile` (see [`apps/mobile/README.md`](./apps/mobile/README.md)).
 
 ### Connect a Coding Agent
 
@@ -151,7 +156,7 @@ Open **Settings → Providers & tools**, choose an environment, and enable any i
 Egress Code replaces fragile single-prompt loops with structured multi-agent orchestration ([adaptive execution & Usage Saver](./docs/user/adaptive-execution-and-usage-saver.md)):
 
 - **6 execution modes:** `auto`, `native`, `augmented`, `team`, `hybrid`, and `manual`, paired with selective capability policies for `Scratchpad`, `Checklist`, and `Agent team`.
-- **Four standard roles plus custom teams.** Configure prioritized `Preferred` and `Fallback` teams in **Settings → Agent Teams** with the standard `Orchestrator`, `Planner`, `Coder`, and `Reviewer` roles, or customize role prompts and assignments to fit your workflow.
+- **Four standard roles plus custom teams:** Configure prioritized `Preferred` and `Fallback` teams in **Settings → Agent Teams** with the standard `Orchestrator`, `Planner`, `Coder`, and `Reviewer` roles, or customize role prompts and assignments to fit your workflow.
 - **Evidence-gated coordination:** Checklist DAGs track dependencies and verification evidence; the Visual Scratchpad detects stale notes via file hashes; Candidate Verification Receipts and Zero-Context Independent Reviews catch regressions before landing; persistent repo lessons live in `.agents/lessons.md`.
 - **Safe concurrency & resilience:** Isolated Git worktrees, file reservations (`advisory` or `enforce`), automatic provider failover on usage limits, and operator-approved cap extensions.
 
@@ -165,9 +170,9 @@ Egress Code replaces fragile single-prompt loops with structured multi-agent orc
 
 SIM memory carries lessons into future agent turns and shows which lessons hold up across models.
 
-- **Live lesson ledger (`Settings → Memory`).** On web and desktop, browse, search, group, and filter lessons from project seeds (`.agents/lessons.md`), private project overlays, and environment-wide global rules. Create, revise, supersede, promote to global, retire, or reactivate records. [SIM memory](./docs/user/sim-memory.md)
-- **Automatic turn injection & MCP sync.** SIM memory injects relevant lessons into live turns and stays in sync with `ec_lesson_read`, `ec_lesson_search`, `ec_lesson_add`, `ec_lesson_revise`, and `ec_lesson_record_observation`.
-- **Cross-model transfer evidence.** Track active and global rule counts, confirmed transfers, regressions, and per-model pass rates. Evidence comes from verification runs, reviews, completion receipts, and manual observations.
+- **Live lesson ledger (`Settings → Memory`):** On web and desktop, browse, search, group, and filter lessons from project seeds (`.agents/lessons.md`), private project overlays, and environment-wide global rules. Create, revise, supersede, promote to global, retire, or reactivate records. [SIM memory](./docs/user/sim-memory.md)
+- **Automatic turn injection & MCP sync:** SIM memory injects relevant lessons into live turns and stays in sync with `ec_lesson_read`, `ec_lesson_search`, `ec_lesson_add`, `ec_lesson_revise`, and `ec_lesson_record_observation`.
+- **Cross-model transfer evidence:** Track active and global rule counts, confirmed transfers, regressions, and per-model pass rates. Evidence comes from verification runs, reviews, completion receipts, and manual observations.
 
 <p align="center">
   <img src="./.github/readme/sim-memory.webp" width="100%" alt="Settings Memory showing the live SIM memory ledger with summary cards for active and global rules, confirmed transfers, regressions, and pass rate above search, filters, and grouped lesson records" />
@@ -181,7 +186,7 @@ Manage every local and remote harness from one place without token markups:
 
 - **10+ native adapters + ACP Registry:** Run multiple accounts per provider with isolated homes, shadow homes, masked environment secrets, managed runtimes, and version compatibility warnings.
 - **Usage Saver & execution budgets:** Choose `efficiency-first`, `balanced`, `quality-first`, `maximum-verification`, or `custom` ceilings—with **Preserve Verification Quality** keeping review and test gates intact.
-- **Usage, limits, and cache estimates.** Track cross-provider tokens, cumulative agent time, and pooled subscription limits for supported providers with 92-day local retention. Usage estimates cache savings and API-equivalent costs at API rates. Your actual bill may differ ([usage analytics](./docs/user/usage.md), [ACP agents](./docs/user/providers-acp.md)).
+- **Usage, limits, and cache estimates:** Track cross-provider tokens, cumulative agent time, and pooled subscription limits for supported providers with 92-day local retention. Usage estimates cache savings and API-equivalent costs at API rates. Your actual bill may differ ([usage analytics](./docs/user/usage.md), [ACP agents](./docs/user/providers-acp.md)).
 
 <p align="center">
   <img src="./.github/readme/usage-showcase.webp" width="100%" alt="Usage Limits view showing remaining provider limits and reset timers across Codex, Claude, Cursor, Antigravity, and Devin." />
@@ -189,13 +194,13 @@ Manage every local and remote harness from one place without token markups:
   <sub>Check remaining allowances and reset times in <code>Usage → Limits</code>. Switch to <code>Tokens</code> to see cached input and estimated savings.</sub>
 </p>
 
-### MCP Marketplace, Checkpoints, and 6-Forge Source Control
+### MCP Marketplace, Checkpoints, and Multi-Forge Source Control
 
 Keep tools, secrets, checkpoints, and pull requests tightly integrated:
 
-- **Built-in MCP servers marketplace.** Enable **Postgres**, **DeepWiki**, and **Sculta** in **Settings → Providers & tools**, alongside the shared **Agent browser access** toggle ([MCP marketplace](./docs/user/mcp-marketplace.md)).
+- **Built-in MCP servers marketplace:** Enable **Postgres**, **DeepWiki**, and **Sculta** in **Settings → Providers & tools**, alongside the shared **Agent browser access** toggle ([MCP marketplace](./docs/user/mcp-marketplace.md)).
 - **Per-turn hidden Git checkpoints:** Every turn captures an automatic checkpoint for instant diff inspection and rollback.
-- **6-forge source control, Linear, and 1Password:** Commit, push, open PRs, and watch PR checks across **GitHub**, **GitLab**, **Bitbucket**, **Azure DevOps**, **Forgejo**, and **GitCafe** ([source control](./docs/user/source-control.md)), link **Linear** issues, resolve secrets via **1Password** ([secrets](./docs/user/secrets.md)), and enforce granular [permission modes](./docs/user/permission-modes.md).
+- **Multi-forge source control, Linear, and 1Password:** Commit, push, open PRs, and watch PR checks across **GitHub**, **GitLab**, **Bitbucket**, **Azure DevOps**, **Forgejo/Gitea**, **GitCafe**, and **Cursor Origin** ([source control](./docs/user/source-control.md)), link **Linear** issues, resolve secrets via **1Password** ([secrets](./docs/user/secrets.md)), and enforce granular [permission modes](./docs/user/permission-modes.md).
 
 <p align="center">
   <img src="./.github/readme/mcp-servers.webp" width="880" alt="MCP servers list with Sculta enabled and Postgres and DeepWiki off, above a separate enabled Agent browser access toggle." />
@@ -223,12 +228,12 @@ Keep tools, secrets, checkpoints, and pull requests tightly integrated:
 
 Test UI changes, streaming turns, and end-to-end flows with **$0 in model tokens**:
 
-- **Isolated dev state:** `vp run dev` stores state in `~/.ec/dev` on a main checkout (or `<worktree>/.ec` in a linked Git worktree; pass `--home-dir .ec` to pin the checkout's `.ec` folder) and never touches `~/.ec/userdata`.
-- **Replay (dev) `showcase` scenario:** Trigger deterministic simulated streaming through the real adapter and orchestrator via `Ctrl+Alt+Shift+R` → `showcase`, `window.ecdev.replay("showcase")` in the browser console, or from a terminal:
+- **Isolated dev state:** On a main checkout or plain `git clone`, `vp run dev` stores state in `~/.ec/dev` (or `ECCODE_HOME`) unless you pass `--home-dir .ec` (linked Git worktrees default to `<worktree>/.ec`). It never touches `~/.ec/userdata`.
+- **Replay (dev) `showcase` scenario:** Trigger deterministic simulated streaming through the real adapter and orchestrator via `Ctrl+Alt+Shift+R` → `showcase`, `window.ecdev.replay("showcase")` in the browser console, or from a terminal with `vp run dev --home-dir .ec` running and this repository added as a project:
 
 ```bash
-node apps/server/src/bin.ts thread start --base-dir .ec \
-  --provider devReplay --model showcase <project> "go"
+vp exec node apps/server/src/bin.ts thread start --base-dir .ec \
+  --provider devReplay --model showcase . "go"
 ```
 
 - **Real-app scenarios & surface checks:** Run `vp run scenarios` or record before/after proof with `vp run scenarios:prove scripts/scenarios/<name>.e2e.ts --base main` ([scenarios guide](./docs/operations/scenarios.md)). Verify web and desktop UI through [test-ec-app](./.agents/skills/test-ec-app/SKILL.md), native mobile through [test-ec-mobile](./.agents/skills/test-ec-mobile/SKILL.md), and run `vp run check:changed` before pushing.
@@ -246,11 +251,15 @@ node apps/server/src/bin.ts thread start --base-dir .ec \
 
 ## Contributing
 
-Small, focused fixes are the easiest to review and merge. Larger features start with an approved discussion:
+Small, focused bug fixes are the easiest to review and merge. Read [CONTRIBUTING.md](./CONTRIBUTING.md) before opening a pull request:
 
-- Propose features in [GitHub Discussions (Ideas)](https://github.com/ElGodMES/EgressCode/discussions/categories/ideas).
+- Report bugs in [GitHub Issues](https://github.com/ElGodMES/EgressCode/issues) (GitHub Discussions are disabled).
 - Read [AGENTS.md](./AGENTS.md) for contributor guardrails and set up your environment with the [development runbook](./docs/operations/development.md#first-checkout).
 - Explore the system design in the [architecture overview](./docs/internals/overview.md).
+
+## Security
+
+Report security vulnerabilities privately through [GitHub private vulnerability reporting](https://github.com/ElGodMES/EgressCode/security/advisories/new) and do **not** open public issues for security bugs. See [SECURITY.md](./SECURITY.md) for reporting details and operational guidance covering shell execution, secrets/1Password, and remote tunnels.
 
 ## Credits and Acknowledgments
 
@@ -258,13 +267,17 @@ Small, focused fixes are the easiest to review and merge. Larger features start 
 
 - **[T3 Code](https://github.com/pingdotgg/t3code)** ([t3.codes](https://t3.codes), MIT License, Copyright (c) 2026 T3 Tools Inc.) — the open-source coding-agent control plane codebase that Egress Code was forked from and builds upon. Egress Code is an independent, unofficial project and is not affiliated with or endorsed by T3 Tools, Inc.
 
+### Provider Notice
+
+Third-party provider, tool, and service names mentioned in this repository (including Codex/OpenAI, Claude/Anthropic, Cursor, Antigravity/Google, OpenCode, Grok Build/xAI, Kiro, Pi, Muse Code, fx, and ACP agents) are trademarks or names of their respective owners. Egress Code is an independent project and is not affiliated with, sponsored by, or endorsed by any of those providers.
+
 ### Curated MCP Servers
 
 See the [MCP marketplace](./docs/user/mcp-marketplace.md) for configuration and usage details.
 
 - **[DBHub](https://github.com/bytebase/dbhub)** (`@bytebase/dbhub`, Bytebase, MIT) — read-only Postgres database MCP server.
 - **[DeepWiki](https://deepwiki.com)** (`https://mcp.deepwiki.com/mcp`) and **[mcp-remote](https://github.com/punkpeye/mcp-remote)** (`mcp-remote`, Glen Maddern, MIT) — public repository documentation and Q&A over remote MCP.
-- **[Sculta](https://github.com/wrong-nebula/sculta)** (`sculta-3d`, wrong-nebula, GPL-3.0-or-later) — headless 3D modeling, scene inspection, rendering, and mesh export via `npx`.
+- **[Sculta](https://github.com/wrong-nebula/sculta)** (`sculta-3d`, wrong-nebula, **GPL-3.0-or-later**) — optional external MCP server for headless 3D modeling, scene inspection, rendering, and mesh export via `npx`; licensed separately from Egress Code.
 
 ### Protocols & Open-Source Components
 
@@ -275,4 +288,6 @@ See the [MCP marketplace](./docs/user/mcp-marketplace.md) for configuration and 
 
 ## License
 
-[MIT](./LICENSE)
+Egress Code itself is licensed under the [MIT License](./LICENSE).
+
+Optional external tools launched separately are covered by their own licenses and are not distributed under Egress Code's MIT license. In particular, **[Sculta](https://github.com/wrong-nebula/sculta)** (`sculta-3d`, invoked optionally via `npx`) is licensed under **GPL-3.0-or-later**. See [third-party-licenses.config.json](./third-party-licenses.config.json) for bundled third-party notices.
