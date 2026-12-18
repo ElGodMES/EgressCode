@@ -2,6 +2,7 @@ import {
   type CompletionReceiptCheck,
   type CompletionReceiptCheckSource,
   type CompletionReceiptSummary,
+  type EnvironmentId,
   NodeId,
   ORCHESTRATOR_MCP_DEFAULT_WAIT_TIMEOUT_MS,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
@@ -947,6 +948,353 @@ function delegatedTaskTelemetryRuns(
     resolved.push(run);
   }
   return resolved;
+}
+
+export type LocalTaskStatusChildControls = Pick<
+  OrchestrationV2ThreadProjection,
+  | "thread"
+  | "runs"
+  | "messages"
+  | "contextTransfers"
+  | "subagents"
+  | "providerThreads"
+  | "providerTurns"
+  | "runtimeRequests"
+  | "nodes"
+>;
+
+export interface LocalTaskProgress {
+  readonly childRun: OrchestrationV2Run | undefined;
+  readonly followupRuns: ReadonlyArray<OrchestrationV2Run> | undefined;
+  readonly taskResultRun: OrchestrationV2Run | undefined;
+  readonly taskWorkState: OrchestratorMcpDelegateTaskResult["workState"];
+  readonly activeOrQueuedRecoveryRun: OrchestrationV2Run | undefined;
+  readonly needsResultPending: boolean;
+}
+
+export interface LocalTaskStatusState {
+  readonly childRun: OrchestrationV2Run | undefined;
+  readonly followupRuns: ReadonlyArray<OrchestrationV2Run> | undefined;
+  readonly taskResultRun: OrchestrationV2Run | undefined;
+  readonly terminalRun: OrchestrationV2Run | undefined;
+  readonly executionRun: OrchestrationV2Run | undefined;
+  readonly modelSelection: {
+    readonly instanceId: OrchestrationV2Subagent["providerInstanceId"];
+    readonly model: OrchestrationV2Subagent["model"];
+    readonly options?: OrchestrationV2Run["modelSelection"]["options"];
+  };
+  readonly status: OrchestratorMcpDelegateTaskResult["status"];
+  readonly workState: OrchestratorMcpDelegateTaskResult["workState"];
+  readonly terminalStatus: OrchestratorMcpDelegateTaskResult["status"] | null;
+  readonly derivedResultRunId: RunId | undefined;
+  readonly resultTransfer: OrchestrationV2ThreadProjection["contextTransfers"][number] | null;
+  readonly latestTerminalResultTransfer:
+    | OrchestrationV2ThreadProjection["contextTransfers"][number]
+    | null;
+}
+
+export function deriveLocalTaskProgress(
+  task: OrchestrationV2Subagent,
+  childControls: Pick<
+    OrchestrationV2ThreadProjection,
+    | "thread"
+    | "runs"
+    | "messages"
+    | "contextTransfers"
+    | "subagents"
+    | "providerThreads"
+    | "runtimeRequests"
+  >,
+): LocalTaskProgress {
+  const childRun = delegatedTaskRun(childControls, task);
+  const progress = delegatedTaskProgress(childControls);
+  const followupRuns =
+    childRun?.delegatedTaskId === task.id ? delegatedTaskRuns(childControls, task.id) : undefined;
+  const taskResultRun =
+    followupRuns === undefined ? progress.resultRun : delegatedTaskResultRun(followupRuns);
+  const taskWorkState =
+    followupRuns === undefined
+      ? progress.state
+      : !isTerminalTaskStatus(taskStatusForRun(taskResultRun))
+        ? "working"
+        : delegatedTaskAwaitsWork(followupRuns, childControls)
+          ? "waiting_for_children"
+          : "result_available";
+  const activeOrQueuedRecoveryRun =
+    task.cancelledRunId === undefined
+      ? childControls.runs
+          .filter(
+            (run) =>
+              (run.status === "queued" || ThreadManagementService.isActiveRun(run)) &&
+              !(run.status === "queued" && run.queueHeld === true) &&
+              (run.usageLimitContinuationOfRunId !== undefined ||
+                run.manualContinuationOfRunId !== undefined ||
+                run.restartContinuationOfRunId !== undefined) &&
+              (run.delegatedTaskId === task.id ||
+                (run.delegatedTaskId === undefined &&
+                  childControls.thread.forkedFrom?.type === "node" &&
+                  childControls.thread.forkedFrom.nodeId === task.id)),
+          )
+          .toSorted((a, b) => b.ordinal - a.ordinal)[0]
+      : undefined;
+  const needsResultPending =
+    (task.result === null || (task.status === "failed" && task.cancelledRunId === undefined)) &&
+    activeOrQueuedRecoveryRun === undefined &&
+    taskWorkState === "result_available";
+  return {
+    childRun,
+    followupRuns,
+    taskResultRun,
+    taskWorkState,
+    activeOrQueuedRecoveryRun,
+    needsResultPending,
+  };
+}
+
+export function deriveLocalTaskStatusState(input: {
+  readonly parentThreadId: ThreadId;
+  readonly task: OrchestrationV2Subagent;
+  readonly childControls: Pick<
+    OrchestrationV2ThreadProjection,
+    "thread" | "runs" | "messages" | "contextTransfers"
+  >;
+  readonly progress: LocalTaskProgress;
+  readonly resultPending: boolean;
+}): LocalTaskStatusState {
+  const { parentThreadId, task, childControls, progress, resultPending } = input;
+  const { childRun, followupRuns, taskResultRun, taskWorkState, activeOrQueuedRecoveryRun } =
+    progress;
+  const heldForRestart =
+    (task.result === null || (task.status === "failed" && task.cancelledRunId === undefined)) &&
+    (activeOrQueuedRecoveryRun !== undefined ||
+      (taskWorkState === "result_available" && resultPending));
+  const recoveryInFlight = activeOrQueuedRecoveryRun !== undefined || heldForRestart;
+  const effectiveResultRun = activeOrQueuedRecoveryRun ?? taskResultRun;
+  const terminalRun = latestTerminalResultRun(
+    childControls,
+    childRun,
+    recoveryInFlight ? effectiveResultRun : undefined,
+  );
+  const workState = recoveryInFlight
+    ? "working"
+    : task.result !== null
+      ? "result_available"
+      : taskWorkState;
+  const runStatus = taskStatusForRun(effectiveResultRun ?? childRun);
+  const status = recoveryInFlight
+    ? runStatus === "queued" || runStatus === "starting"
+      ? runStatus
+      : "running"
+    : task.result !== null
+      ? taskStatusForRun(
+          task.status === "completed" ||
+            task.status === "failed" ||
+            task.status === "cancelled" ||
+            task.status === "interrupted"
+            ? { status: task.status }
+            : childRun,
+        )
+      : workState === "result_available"
+        ? // A cancelled task's finished turn settles it as interrupted.
+          task.cancelledRunId !== undefined && runStatus === "completed"
+          ? "interrupted"
+          : runStatus
+        : runStatus === "queued" || runStatus === "starting"
+          ? runStatus
+          : "running";
+  const resultTransfers = childControls.contextTransfers.filter(
+    (transfer) =>
+      transfer.type === "subagent_result" &&
+      transfer.sourceThreadId === task.childThreadId &&
+      transfer.targetThreadId === parentThreadId,
+  );
+  const resultTransferForRun = (run: OrchestrationV2Run | undefined) =>
+    !canExposeTaskRunResult(run)
+      ? null
+      : (resultTransfers.find((transfer) => transfer.sourcePoint.runId === run.id) ??
+        (run.id === childRun?.id
+          ? resultTransfers.find((transfer) => transfer.sourcePoint.runId === undefined)
+          : undefined) ??
+        null);
+  const resultTransfer = taskResultTransfer(parentThreadId, childControls, task) ?? null;
+  const terminalStatus = terminalRun === undefined ? null : taskStatusForRun(terminalRun);
+  const derivedResultRunId =
+    resultTransfer?.sourcePoint.runId ?? (task.result === null ? taskResultRun?.id : childRun?.id);
+  const latestTerminalResultTransfer = resultTransferForRun(terminalRun);
+  const monitorRunIds = monitorUpdateRunIds(childControls.messages);
+  const activeTaskRun = (followupRuns ?? childControls.runs).findLast(
+    (run) =>
+      !monitorRunIds.has(run.id) &&
+      !ThreadManagementService.isTerminalRunStatus(run.status) &&
+      !(run.status === "queued" && run.queueHeld === true),
+  );
+  const executionRun =
+    task.result === null
+      ? (activeTaskRun ?? taskResultRun ?? childRun)
+      : (childControls.runs.find((run) => run.id === resultTransfer?.sourcePoint.runId) ??
+        childRun);
+  const modelSelection = executionRun?.modelSelection ??
+    childControls.thread.modelSelection ??
+    task.modelSelection ?? {
+      instanceId: task.providerInstanceId,
+      model: task.model,
+    };
+  return {
+    childRun,
+    followupRuns,
+    taskResultRun,
+    terminalRun,
+    executionRun,
+    modelSelection,
+    status,
+    workState,
+    terminalStatus,
+    derivedResultRunId,
+    resultTransfer,
+    latestTerminalResultTransfer,
+  };
+}
+
+export function buildLocalTaskStatusResult(input: {
+  readonly environmentId: EnvironmentId | null;
+  readonly task: OrchestrationV2Subagent & { readonly childThreadId: ThreadId };
+  readonly childControls: LocalTaskStatusChildControls;
+  readonly state: LocalTaskStatusState;
+  readonly alreadyDelivered: boolean;
+  readonly derivedResult: string | null;
+  readonly latestTerminalSummary: string | null;
+  readonly taskContext: TeamDelegatedTaskContext | undefined;
+  readonly receipt: CompletionReceiptSummary | undefined;
+  readonly receiptError: string | undefined;
+  readonly nowMs: number;
+}): {
+  readonly result: OrchestratorMcpDelegateTaskResult;
+  readonly summaryRunId: RunId | null;
+} {
+  const {
+    environmentId,
+    task,
+    childControls,
+    state,
+    alreadyDelivered,
+    derivedResult,
+    latestTerminalSummary,
+    taskContext,
+    receipt,
+    receiptError,
+    nowMs,
+  } = input;
+  const {
+    childRun,
+    followupRuns,
+    taskResultRun,
+    terminalRun,
+    executionRun,
+    modelSelection,
+    status,
+    workState,
+    terminalStatus,
+    derivedResultRunId,
+    resultTransfer,
+    latestTerminalResultTransfer,
+  } = state;
+  const resultContextTransferId = resultTransfer?.id ?? null;
+  const latestTerminalResultContextTransferId = latestTerminalResultTransfer?.id ?? null;
+  const telemetryRuns = delegatedTaskTelemetryRuns(childControls, task.id, followupRuns, [
+    childRun,
+    taskResultRun,
+    terminalRun,
+    executionRun,
+  ]);
+  const allRunsOwnedByTask =
+    telemetryRuns.length > 0 && telemetryRuns.length === childControls.runs.length;
+  const taskTelemetry = aggregateTelemetry(
+    childControls.providerTurns,
+    telemetryRuns,
+    nowMs,
+    allRunsOwnedByTask,
+  );
+  const taskDurationMs =
+    taskTelemetry.durationMs ??
+    elapsedMs(task.startedAt, task.completedAt, !isTerminalTaskStatus(status), nowMs);
+  const result = {
+    taskId: task.id,
+    childThreadId: task.childThreadId,
+    link: formatThreadLink(
+      { environmentId, threadId: task.childThreadId },
+      childControls.thread.title,
+    ),
+    childRunId: childRun?.id ?? null,
+    childNodeId: task.id,
+    status,
+    workState,
+    hasPendingChildRuns: hasPendingChildRuns(childControls, childRun),
+    providerInstanceId: modelSelection.instanceId,
+    model: modelSelection.model,
+    executedModel: runExecutedModel(childControls, executionRun),
+    options: modelSelection.options ?? [],
+    summary:
+      alreadyDelivered && derivedResult !== null ? WAIT_DELIVERED_RESULT_NOTE : derivedResult,
+    resultContextTransferId,
+    latestTerminalRunId: terminalRun?.id ?? null,
+    latestTerminalStatus:
+      terminalStatus !== null && isTerminalTaskStatus(terminalStatus) ? terminalStatus : null,
+    latestTerminalSummary:
+      alreadyDelivered || latestTerminalSummary === derivedResult ? null : latestTerminalSummary,
+    latestTerminalResultContextTransferId:
+      latestTerminalResultContextTransferId === resultContextTransferId
+        ? null
+        : latestTerminalResultContextTransferId,
+    hasPendingQuestion:
+      !isTerminalTaskStatus(status) &&
+      childControls.runtimeRequests.some(
+        (request) =>
+          request.kind === "user_input" &&
+          request.status === "pending" &&
+          request.responseCapability.type === "live",
+      ),
+    pendingApproval:
+      isTerminalTaskStatus(status) || task.completionDelivery?.state === "disposed"
+        ? null
+        : pendingTaskApproval(childControls, task.id, childRun),
+    waitTimedOut: false,
+    ...(taskContext !== undefined
+      ? { baseSha: receipt?.baseSha ?? taskContext.baseSha }
+      : receipt !== undefined
+        ? { baseSha: receipt.baseSha }
+        : {}),
+    ...(receipt !== undefined ? { receipt } : {}),
+    ...(receiptError !== undefined ? { receiptError } : {}),
+    ...((task.resumedFromTaskId ?? taskContext?.resumedFromTaskId) !== undefined
+      ? { resumedFromTaskId: (task.resumedFromTaskId ?? taskContext?.resumedFromTaskId)! }
+      : {}),
+    ...(task.tokenBudget === undefined ? {} : { tokenBudget: task.tokenBudget }),
+    ...(task.tokenBudgetState === undefined ? {} : { tokenBudgetState: task.tokenBudgetState }),
+    durationMs: taskDurationMs,
+    activeDurationMs: taskTelemetry.activeDurationMs,
+    usage: taskTelemetry.usage,
+  } satisfies OrchestratorMcpDelegateTaskResult;
+  const response: OrchestratorMcpDelegateTaskResult =
+    endsTaskWait(result) || task.completionDelivery?.state === "disposed"
+      ? result
+      : { ...result, next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT };
+  return { result: response, summaryRunId: derivedResultRunId ?? null };
+}
+
+export function capFullTranscriptTaskStatusResult(
+  result: OrchestratorMcpDelegateTaskResult,
+  summaryRunId: RunId | null,
+  capBytes: number,
+): OrchestratorMcpDelegateTaskResult | undefined {
+  return capTaskStatusForInline(
+    {
+      ...result,
+      latestTerminalSummary:
+        result.latestTerminalSummary === result.summary ? null : result.latestTerminalSummary,
+    },
+    capBytes,
+    summaryRunId,
+  );
 }
 
 const make = Effect.gen(function* () {
@@ -3010,78 +3358,21 @@ const make = Effect.gen(function* () {
         { messageRoles: ["user"], omitSettledLeafNodes: true, omitSettledSubagents: true },
       )
       .pipe(Effect.mapError(threadManagementFailure));
-    const childRun = delegatedTaskRun(childControls, task);
-    const progress = delegatedTaskProgress(childControls);
-    const followupRuns =
-      childRun?.delegatedTaskId === task.id ? delegatedTaskRuns(childControls, task.id) : undefined;
-    const taskResultRun =
-      followupRuns === undefined ? progress.resultRun : delegatedTaskResultRun(followupRuns);
-    const taskWorkState =
-      followupRuns === undefined
-        ? progress.state
-        : !isTerminalTaskStatus(taskStatusForRun(taskResultRun))
-          ? "working"
-          : delegatedTaskAwaitsWork(followupRuns, childControls)
-            ? "waiting_for_children"
-            : "result_available";
-    const activeOrQueuedRecoveryRun =
-      task.cancelledRunId === undefined
-        ? childControls.runs
-            .filter(
-              (run) =>
-                (run.status === "queued" || ThreadManagementService.isActiveRun(run)) &&
-                !(run.status === "queued" && run.queueHeld === true) &&
-                (run.usageLimitContinuationOfRunId !== undefined ||
-                  run.manualContinuationOfRunId !== undefined ||
-                  run.restartContinuationOfRunId !== undefined) &&
-                (run.delegatedTaskId === task.id ||
-                  (run.delegatedTaskId === undefined &&
-                    childControls.thread.forkedFrom?.type === "node" &&
-                    childControls.thread.forkedFrom.nodeId === task.id)),
-            )
-            .toSorted((a, b) => b.ordinal - a.ordinal)[0]
-        : undefined;
-    const heldForRestart =
-      (task.result === null || (task.status === "failed" && task.cancelledRunId === undefined)) &&
-      (activeOrQueuedRecoveryRun !== undefined ||
-        (taskWorkState === "result_available" &&
-          (yield* threadManagement
-            .delegatedTaskResultPending(task.childThreadId, childRun?.delegatedTaskId)
-            .pipe(Effect.mapError(threadManagementFailure)))));
-    const recoveryInFlight = activeOrQueuedRecoveryRun !== undefined || heldForRestart;
-    const effectiveResultRun = activeOrQueuedRecoveryRun ?? taskResultRun;
-    const terminalRun = latestTerminalResultRun(
+    const localProgress = deriveLocalTaskProgress(task, childControls);
+    const { childRun, followupRuns, taskResultRun } = localProgress;
+    const resultPending =
+      localProgress.needsResultPending &&
+      (yield* threadManagement
+        .delegatedTaskResultPending(task.childThreadId, childRun?.delegatedTaskId)
+        .pipe(Effect.mapError(threadManagementFailure)));
+    const localState = deriveLocalTaskStatusState({
+      parentThreadId: scope.thread.threadId,
+      task,
       childControls,
-      childRun,
-      recoveryInFlight ? effectiveResultRun : undefined,
-    );
-    const workState = recoveryInFlight
-      ? "working"
-      : task.result !== null
-        ? "result_available"
-        : taskWorkState;
-    const runStatus = taskStatusForRun(effectiveResultRun ?? childRun);
-    const status = recoveryInFlight
-      ? runStatus === "queued" || runStatus === "starting"
-        ? runStatus
-        : "running"
-      : task.result !== null
-        ? taskStatusForRun(
-            task.status === "completed" ||
-              task.status === "failed" ||
-              task.status === "cancelled" ||
-              task.status === "interrupted"
-              ? { status: task.status }
-              : childRun,
-          )
-        : workState === "result_available"
-          ? // A cancelled task's finished turn settles it as interrupted.
-            task.cancelledRunId !== undefined && runStatus === "completed"
-            ? "interrupted"
-            : runStatus
-          : runStatus === "queued" || runStatus === "starting"
-            ? runStatus
-            : "running";
+      progress: localProgress,
+      resultPending,
+    });
+    const { terminalRun, status, derivedResultRunId } = localState;
     // A mode:wait delivery already returned this run's result to this caller, so
     // task_status must not fetch the terminal body again. Checked before the
     // result records are read; a newer terminal run still fetches its own body.
@@ -3152,51 +3443,12 @@ const make = Effect.gen(function* () {
         : !alreadyDelivered && taskResultRun !== undefined && isTerminalTaskStatus(status)
           ? resultText(taskResultRun)
           : null;
-    const resultTransfers = childControls.contextTransfers.filter(
-      (transfer) =>
-        transfer.type === "subagent_result" &&
-        transfer.sourceThreadId === task.childThreadId &&
-        transfer.targetThreadId === scope.thread.threadId,
-    );
-    const resultTransferForRun = (run: OrchestrationV2Run | undefined) =>
-      !canExposeTaskRunResult(run)
-        ? null
-        : (resultTransfers.find((transfer) => transfer.sourcePoint.runId === run.id) ??
-          (run.id === childRun?.id
-            ? resultTransfers.find((transfer) => transfer.sourcePoint.runId === undefined)
-            : undefined) ??
-          null);
-    const resultTransfer = taskResultTransfer(scope.thread.threadId, childProjection, task) ?? null;
-    const terminalStatus = terminalRun === undefined ? null : taskStatusForRun(terminalRun);
-    const derivedResultRunId =
-      resultTransfer?.sourcePoint.runId ??
-      (task.result === null ? taskResultRun?.id : childRun?.id);
     const latestTerminalSummary =
       alreadyDelivered || !canExposeTaskRunResult(terminalRun)
         ? null
         : derivedResult !== null && terminalRun.id === derivedResultRunId
           ? derivedResult
           : resultText(terminalRun);
-    const resultContextTransferId = resultTransfer?.id ?? null;
-    const latestTerminalResultContextTransferId = resultTransferForRun(terminalRun)?.id ?? null;
-    const monitorRunIds = monitorUpdateRunIds(childControls.messages);
-    const activeTaskRun = (followupRuns ?? childControls.runs).findLast(
-      (run) =>
-        !monitorRunIds.has(run.id) &&
-        !ThreadManagementService.isTerminalRunStatus(run.status) &&
-        !(run.status === "queued" && run.queueHeld === true),
-    );
-    const executionRun =
-      task.result === null
-        ? (activeTaskRun ?? taskResultRun ?? childRun)
-        : (childControls.runs.find((run) => run.id === resultTransfer?.sourcePoint.runId) ??
-          childRun);
-    const modelSelection = executionRun?.modelSelection ??
-      childControls.thread.modelSelection ??
-      task.modelSelection ?? {
-        instanceId: task.providerInstanceId,
-        model: task.model,
-      };
     const taskRunIds = [
       ...new Set(
         [
@@ -3284,85 +3536,20 @@ const make = Effect.gen(function* () {
       }
     }
     const nowMs = yield* Clock.currentTimeMillis;
-    const telemetryRuns = delegatedTaskTelemetryRuns(childControls, task.id, followupRuns, [
-      childRun,
-      taskResultRun,
-      terminalRun,
-      executionRun,
-    ]);
-    const allRunsOwnedByTask =
-      telemetryRuns.length > 0 && telemetryRuns.length === childControls.runs.length;
-    const taskTelemetry = aggregateTelemetry(
-      childControls.providerTurns,
-      telemetryRuns,
+    const built = buildLocalTaskStatusResult({
+      environmentId: scope.environmentId,
+      task: { ...task, childThreadId: task.childThreadId },
+      childControls,
+      state: localState,
+      alreadyDelivered,
+      derivedResult,
+      latestTerminalSummary,
+      taskContext,
+      receipt,
+      receiptError,
       nowMs,
-      allRunsOwnedByTask,
-    );
-    const taskDurationMs =
-      taskTelemetry.durationMs ??
-      elapsedMs(task.startedAt, task.completedAt, !isTerminalTaskStatus(status), nowMs);
-    const result = {
-      taskId: task.id,
-      childThreadId: task.childThreadId,
-      link: formatThreadLink(
-        { environmentId: scope.environmentId, threadId: task.childThreadId },
-        childControls.thread.title,
-      ),
-      childRunId: childRun?.id ?? null,
-      childNodeId: task.id,
-      status,
-      workState,
-      hasPendingChildRuns: hasPendingChildRuns(childProjection, childRun),
-      providerInstanceId: modelSelection.instanceId,
-      model: modelSelection.model,
-      executedModel: runExecutedModel(childControls, executionRun),
-      options: modelSelection.options ?? [],
-      summary:
-        alreadyDelivered && derivedResult !== null ? WAIT_DELIVERED_RESULT_NOTE : derivedResult,
-      resultContextTransferId,
-      latestTerminalRunId: terminalRun?.id ?? null,
-      latestTerminalStatus:
-        terminalStatus !== null && isTerminalTaskStatus(terminalStatus) ? terminalStatus : null,
-      latestTerminalSummary:
-        alreadyDelivered || latestTerminalSummary === derivedResult ? null : latestTerminalSummary,
-      latestTerminalResultContextTransferId:
-        latestTerminalResultContextTransferId === resultContextTransferId
-          ? null
-          : latestTerminalResultContextTransferId,
-      hasPendingQuestion:
-        !isTerminalTaskStatus(status) &&
-        childControls.runtimeRequests.some(
-          (request) =>
-            request.kind === "user_input" &&
-            request.status === "pending" &&
-            request.responseCapability.type === "live",
-        ),
-      pendingApproval:
-        isTerminalTaskStatus(status) || task.completionDelivery?.state === "disposed"
-          ? null
-          : pendingTaskApproval(childControls, task.id, childRun),
-      waitTimedOut: false,
-      ...(taskContext !== undefined
-        ? { baseSha: receipt?.baseSha ?? taskContext.baseSha }
-        : receipt !== undefined
-          ? { baseSha: receipt.baseSha }
-          : {}),
-      ...(receipt !== undefined ? { receipt } : {}),
-      ...(receiptError !== undefined ? { receiptError } : {}),
-      ...((task.resumedFromTaskId ?? taskContext?.resumedFromTaskId) !== undefined
-        ? { resumedFromTaskId: (task.resumedFromTaskId ?? taskContext?.resumedFromTaskId)! }
-        : {}),
-      ...(task.tokenBudget === undefined ? {} : { tokenBudget: task.tokenBudget }),
-      ...(task.tokenBudgetState === undefined ? {} : { tokenBudgetState: task.tokenBudgetState }),
-      durationMs: taskDurationMs,
-      activeDurationMs: taskTelemetry.activeDurationMs,
-      usage: taskTelemetry.usage,
-    } satisfies OrchestratorMcpDelegateTaskResult;
-    const response: OrchestratorMcpDelegateTaskResult =
-      endsTaskWait(result) || task.completionDelivery?.state === "disposed"
-        ? result
-        : { ...result, next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT };
-    return { task, result: response, summaryRunId: derivedResultRunId ?? null };
+    });
+    return { task, result: built.result, summaryRunId: built.summaryRunId };
   });
 
   const deliverDelegatedTask = Effect.fn("OrchestratorMcpService.deliverDelegatedTask")(function* (
@@ -3946,18 +4133,38 @@ const make = Effect.gen(function* () {
         ? (summary: string | null) => summary
         : compactTaskStatusSummary;
       return yield* deliverTask(scope, observation, "task-status-acknowledge", () =>
-        prepareTaskResult(
-          {
-            ...result,
-            summary: present(result.summary),
-            latestTerminalSummary:
-              result.latestTerminalSummary === result.summary
-                ? null
-                : present(result.latestTerminalSummary),
-          },
-          summaryRunId,
-          inlineCapBytes,
-        ),
+        includeFullTranscript && inlineCapBytes !== undefined
+          ? Effect.suspend(() => {
+              const capped = capFullTranscriptTaskStatusResult(
+                result,
+                summaryRunId,
+                inlineCapBytes,
+              );
+              if (capped === undefined) {
+                return failure(
+                  "orchestration_error",
+                  "Task metadata exceeds the inline response budget.",
+                );
+              }
+              return isDelegateTaskResult(capped)
+                ? Effect.succeed(capped)
+                : failure(
+                    "orchestration_error",
+                    "Unable to prepare a valid delegated task result.",
+                  );
+            })
+          : prepareTaskResult(
+              {
+                ...result,
+                summary: present(result.summary),
+                latestTerminalSummary:
+                  result.latestTerminalSummary === result.summary
+                    ? null
+                    : present(result.latestTerminalSummary),
+              },
+              summaryRunId,
+              inlineCapBytes,
+            ),
       );
     }),
     cancelTask: Effect.fn("OrchestratorMcpService.cancelTask")(function* (

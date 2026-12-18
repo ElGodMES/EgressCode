@@ -1,3 +1,10 @@
+import {
+  canRetrieveFullTaskReportViaTaskStatus,
+  CODEX_MESSAGE_REFERENCE_MIN_BYTES,
+  formatCodexTaskReportReference,
+  isCodexDriver,
+} from "./codexMessageReferences.ts";
+
 const MARKER = "[truncated; call task_status for the full result]";
 const OMITTED = "[summary omitted; call task_status for the full result]";
 const FOOTER = "Some summaries were shortened; call task_status with a taskId for the full result.";
@@ -30,10 +37,18 @@ export interface DelegatedCompletionBannerTask {
   evidence?: DelegatedCompletionBannerEvidence | undefined;
   threadLink: string;
   summary: string;
+  taskStatusRetrievable?: boolean | undefined;
+  taskStatusReceipt?: unknown;
+  taskStatusLatestTerminalSummary?: string | null | undefined;
+  taskStatusResult?: { readonly summary?: string | null } | undefined;
 }
 
 export interface DelegatedCompletionBannerOptions {
   inlineCapBytes?: number | undefined;
+  driver?: string | undefined;
+  codexReferenceMinBytes?: number | undefined;
+  codexTaskStatusSafeBytes?: number | undefined;
+  codexTaskStatusInlineCapBytes?: number | undefined;
 }
 
 const textEncoder = new TextEncoder();
@@ -271,8 +286,38 @@ export function formatDelegatedCompletionBanner(
   };
 
   let prefixes = tasks.map((task) => buildPrefix(task, "full"));
+  const normalizedBytes = normalized.map(utf8Bytes);
+  const codexMode = isCodexDriver(options?.driver);
+  const codexMinBytes = options?.codexReferenceMinBytes ?? CODEX_MESSAGE_REFERENCE_MIN_BYTES;
+  const codexReferences: Array<string | undefined> = tasks.map((task, i) => {
+    if (!codexMode || task.taskStatusRetrievable !== true) return undefined;
+    const summaryBytes = utf8Bytes(task.summary);
+    if (summaryBytes <= codexMinBytes) return undefined;
+    if (
+      !canRetrieveFullTaskReportViaTaskStatus({
+        driver: options?.driver,
+        taskId: task.taskId,
+        summary: task.summary,
+        inlineCapBytes: options?.codexTaskStatusInlineCapBytes,
+        safeBytes: options?.codexTaskStatusSafeBytes,
+        receipt: task.taskStatusReceipt,
+        latestTerminalSummary: task.taskStatusLatestTerminalSummary,
+        taskStatusResult: task.taskStatusResult,
+      })
+    ) {
+      return undefined;
+    }
+    const ref = formatCodexTaskReportReference({ taskId: task.taskId, summaryBytes });
+    const summary = normalized[i]!;
+    const firstLine = isReviewRole(task.role) ? getFirstLine(summary) : "";
+    const candidate =
+      firstLine.length > 0 && VERDICT_PREFIX.test(firstLine) ? `${firstLine}\n${ref}` : ref;
+    return utf8Bytes(candidate) < summaryBytes ? candidate : undefined;
+  });
 
-  const cappedSummaries = normalized.map((summary) => {
+  const cappedSummaries = normalized.map((summary, i) => {
+    const codexRef = codexReferences[i];
+    if (codexRef !== undefined) return codexRef;
     if (summary.length <= MAX_EXCERPT_CHARS) return summary;
     const content = sliceSafe(summary, MAX_CONTENT_CHARS);
     return `${content}\n${MARKER}`;
@@ -282,9 +327,9 @@ export function formatDelegatedCompletionBanner(
     return initialBanner;
   }
 
-  const normalizedBytes = normalized.map(utf8Bytes);
-
   const minExcerpts = tasks.map((task, i) => {
+    const codexRef = codexReferences[i];
+    if (codexRef !== undefined) return codexRef;
     const s = normalized[i]!;
     if (isReviewRole(task.role)) {
       const firstLine = getFirstLine(s);
@@ -328,6 +373,8 @@ export function formatDelegatedCompletionBanner(
     while (low <= high) {
       const mid = Math.floor((low + high) / 2);
       const ex = tasks.map((_, i) => {
+        const codexRef = codexReferences[i];
+        if (codexRef !== undefined) return codexRef;
         const summary = normalized[i]!;
         if (minExcerpts[i] === summary) return summary;
         const L = summary.length;

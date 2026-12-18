@@ -13,7 +13,6 @@ import {
   type ExecutionTelemetrySnapshot,
   latestProviderTurnForAttempt,
   normalizeAgentRoles,
-  withMessageSenderNote,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ContextHandoff,
@@ -74,6 +73,7 @@ import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import { MAX_LINEAGE_DEPTH, utf8ByteLength } from "@egresscode/shared/scratchpad";
 import { formatThreadLink } from "@egresscode/shared/threadLinks";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -122,20 +122,33 @@ import {
   HostEnvironmentProbe,
 } from "../environment/HostEnvironmentProbe.ts";
 import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
-import { acpCallerInlineCapBytes } from "../mcp/acpCallers.ts";
+import { acpCallerInlineCapBytes, callerInlineCapBytes } from "../mcp/acpCallers.ts";
+import * as McpToolAccess from "../mcp/McpToolAccess.ts";
 import { isLessonRole } from "../mcp/toolkits/lesson/tools.ts";
 import { resolveWorkspaceRunState, WorkspaceRunState } from "../mcp/WorkspaceRunState.ts";
 import {
+  buildLocalTaskStatusResult,
+  capFullTranscriptTaskStatusResult,
+  deriveLocalTaskProgress,
+  deriveLocalTaskStatusState,
+  isTerminalTaskStatus,
+} from "../mcp/OrchestratorTaskService.ts";
+import {
   findTeamDelegatedTaskContextByChildThread,
+  hasSavedReceiptPatch,
+  listTeamCompletionReceiptRecords,
   listTeamCompletionReceipts,
   queryScratchpadRelevant,
   readTeamChecklist,
   readTeamDelegatedTaskContext,
   readTeamScratchpad,
   recordAdaptiveStateToScratchpadStore,
+  requiresWorktreeReceiptPatch,
   resolveTeamThreadIdFromLookup,
+  type TeamDelegatedTaskContext,
   type TeamScratchpadScope,
   teamScratchpadScope,
+  verifyTeamCompletionReceiptPatch,
 } from "../teamScratchpadStore.ts";
 import { settleProjectedTeamDelegatedTask } from "../teamTaskLifecycle.ts";
 import {
@@ -160,6 +173,12 @@ import * as ExecutionTelemetryMonitor from "./ExecutionTelemetryMonitor.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
+import {
+  canRetrieveFullTaskReportViaTaskStatus,
+  CODEX_MESSAGE_REFERENCE_MIN_BYTES,
+  isCodexAgentMessageCandidate,
+  projectCodexAgentMessageText,
+} from "./codexMessageReferences.ts";
 import {
   type DelegatedCompletionBannerTask,
   formatDelegatedCompletionBanner,
@@ -463,6 +482,195 @@ function delegatedInstructionOptions(
 }
 
 export { isSlashCommandPrompt };
+
+type CodexTaskStatusChildControls = Parameters<
+  typeof buildLocalTaskStatusResult
+>[0]["childControls"];
+type CodexTaskStatusEnvironmentId = Parameters<
+  typeof buildLocalTaskStatusResult
+>[0]["environmentId"];
+export type StoredTeamCompletionReceiptRecord = Effect.Success<
+  ReturnType<typeof listTeamCompletionReceiptRecords>
+>[number];
+
+function isDelegatedCompletionReceiptValidForTask(input: {
+  readonly receipt: CompletionReceiptSummary | undefined;
+  readonly task: Pick<OrchestrationV2Subagent, "childThreadId" | "remoteChild">;
+  readonly taskContext: TeamDelegatedTaskContext | undefined;
+  readonly taskContextReadFailed: boolean;
+}): boolean {
+  const expectedChildThreadId =
+    input.task.childThreadId ?? input.task.remoteChild?.threadId ?? null;
+  const expectedChecklistItemId = input.taskContext?.checklistItemId?.trim() || undefined;
+  const receiptChecklistItemId = input.receipt?.checklistItemId?.trim() || undefined;
+  const receiptChildMismatch =
+    input.receipt !== undefined &&
+    (input.receipt.childThreadId !== expectedChildThreadId ||
+      (input.taskContext !== undefined &&
+        input.taskContext.childThreadId !== null &&
+        input.taskContext.childThreadId !== expectedChildThreadId));
+  const receiptChecklistMismatch =
+    input.receipt !== undefined &&
+    (input.taskContext !== undefined
+      ? receiptChecklistItemId !== expectedChecklistItemId
+      : receiptChecklistItemId !== undefined);
+  return (
+    input.receipt !== undefined &&
+    !input.taskContextReadFailed &&
+    !receiptChildMismatch &&
+    !receiptChecklistMismatch
+  );
+}
+
+/**
+ * Matches OrchestratorTaskService.finalizeTerminalTaskReceipt's persisted-record reuse gate so
+ * Codex references are emitted only when task_status cannot generate or mutate a receipt on read.
+ */
+function selectStableTaskStatusReceiptRecord(input: {
+  readonly task: Pick<OrchestrationV2Subagent, "id" | "childThreadId" | "remoteChild">;
+  readonly status: ReturnType<typeof deriveLocalTaskStatusState>["status"];
+  readonly terminalRunId: RunId | undefined;
+  readonly receiptRecords: ReadonlyArray<StoredTeamCompletionReceiptRecord> | undefined;
+  readonly taskContext: TeamDelegatedTaskContext | undefined;
+  readonly taskContextReadFailed: boolean;
+}): StoredTeamCompletionReceiptRecord | undefined {
+  if (input.receiptRecords === undefined || input.taskContextReadFailed) return undefined;
+  const releaseKey = `${input.task.id}:${input.terminalRunId ?? "none"}:${input.status}`;
+  const record = input.receiptRecords.find(
+    ({ receipt, terminalKey, sealed }) =>
+      receipt.taskId === input.task.id && (sealed === true || terminalKey === releaseKey),
+  );
+  if (record === undefined) return undefined;
+  if (!hasSavedReceiptPatch(record) && requiresWorktreeReceiptPatch(input.taskContext)) {
+    return undefined;
+  }
+  if (
+    !isDelegatedCompletionReceiptValidForTask({
+      receipt: record.receipt,
+      task: input.task,
+      taskContext: input.taskContext,
+      taskContextReadFailed: input.taskContextReadFailed,
+    })
+  ) {
+    return undefined;
+  }
+  return record;
+}
+
+export const evaluateCodexTaskStatusReference = Effect.fn(
+  "ProviderTurnStartService.evaluateCodexTaskStatusReference",
+)(function* (input: {
+  readonly driver: string;
+  readonly parentThreadId: ThreadId;
+  readonly environmentId: CodexTaskStatusEnvironmentId;
+  readonly task: OrchestrationV2Subagent;
+  readonly childControls: CodexTaskStatusChildControls;
+  readonly taskContext: TeamDelegatedTaskContext | undefined;
+  readonly taskContextReadFailed: boolean;
+  readonly receiptRecords: ReadonlyArray<StoredTeamCompletionReceiptRecord> | undefined;
+  readonly receiptRecordsReadFailed: boolean;
+  readonly verifyReceiptPatch: (
+    record: StoredTeamCompletionReceiptRecord,
+  ) => Effect.Effect<boolean>;
+  readonly resolveResultPending: (
+    childThreadId: ThreadId,
+    delegatedTaskId: NodeId | undefined,
+  ) => Effect.Effect<boolean | undefined>;
+  readonly inlineCapBytes: number;
+  readonly nowMs: number;
+}): Effect.fn.Return<{
+  readonly taskStatusRetrievable: boolean;
+  readonly taskStatusResult: DelegatedCompletionBannerTask["taskStatusResult"];
+  readonly stableReceipt: CompletionReceiptSummary | undefined;
+}> {
+  const unavailable = {
+    taskStatusRetrievable: false,
+    taskStatusResult: undefined,
+    stableReceipt: undefined,
+  } as const;
+  const summary = input.task.result ?? "";
+  if (
+    input.driver !== "codex" ||
+    input.receiptRecordsReadFailed ||
+    input.taskContextReadFailed ||
+    input.environmentId === null ||
+    input.task.remoteChild !== undefined ||
+    input.task.childThreadId === null ||
+    input.task.result === null ||
+    utf8ByteLength(summary) <= CODEX_MESSAGE_REFERENCE_MIN_BYTES
+  ) {
+    return unavailable;
+  }
+  const terminalRuns = input.childControls.runs.filter(
+    (run) =>
+      run.status !== "rolled_back" && ThreadManagementService.isTerminalRunStatus(run.status),
+  );
+  if (terminalRuns.length > 1) return unavailable;
+  const localProgress = deriveLocalTaskProgress(input.task, input.childControls);
+  const resultPending = localProgress.needsResultPending
+    ? yield* input.resolveResultPending(
+        input.task.childThreadId,
+        localProgress.childRun?.delegatedTaskId,
+      )
+    : false;
+  if (resultPending === undefined) return unavailable;
+  const localState = deriveLocalTaskStatusState({
+    parentThreadId: input.parentThreadId,
+    task: input.task,
+    childControls: input.childControls,
+    progress: localProgress,
+    resultPending,
+  });
+  if (
+    localState.terminalRun !== undefined &&
+    localState.terminalRun.id !== localState.derivedResultRunId
+  ) {
+    return unavailable;
+  }
+  if (!isTerminalTaskStatus(localState.status)) return unavailable;
+  const terminalRunId =
+    input.task.cancelledRunId ?? localState.terminalRun?.id ?? localProgress.childRun?.id;
+  const stableRecord = selectStableTaskStatusReceiptRecord({
+    task: input.task,
+    status: localState.status,
+    terminalRunId,
+    receiptRecords: input.receiptRecords,
+    taskContext: input.taskContext,
+    taskContextReadFailed: input.taskContextReadFailed,
+  });
+  if (stableRecord === undefined) return unavailable;
+  if (stableRecord.patchFile !== undefined) {
+    const patchVerified = yield* input.verifyReceiptPatch(stableRecord);
+    if (!patchVerified) return unavailable;
+  }
+  const stableReceipt = stableRecord.receipt;
+  const built = buildLocalTaskStatusResult({
+    environmentId: input.environmentId,
+    task: { ...input.task, childThreadId: input.task.childThreadId },
+    childControls: input.childControls,
+    state: localState,
+    alreadyDelivered: false,
+    derivedResult: input.task.result,
+    latestTerminalSummary: input.task.result,
+    taskContext: input.taskContext,
+    receipt: stableReceipt,
+    receiptError: undefined,
+    nowMs: input.nowMs,
+  });
+  const taskStatusResult = capFullTranscriptTaskStatusResult(
+    built.result,
+    built.summaryRunId,
+    input.inlineCapBytes,
+  );
+  const taskStatusRetrievable = canRetrieveFullTaskReportViaTaskStatus({
+    driver: input.driver,
+    taskId: input.task.id,
+    summary,
+    inlineCapBytes: input.inlineCapBytes,
+    taskStatusResult,
+  });
+  return { taskStatusRetrievable, taskStatusResult, stableReceipt };
+});
 
 export function adaptiveInstructionOptionsFromDecision(
   decision: AdaptiveExecutionDecision,
@@ -1252,15 +1460,22 @@ export const layer: Layer.Layer<
           if (match !== undefined) orderedTasks.push(match);
         }
         if (orderedTasks.length === 0) return input.fallbackText;
+        let receiptsReadFailed = false;
         const receipts =
           input.teamScope === undefined
             ? ([] as ReadonlyArray<CompletionReceiptSummary>)
             : yield* listTeamCompletionReceipts(input.teamScope).pipe(
                 Effect.catchCauseIf(
                   (cause) => !Cause.hasInterruptsOnly(cause),
-                  () => Effect.succeed([] as ReadonlyArray<CompletionReceiptSummary>),
+                  () => {
+                    receiptsReadFailed = true;
+                    return Effect.succeed([] as ReadonlyArray<CompletionReceiptSummary>);
+                  },
                 ),
               );
+        const taskStatusInlineCapBytes = callerInlineCapBytes({
+          providerInstanceId: ProviderInstanceId.make(input.driver),
+        });
         const environmentId = Option.isSome(layerServerEnvironmentIdentity)
           ? yield* layerServerEnvironmentIdentity.value.getEnvironmentId.pipe(
               Effect.catchCauseIf(
@@ -1270,6 +1485,42 @@ export const layer: Layer.Layer<
             )
           : null;
         const bannerTasks: Array<DelegatedCompletionBannerTask> = [];
+        let strictReceiptRecordsLoaded = false;
+        let strictReceiptRecordsReadFailed = false;
+        let strictReceiptRecords: ReadonlyArray<StoredTeamCompletionReceiptRecord> | undefined;
+        const loadStrictReceiptRecords = Effect.fn(
+          "ProviderTurnStartService.loadStrictReceiptRecords",
+        )(function* () {
+          if (strictReceiptRecordsLoaded) {
+            return {
+              receiptRecords: strictReceiptRecords,
+              receiptRecordsReadFailed: strictReceiptRecordsReadFailed,
+            };
+          }
+          strictReceiptRecordsLoaded = true;
+          if (input.teamScope === undefined) {
+            return { receiptRecords: undefined, receiptRecordsReadFailed: false };
+          }
+          yield* listTeamCompletionReceiptRecords(input.teamScope, { strict: true }).pipe(
+            Effect.tap((records) =>
+              Effect.sync(() => {
+                strictReceiptRecords = records;
+              }),
+            ),
+            Effect.catchCauseIf(
+              (cause) => !Cause.hasInterruptsOnly(cause),
+              () =>
+                Effect.sync(() => {
+                  strictReceiptRecordsReadFailed = true;
+                }),
+            ),
+            Effect.asVoid,
+          );
+          return {
+            receiptRecords: strictReceiptRecords,
+            receiptRecordsReadFailed: strictReceiptRecordsReadFailed,
+          };
+        });
         for (const task of orderedTasks) {
           let taskContextReadFailed = false;
           const taskContext =
@@ -1285,25 +1536,13 @@ export const layer: Layer.Layer<
                   ),
                 );
           const receipt = receipts.find((candidate) => candidate.taskId === task.id);
-          const expectedChildThreadId = task.childThreadId ?? task.remoteChild?.threadId ?? null;
           const expectedChecklistItemId = taskContext?.checklistItemId?.trim() || undefined;
-          const receiptChecklistItemId = receipt?.checklistItemId?.trim() || undefined;
-          const receiptChildMismatch =
-            receipt !== undefined &&
-            (receipt.childThreadId !== expectedChildThreadId ||
-              (taskContext !== undefined &&
-                taskContext.childThreadId !== null &&
-                taskContext.childThreadId !== expectedChildThreadId));
-          const receiptChecklistMismatch =
-            receipt !== undefined &&
-            (taskContext !== undefined
-              ? receiptChecklistItemId !== expectedChecklistItemId
-              : receiptChecklistItemId !== undefined);
-          const receiptValid =
-            receipt !== undefined &&
-            !taskContextReadFailed &&
-            !receiptChildMismatch &&
-            !receiptChecklistMismatch;
+          const receiptValid = isDelegatedCompletionReceiptValidForTask({
+            receipt,
+            task,
+            taskContext,
+            taskContextReadFailed,
+          });
           const title = task.title?.trim() || task.remoteChild?.title?.trim() || task.id;
           const threadLink =
             task.remoteChild !== undefined
@@ -1317,13 +1556,92 @@ export const layer: Layer.Layer<
               : task.childThreadId !== null
                 ? formatThreadLink({ environmentId, threadId: task.childThreadId }, title)
                 : "none";
+          const summary = task.result ?? "";
+          let taskStatusRetrievable = false;
+          let taskStatusResult: DelegatedCompletionBannerTask["taskStatusResult"];
+          let stableReceipt: CompletionReceiptSummary | undefined;
+          if (
+            input.driver === "codex" &&
+            !receiptsReadFailed &&
+            !taskContextReadFailed &&
+            input.teamScope !== undefined &&
+            environmentId !== null &&
+            task.remoteChild === undefined &&
+            task.childThreadId !== null &&
+            task.result !== null &&
+            utf8ByteLength(summary) > CODEX_MESSAGE_REFERENCE_MIN_BYTES
+          ) {
+            const teamScope = input.teamScope;
+            const childThreadId = task.childThreadId;
+            const canCallTaskStatus = yield* McpToolAccess.canDelegatedCallerReadReference({
+              callerThreadId: input.threadId,
+              threads: projectionStore,
+              target: { tool: "task_status", taskId: task.id },
+            });
+            if (canCallTaskStatus) {
+              const childControls = yield* projectionStore
+                .getThreadRecords(
+                  childThreadId,
+                  [
+                    "runs",
+                    "messages",
+                    "contextTransfers",
+                    "subagents",
+                    "providerThreads",
+                    "providerTurns",
+                    "runtimeRequests",
+                    "nodes",
+                  ],
+                  {
+                    messageRoles: ["user"],
+                    omitSettledLeafNodes: true,
+                    omitSettledSubagents: true,
+                  },
+                )
+                .pipe(Effect.option);
+              if (Option.isSome(childControls)) {
+                const loadedReceipts = yield* loadStrictReceiptRecords();
+                const nowMs = yield* Clock.currentTimeMillis;
+                const evaluated = yield* evaluateCodexTaskStatusReference({
+                  driver: input.driver,
+                  parentThreadId: input.threadId,
+                  environmentId,
+                  task,
+                  childControls: childControls.value,
+                  taskContext,
+                  taskContextReadFailed,
+                  receiptRecords: loadedReceipts.receiptRecords,
+                  receiptRecordsReadFailed: loadedReceipts.receiptRecordsReadFailed,
+                  verifyReceiptPatch: (record) =>
+                    verifyTeamCompletionReceiptPatch(teamScope, record).pipe(
+                      Effect.provideService(Path.Path, path),
+                      Effect.as(true),
+                      Effect.catchCause((cause) =>
+                        Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(false),
+                      ),
+                    ),
+                  resolveResultPending: (targetChildThreadId, delegatedTaskId) =>
+                    Option.isNone(layerThreadManagement)
+                      ? Effect.undefined
+                      : layerThreadManagement.value
+                          .delegatedTaskResultPending(targetChildThreadId, delegatedTaskId)
+                          .pipe(Effect.option, Effect.map(Option.getOrUndefined)),
+                  inlineCapBytes: taskStatusInlineCapBytes,
+                  nowMs,
+                });
+                taskStatusRetrievable = evaluated.taskStatusRetrievable;
+                taskStatusResult = evaluated.taskStatusResult;
+                stableReceipt = evaluated.stableReceipt;
+              }
+            }
+          }
           bannerTasks.push({
             title,
             taskId: task.id,
             role: taskContext?.ownerRole,
             checklistItemId: expectedChecklistItemId,
             status: task.status,
-            receipt: receiptValid ? receipt.status : undefined,
+            receipt: receiptValid && receipt !== undefined ? receipt.status : undefined,
             evidence:
               receipt === undefined
                 ? { receiptStatus: "none" }
@@ -1339,13 +1657,20 @@ export const layer: Layer.Layer<
                       })),
                     },
             threadLink,
-            summary: task.result ?? "",
+            summary,
+            taskStatusRetrievable,
+            taskStatusReceipt: stableReceipt ?? (receiptValid ? receipt : undefined),
+            taskStatusResult,
           });
         }
         const inlineCapBytes = acpCallerInlineCapBytes({
           providerInstanceId: ProviderInstanceId.make(input.driver),
         });
-        return formatDelegatedCompletionBanner(bannerTasks, { inlineCapBytes });
+        return formatDelegatedCompletionBanner(bannerTasks, {
+          inlineCapBytes,
+          driver: input.driver,
+          codexTaskStatusInlineCapBytes: taskStatusInlineCapBytes,
+        });
       }).pipe(
         Effect.catchCauseIf(
           (cause) => !Cause.hasInterruptsOnly(cause),
@@ -4550,13 +4875,52 @@ export const layer: Layer.Layer<
         authorizedTeamSlot,
         acceptedSteerRosterPrefix,
       });
-      const baseUserText = withMessageSenderNote(
-        providerMessage,
-        projectComposerContextForProvider({
-          text: outboundProviderMessageText,
-          records: providerMessage.context?.records ?? [],
-        }),
+      const projectedComposerText = projectComposerContextForProvider({
+        text: outboundProviderMessageText,
+        records: providerMessage.context?.records ?? [],
+      });
+      const startDriver = session.driver ?? providerThread.driver;
+      const hasStartComposerContext = (providerMessage.context?.records?.length ?? 0) > 0;
+      const expectedUserItemId = idAllocator.derive.userTurnItem({
+        messageId: providerMessage.id,
+      });
+      const persistedUserItem = projection.turnItems.find(
+        (candidate) =>
+          candidate.type === "user_message" &&
+          candidate.id === expectedUserItemId &&
+          candidate.threadId === input.threadId &&
+          candidate.messageId === providerMessage.id,
       );
+      const startMessageCanProject =
+        persistedUserItem?.type === "user_message" &&
+        outboundProviderMessageText === providerMessage.text &&
+        projectedComposerText === providerMessage.text &&
+        persistedUserItem.text === projectedComposerText &&
+        isCodexAgentMessageCandidate({
+          driver: startDriver,
+          message: providerMessage,
+          text: projectedComposerText,
+          hasComposerContext: hasStartComposerContext,
+        });
+      const canReadStartMessage = startMessageCanProject
+        ? yield* McpToolAccess.canDelegatedCallerReadReference({
+            callerThreadId: input.threadId,
+            threads: projectionStore,
+            caller: projection.thread,
+            target: { tool: "ec_thread_read", threadId: input.threadId },
+          })
+        : false;
+      const baseUserText = projectCodexAgentMessageText({
+        driver: startDriver,
+        message: providerMessage,
+        text: projectedComposerText,
+        threadId: input.threadId,
+        itemId: persistedUserItem?.id,
+        persistedText:
+          persistedUserItem?.type === "user_message" ? persistedUserItem.text : undefined,
+        hasComposerContext: hasStartComposerContext,
+        retrievable: canReadStartMessage,
+      }).text;
       const userText =
         delegatedCompletion === undefined || delegatedCompletionSubagents.length === 0
           ? baseUserText
@@ -6020,6 +6384,7 @@ export const layer: Layer.Layer<
           const excludedResumeIds: Array<OrchestrationV2TurnItem["id"]> = [];
           const excludedStoppedIds: Array<OrchestrationV2TurnItem["id"]> = [];
           const nextMessages: Array<(typeof originalHistory.messages)[number]> = [];
+          let cachedCanReadSelfMessage: boolean | undefined;
           for (const entry of originalHistory.messages) {
             if (entry.role !== "user" || entry.kind !== "user_message") {
               if (stoppedUnsent.isStoppedUnsentHandoffEntry(entry)) {
@@ -6072,7 +6437,36 @@ export const layer: Layer.Layer<
               nextMessages.push(entry);
               continue;
             }
-            const sanitizedText = withMessageSenderNote(resolvedItem, stored.teamRequestText);
+            const restartDriver = session.driver ?? providerThread.driver;
+            const hasRestartComposerContext = (stored.context?.records?.length ?? 0) > 0;
+            const restartMessageCanProject =
+              entry.threadId === projection.thread.id &&
+              resolvedItem.threadId === projection.thread.id &&
+              resolvedItem.text === stored.teamRequestText &&
+              isCodexAgentMessageCandidate({
+                driver: restartDriver,
+                message: resolvedItem,
+                text: stored.teamRequestText,
+                hasComposerContext: hasRestartComposerContext,
+              });
+            if (restartMessageCanProject && cachedCanReadSelfMessage === undefined) {
+              cachedCanReadSelfMessage = yield* McpToolAccess.canDelegatedCallerReadReference({
+                callerThreadId: projection.thread.id,
+                threads: projectionStore,
+                caller: projection.thread,
+                target: { tool: "ec_thread_read", threadId: projection.thread.id },
+              });
+            }
+            const sanitizedText = projectCodexAgentMessageText({
+              driver: restartDriver,
+              message: resolvedItem,
+              text: stored.teamRequestText,
+              threadId: entry.threadId,
+              itemId: entry.itemId,
+              persistedText: resolvedItem.text,
+              hasComposerContext: hasRestartComposerContext,
+              retrievable: restartMessageCanProject && cachedCanReadSelfMessage === true,
+            }).text;
             if (sanitizedText !== entry.text) {
               changed = true;
               nextMessages.push({ ...entry, text: sanitizedText });

@@ -51,7 +51,7 @@ import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.t
 import * as TerminalManager from "./Manager.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import { makePrepareTerminalLaunch } from "../workspace/restoreMissingWorktree.ts";
-import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
+import { withWorkspaceLease, withWorktreeRemovalReservation } from "../workspace/workspaceLease.ts";
 import { terminalOutputStream } from "./OutputProtocol.ts";
 import * as PtyAdapter from "@egresscode/shared/PtyAdapter";
 import packageJson from "../../package.json" with { type: "json" };
@@ -3655,5 +3655,151 @@ it.layer(
       expect(process.killSignals).toEqual([]);
       expect(missingEvents).toEqual([]);
     }),
+  );
+
+  it.effect(
+    "reserves inherited worktreePath when restarting an exited terminal with omitted worktreePath and disjoint cwd",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "eccode-terminal-inherit-" });
+        const worktreeDir = path.join(root, "wt-a");
+        const disjointDir = path.join(root, "disjoint");
+        yield* fs.makeDirectory(worktreeDir, { recursive: true });
+        yield* fs.makeDirectory(disjointDir, { recursive: true });
+
+        const watchWorktreeRealPath = yield* Deferred.make<Deferred.Deferred<void>>();
+        const watchDisjointStat = yield* Deferred.make<Deferred.Deferred<void>>();
+        let watchArmed = false;
+        const observedFs = FileSystem.makeNoop({
+          ...fs,
+          realPath: (target) =>
+            fs
+              .realPath(target)
+              .pipe(
+                Effect.ensuring(
+                  Effect.suspend(() =>
+                    watchArmed && path.resolve(target) === path.resolve(worktreeDir)
+                      ? Deferred.await(watchWorktreeRealPath).pipe(
+                          Effect.flatMap((done) => Deferred.succeed(done, undefined)),
+                        )
+                      : Effect.void,
+                  ),
+                ),
+              ),
+          stat: (target) =>
+            Effect.suspend(() =>
+              watchArmed && path.resolve(target) === path.resolve(disjointDir)
+                ? Deferred.await(watchDisjointStat).pipe(
+                    Effect.flatMap((done) => Deferred.succeed(done, undefined)),
+                  )
+                : Effect.void,
+            ).pipe(Effect.andThen(fs.stat(target))),
+        });
+
+        const { manager, ptyAdapter } = yield* createManager().pipe(
+          Effect.provideService(FileSystem.FileSystem, observedFs),
+        );
+
+        yield* manager.open(openInput({ cwd: worktreeDir, worktreePath: worktreeDir }));
+        const process = ptyAdapter.processes[0]!;
+        const exited = yield* Deferred.make<void>();
+        const unsubscribeExit = yield* manager.subscribe((event) =>
+          event.type === "exited"
+            ? Deferred.succeed(exited, undefined).pipe(Effect.asVoid)
+            : Effect.void,
+        );
+        process.emitExit({ exitCode: 0, signal: 0 });
+        yield* Deferred.await(exited);
+        unsubscribeExit();
+
+        const removalEntered = yield* Deferred.make<void>();
+        const releaseRemoval = yield* Deferred.make<void>();
+        const removal = yield* withWorktreeRemovalReservation(
+          fs,
+          path,
+          worktreeDir,
+          Effect.gen(function* () {
+            yield* Deferred.succeed(removalEntered, undefined);
+            yield* Deferred.await(releaseRemoval);
+          }),
+        ).pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.await(removalEntered);
+
+        const openCanonicalizedWorktree = yield* Deferred.make<void>();
+        const openStattedDisjoint = yield* Deferred.make<void>();
+        yield* Deferred.succeed(watchWorktreeRealPath, openCanonicalizedWorktree);
+        yield* Deferred.succeed(watchDisjointStat, openStattedDisjoint);
+        watchArmed = true;
+
+        const restart = yield* manager
+          .open({
+            threadId: "thread-1",
+            terminalId: DEFAULT_TERMINAL_ID,
+            cwd: disjointDir,
+            cols: 100,
+            rows: 24,
+          })
+          .pipe(Effect.forkChild({ startImmediately: true }));
+
+        yield* Effect.raceFirst(
+          Deferred.await(openStattedDisjoint),
+          Deferred.await(openCanonicalizedWorktree),
+        );
+        yield* Effect.yieldNow;
+        expect(yield* Deferred.isDone(openStattedDisjoint)).toBe(false);
+        expect(yield* Deferred.isDone(openCanonicalizedWorktree)).toBe(true);
+        expect(ptyAdapter.spawnInputs).toHaveLength(1);
+
+        yield* Deferred.succeed(releaseRemoval, undefined);
+        yield* Fiber.join(removal);
+        const restarted = yield* Fiber.join(restart);
+
+        expect(ptyAdapter.spawnInputs).toHaveLength(2);
+        expect(restarted.cwd).toBe(disjointDir);
+        expect(restarted.worktreePath).toBe(worktreeDir);
+      }),
+  );
+
+  it.effect(
+    "fails closed before launch when realPath fails with a non-missing error on worktreePath",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "eccode-terminal-realpath-" });
+        const cwdDir = path.join(root, "cwd");
+        const aliasDir = path.join(root, "alias-wt");
+        yield* fs.makeDirectory(cwdDir, { recursive: true });
+        yield* fs.makeDirectory(aliasDir, { recursive: true });
+
+        const failingFs = FileSystem.makeNoop({
+          ...fs,
+          realPath: (target) =>
+            path.resolve(target) === path.resolve(aliasDir)
+              ? Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "realPath",
+                    pathOrDescriptor: target,
+                    description: "EACCES",
+                  }),
+                )
+              : fs.realPath(target),
+        });
+
+        const { manager, ptyAdapter } = yield* createManager().pipe(
+          Effect.provideService(FileSystem.FileSystem, failingFs),
+        );
+
+        const error = yield* manager
+          .open(openInput({ cwd: cwdDir, worktreePath: aliasDir }))
+          .pipe(Effect.flip);
+
+        expect(error._tag).toBe("TerminalCwdStatError");
+        expect(ptyAdapter.spawnInputs).toHaveLength(0);
+      }),
   );
 });

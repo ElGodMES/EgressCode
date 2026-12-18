@@ -35,7 +35,12 @@ import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import type * as McpInvocationContext from "./McpInvocationContext.ts";
+import * as McpToolAccess from "./McpToolAccess.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
+import {
+  CODEX_TASK_STATUS_INLINE_CAP_BYTES,
+  canRetrieveFullTaskReportViaTaskStatus,
+} from "../orchestration-v2/codexMessageReferences.ts";
 import { liveThreadShell } from "./McpToolAccess.testkit.ts";
 
 const layerOrchestratorService = OrchestratorMcpService.layer.pipe(
@@ -1290,5 +1295,179 @@ it("requestSecret cancels its card when a steering restart supersedes the reques
     const records = dispatched.filter((command) => command.type === "secret_request.record");
     expect(records.map((command) => command.secretStatus)).toEqual(["pending", "cancelled"]);
     expect(records.every((command) => command.nodeId === originalRoot)).toBe(true);
+  }).pipe(Effect.provide(layer), Effect.runPromise);
+});
+
+it("verifies service-level Codex reference retrieval, Inspector denial, and escaped task_status truncation", async () => {
+  const inspectorThreadId = ThreadId.make("thread-mcp-codex-inspector");
+  const itemId = TurnItemId.make("turn-item-mcp-codex-msg");
+  const longMessage = `Exact handoff body.\n${"m".repeat(1_400)}`;
+  const parentShell = { ...liveThreadShell(parentThreadId), projectId };
+  const inspectorShell = {
+    ...liveThreadShell(inspectorThreadId),
+    projectId,
+    lineage: {
+      rootThreadId: parentThreadId,
+      parentThreadId,
+      relationshipToParent: "subagent" as const,
+    },
+  };
+  const threads: Pick<
+    ThreadManagementService.ThreadManagementService["Service"],
+    "getThreadRecords"
+  > = {
+    getThreadRecords: (requestedThreadId) => {
+      if (requestedThreadId === inspectorThreadId) {
+        return Effect.succeed({
+          thread: inspectorShell,
+          subagents: [],
+        } as unknown as OrchestrationV2ThreadProjection);
+      }
+      return Effect.succeed({
+        thread: parentShell,
+        subagents: [
+          {
+            id: taskId,
+            threadId: parentThreadId,
+            childThreadId: inspectorThreadId,
+            assignedRole: "inspector",
+            origin: "app_owned",
+            prompt: "Inspect files.",
+            title: "Inspector",
+          },
+        ],
+      } as unknown as OrchestrationV2ThreadProjection);
+    },
+  };
+  const layer = layerOrchestratorService.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadRecords: threads.getThreadRecords,
+          getThreadShell: (id) =>
+            Effect.succeed(id === inspectorThreadId ? inspectorShell : parentShell),
+          getProjectThreadRecords: () =>
+            Effect.succeed({
+              thread: parentShell,
+              runs: [],
+              runtimeRequests: [],
+              providerTurns: [],
+              contextTransfers: [],
+            } as unknown as OrchestrationV2ThreadProjection),
+          getRunCount: () => Effect.succeed(0),
+          getTimelinePage: () =>
+            Effect.succeed({
+              totalItems: 1,
+              hasMore: false,
+              hasEarlier: false,
+              items: [
+                {
+                  position: 0,
+                  visibility: "local",
+                  sourceThreadId: parentThreadId,
+                  sourceItemId: itemId,
+                  item: {
+                    id: itemId,
+                    threadId: parentThreadId,
+                    runId: activeRunId,
+                    messageId: "message-codex-ref",
+                    type: "user_message",
+                    status: "completed",
+                    title: null,
+                    text: longMessage,
+                    updatedAt: now,
+                  },
+                },
+              ],
+            } as never),
+        } satisfies Partial<ThreadManagementService.ThreadManagementService["Service"]>),
+        ServerSettings.layerTest(),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([]),
+        } satisfies Partial<ProviderRegistry.ProviderRegistry["Service"]>),
+        Layer.mock(ProjectService.ProjectService)({}),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+        NodeCrypto.layer,
+      ),
+    ),
+  );
+
+  await Effect.gen(function* () {
+    const allowedRead = yield* McpToolAccess.canDelegatedCallerReadReference({
+      callerThreadId: parentThreadId,
+      threads,
+      target: { tool: "ec_thread_read", threadId: parentThreadId },
+    });
+    const allowedTaskStatus = yield* McpToolAccess.canDelegatedCallerReadReference({
+      callerThreadId: parentThreadId,
+      threads,
+      target: { tool: "task_status", taskId },
+    });
+    const inspectorRead = yield* McpToolAccess.canDelegatedCallerReadReference({
+      callerThreadId: inspectorThreadId,
+      threads,
+      target: { tool: "ec_thread_read", threadId: inspectorThreadId },
+    });
+    const inspectorTaskStatus = yield* McpToolAccess.canDelegatedCallerReadReference({
+      callerThreadId: inspectorThreadId,
+      threads,
+      target: { tool: "task_status", taskId },
+    });
+
+    expect(allowedRead).toBe(true);
+    expect(allowedTaskStatus).toBe(true);
+    expect(inspectorRead).toBe(false);
+    expect(inspectorTaskStatus).toBe(false);
+
+    const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+    const read = yield* service.readThread(makeScope(), {
+      threadId: parentThreadId,
+      itemId,
+      maxCharsPerItem: 20_000,
+    });
+    expect(read.items[0]?.text).toBe(longMessage);
+    expect(read.items[0]?.textTruncated).toBe(false);
+
+    const escaped = "\\".repeat(9_000);
+    const capped = OrchestratorMcpService.capTaskStatusForInline(
+      {
+        taskId,
+        childThreadId,
+        childRunId,
+        childNodeId: taskId,
+        status: "completed",
+        workState: "result_available",
+        hasPendingChildRuns: false,
+        providerInstanceId: parentInstanceId,
+        model: "gpt-5.4",
+        executedModel: "gpt-5.4",
+        options: [],
+        summary: escaped,
+        resultContextTransferId: null,
+        latestTerminalRunId: childRunId,
+        latestTerminalStatus: "completed",
+        latestTerminalSummary: null,
+        latestTerminalResultContextTransferId: null,
+        hasPendingQuestion: false,
+        pendingApproval: null,
+        waitTimedOut: false,
+        durationMs: 100,
+        activeDurationMs: 100,
+        usage: null,
+      },
+      CODEX_TASK_STATUS_INLINE_CAP_BYTES,
+    )!;
+    expect(capped.summary).not.toBe(escaped);
+    expect(
+      canRetrieveFullTaskReportViaTaskStatus({
+        driver: "codex",
+        taskId,
+        summary: escaped,
+        taskStatusResult: capped,
+      }),
+    ).toBe(false);
   }).pipe(Effect.provide(layer), Effect.runPromise);
 });

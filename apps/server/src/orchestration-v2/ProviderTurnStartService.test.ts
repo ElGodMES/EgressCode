@@ -135,6 +135,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnStart from "./ProviderTurnStartService.ts";
+import { formatDelegatedCompletionBanner } from "./delegatedCompletionBanner.ts";
 import * as RunExecutionService from "./RunExecutionService.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
@@ -8726,6 +8727,401 @@ effectIt.effect(
       expect(ctxErrSent).not.toContain("Verification: passed:");
       expect(ctxErrHarness.projection().messages[0]?.text).toBe(storedWakeText);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "Codex completion banner falls back when real serialized task_status metadata overflows 16384 bytes and references eligible short metadata",
+  () =>
+    Effect.gen(function* () {
+      const parentThreadId = ThreadId.make("thread-codex-meta-parent");
+      const envId = EnvironmentId.make("env-codex-meta");
+      const overflowTaskId = NodeId.make("task:codex-meta-overflow");
+      const overflowChildId = ThreadId.make("thread-codex-meta-overflow");
+      const eligibleTaskId = NodeId.make("task:codex-meta-eligible");
+      const eligibleChildId = ThreadId.make("thread-codex-meta-eligible");
+      const summary = "a".repeat(12_000);
+      const longModel = "m".repeat(5_000);
+      const shortModel = "gpt-5.4";
+      const nowMs = 1_700_000_005_000;
+      const inlineCapBytes = 16_384;
+
+      const makeTask = (
+        id: NodeId,
+        childThreadId: ThreadId,
+        title: string,
+        model: string,
+      ): OrchestrationV2ThreadProjection["subagents"][number] =>
+        ({
+          id,
+          threadId: parentThreadId,
+          childThreadId,
+          origin: "app_owned",
+          title,
+          status: "completed",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          model,
+          result: summary,
+        }) as unknown as OrchestrationV2ThreadProjection["subagents"][number];
+
+      const makeChildControls = (
+        taskId: NodeId,
+        childThreadId: ThreadId,
+        title: string,
+        model: string,
+      ): Parameters<
+        typeof ProviderTurnStart.evaluateCodexTaskStatusReference
+      >[0]["childControls"] => {
+        const runId = RunId.make(`run-${childThreadId}`);
+        return {
+          thread: {
+            id: childThreadId,
+            title,
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("codex"),
+              model,
+            },
+            delegatedFrom: { parentThreadId, nodeId: taskId },
+          },
+          runs: [
+            {
+              id: runId,
+              threadId: childThreadId,
+              ordinal: 1,
+              status: "completed",
+              requestedAt: DateTime.makeUnsafe(1_700_000_000_000),
+              startedAt: DateTime.makeUnsafe(1_700_000_001_000),
+              completedAt: DateTime.makeUnsafe(1_700_000_002_000),
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("codex"),
+                model,
+              },
+              delegatedTaskId: taskId,
+            },
+          ],
+          messages: [],
+          contextTransfers: [],
+          subagents: [],
+          providerThreads: [],
+          providerTurns: [],
+          runtimeRequests: [],
+          nodes: [],
+        } as unknown as Parameters<
+          typeof ProviderTurnStart.evaluateCodexTaskStatusReference
+        >[0]["childControls"];
+      };
+
+      const makeReceiptRecord = (
+        id: string,
+        taskId: NodeId,
+        childThreadId: ThreadId,
+        extra: {
+          readonly terminalKey?: string;
+          readonly sealed?: boolean;
+          readonly patch?: string;
+          readonly patchFile?: string;
+          readonly patchSha256?: string;
+          readonly files?: ReadonlyArray<string>;
+        } = {},
+      ): ProviderTurnStart.StoredTeamCompletionReceiptRecord => ({
+        ...(extra.terminalKey === undefined ? {} : { terminalKey: extra.terminalKey }),
+        ...(extra.sealed === undefined ? {} : { sealed: extra.sealed }),
+        ...(extra.patch === undefined ? {} : { patch: extra.patch }),
+        ...(extra.patchFile === undefined ? {} : { patchFile: extra.patchFile }),
+        ...(extra.patchSha256 === undefined ? {} : { patchSha256: extra.patchSha256 }),
+        receipt: {
+          id: TrimmedNonEmptyString.make(id),
+          taskId,
+          childThreadId,
+          baseSha: null,
+          headSha: null,
+          root: TrimmedNonEmptyString.make("/tmp/ec-codex-meta"),
+          files: [...(extra.files ?? [])],
+          additions: 0,
+          deletions: 0,
+          status: "passed",
+          checks: [{ source: "test", exitCode: 0, errorCount: 0, warningCount: 0 }],
+          completedAt: "2026-12-18T01:00:00.000Z",
+        },
+      });
+
+      const evaluate = (input: {
+        readonly task: OrchestrationV2ThreadProjection["subagents"][number];
+        readonly childControls: Parameters<
+          typeof ProviderTurnStart.evaluateCodexTaskStatusReference
+        >[0]["childControls"];
+        readonly receiptRecords:
+          | ReadonlyArray<ProviderTurnStart.StoredTeamCompletionReceiptRecord>
+          | undefined;
+        readonly receiptRecordsReadFailed?: boolean;
+        readonly taskContext?: Parameters<
+          typeof ProviderTurnStart.evaluateCodexTaskStatusReference
+        >[0]["taskContext"];
+        readonly verifyReceiptPatch?: Parameters<
+          typeof ProviderTurnStart.evaluateCodexTaskStatusReference
+        >[0]["verifyReceiptPatch"];
+      }) =>
+        ProviderTurnStart.evaluateCodexTaskStatusReference({
+          driver: "codex",
+          parentThreadId,
+          environmentId: envId,
+          task: input.task,
+          childControls: input.childControls,
+          taskContext: input.taskContext,
+          taskContextReadFailed: false,
+          receiptRecords: input.receiptRecords,
+          receiptRecordsReadFailed: input.receiptRecordsReadFailed ?? false,
+          verifyReceiptPatch: input.verifyReceiptPatch ?? (() => Effect.succeed(true)),
+          resolveResultPending: () => Effect.succeed(false),
+          inlineCapBytes,
+          nowMs,
+        });
+
+      const overflowTask = makeTask(
+        overflowTaskId,
+        overflowChildId,
+        "Overflow metadata task",
+        longModel,
+      );
+      const overflowChild = makeChildControls(
+        overflowTaskId,
+        overflowChildId,
+        "Overflow metadata task",
+        longModel,
+      );
+      const eligibleTask = makeTask(
+        eligibleTaskId,
+        eligibleChildId,
+        "Eligible short metadata task",
+        shortModel,
+      );
+      const eligibleChild = makeChildControls(
+        eligibleTaskId,
+        eligibleChildId,
+        "Eligible short metadata task",
+        shortModel,
+      );
+      const overflowKey = `${overflowTaskId}:run-${overflowChildId}:completed`;
+      const eligibleKey = `${eligibleTaskId}:run-${eligibleChildId}:completed`;
+      const overflowReceipt = makeReceiptRecord("rcpt_overflow", overflowTaskId, overflowChildId, {
+        terminalKey: overflowKey,
+      });
+      const eligibleReceipt = makeReceiptRecord("rcpt_eligible", eligibleTaskId, eligibleChildId, {
+        terminalKey: eligibleKey,
+      });
+
+      const overflowEval = yield* evaluate({
+        task: overflowTask,
+        childControls: overflowChild,
+        receiptRecords: [overflowReceipt],
+      });
+      expect(overflowEval.taskStatusRetrievable).toBe(false);
+
+      const eligibleEval = yield* evaluate({
+        task: eligibleTask,
+        childControls: eligibleChild,
+        receiptRecords: [eligibleReceipt],
+      });
+      expect(eligibleEval.taskStatusRetrievable).toBe(true);
+
+      // Missing, unstable (no terminalKey/sealed), mismatched, or unreadable receipts must fall back.
+      const missingEval = yield* evaluate({
+        task: eligibleTask,
+        childControls: eligibleChild,
+        receiptRecords: [],
+      });
+      expect(missingEval.taskStatusRetrievable).toBe(false);
+
+      const unfinalizedEval = yield* evaluate({
+        task: eligibleTask,
+        childControls: eligibleChild,
+        receiptRecords: [makeReceiptRecord("rcpt_unfinalized", eligibleTaskId, eligibleChildId)],
+      });
+      expect(unfinalizedEval.taskStatusRetrievable).toBe(false);
+
+      const wrongKeyEval = yield* evaluate({
+        task: eligibleTask,
+        childControls: eligibleChild,
+        receiptRecords: [
+          makeReceiptRecord("rcpt_wrong_key", eligibleTaskId, eligibleChildId, {
+            terminalKey: `${eligibleTaskId}:other-run:completed`,
+          }),
+        ],
+      });
+      expect(wrongKeyEval.taskStatusRetrievable).toBe(false);
+
+      const readFailedEval = yield* evaluate({
+        task: eligibleTask,
+        childControls: eligibleChild,
+        receiptRecords: [eligibleReceipt],
+        receiptRecordsReadFailed: true,
+      });
+      expect(readFailedEval.taskStatusRetrievable).toBe(false);
+
+      const badPatchEval = yield* evaluate({
+        task: eligibleTask,
+        childControls: eligibleChild,
+        receiptRecords: [
+          makeReceiptRecord("rcpt_bad_patch", eligibleTaskId, eligibleChildId, {
+            terminalKey: eligibleKey,
+            sealed: true,
+            patchFile: `receipt-patch-${"a".repeat(64)}.patch`,
+            patchSha256: "b".repeat(64),
+          }),
+        ],
+        verifyReceiptPatch: () => Effect.succeed(false),
+      });
+      expect(badPatchEval.taskStatusRetrievable).toBe(false);
+
+      const missingWorktreePatchEval = yield* evaluate({
+        task: eligibleTask,
+        childControls: eligibleChild,
+        receiptRecords: [eligibleReceipt],
+        taskContext: {
+          taskId: eligibleTaskId,
+          childThreadId: eligibleChildId,
+          baseSha: null,
+          receiptGitBaseline: {
+            state: "captured",
+            headSha: "0".repeat(40),
+            statusPorcelain: "",
+          },
+        } as unknown as Parameters<
+          typeof ProviderTurnStart.evaluateCodexTaskStatusReference
+        >[0]["taskContext"],
+      });
+      expect(missingWorktreePatchEval.taskStatusRetrievable).toBe(false);
+
+      const sealedPatchEval = yield* evaluate({
+        task: eligibleTask,
+        childControls: eligibleChild,
+        receiptRecords: [
+          makeReceiptRecord("rcpt_sealed", eligibleTaskId, eligibleChildId, {
+            terminalKey: `${eligibleTaskId}:prior-run:completed`,
+            sealed: true,
+            patchFile: `receipt-patch-${"c".repeat(64)}.patch`,
+            patchSha256: "d".repeat(64),
+          }),
+        ],
+      });
+      expect(sealedPatchEval.taskStatusRetrievable).toBe(true);
+
+      const oversizedReceiptEval = yield* evaluate({
+        task: eligibleTask,
+        childControls: eligibleChild,
+        receiptRecords: [
+          makeReceiptRecord("rcpt_big_files", eligibleTaskId, eligibleChildId, {
+            terminalKey: eligibleKey,
+            files: Array.from(
+              { length: 120 },
+              (_, i) => `apps/server/src/very-long-file-name-${i}.ts`,
+            ),
+          }),
+        ],
+      });
+      expect(oversizedReceiptEval.taskStatusRetrievable).toBe(false);
+
+      const queuedRecoveryChild = {
+        ...eligibleChild,
+        runs: [
+          ...eligibleChild.runs,
+          {
+            id: RunId.make(`run-${eligibleChildId}-recovery`),
+            threadId: eligibleChildId,
+            ordinal: 2,
+            status: "queued",
+            requestedAt: DateTime.makeUnsafe(1_700_000_003_000),
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: shortModel,
+            },
+            delegatedTaskId: eligibleTaskId,
+            restartContinuationOfRunId: RunId.make(`run-${eligibleChildId}`),
+          },
+        ],
+      } as unknown as Parameters<
+        typeof ProviderTurnStart.evaluateCodexTaskStatusReference
+      >[0]["childControls"];
+      const queuedRecoveryEval = yield* evaluate({
+        task: eligibleTask,
+        childControls: queuedRecoveryChild,
+        receiptRecords: [eligibleReceipt],
+      });
+      expect(queuedRecoveryEval.taskStatusRetrievable).toBe(false);
+      expect(queuedRecoveryEval.stableReceipt).toBeUndefined();
+
+      const sentText = formatDelegatedCompletionBanner(
+        [
+          {
+            title: "Overflow metadata task",
+            taskId: overflowTaskId,
+            status: "completed",
+            receipt: "passed",
+            threadLink: `[Overflow](ec-thread://v2/${envId}/${overflowChildId})`,
+            summary,
+            taskStatusRetrievable: overflowEval.taskStatusRetrievable,
+            taskStatusReceipt: overflowEval.stableReceipt,
+            taskStatusResult: overflowEval.taskStatusResult,
+          },
+          {
+            title: "Eligible short metadata task",
+            taskId: eligibleTaskId,
+            status: "completed",
+            receipt: "passed",
+            threadLink: `[Eligible](ec-thread://v2/${envId}/${eligibleChildId})`,
+            summary,
+            taskStatusRetrievable: eligibleEval.taskStatusRetrievable,
+            taskStatusReceipt: eligibleEval.stableReceipt,
+            taskStatusResult: eligibleEval.taskStatusResult,
+          },
+          {
+            title: "Missing receipt task",
+            taskId: "task:codex-meta-missing",
+            status: "completed",
+            threadLink: `[Missing](ec-thread://v2/${envId}/thread-missing)`,
+            summary,
+            taskStatusRetrievable: missingEval.taskStatusRetrievable,
+            taskStatusReceipt: missingEval.stableReceipt,
+            taskStatusResult: missingEval.taskStatusResult,
+          },
+          {
+            title: "Queued recovery task",
+            taskId: "task:codex-meta-queued-recovery",
+            status: "completed",
+            threadLink: `[Queued](ec-thread://v2/${envId}/${eligibleChildId})`,
+            summary,
+            taskStatusRetrievable: queuedRecoveryEval.taskStatusRetrievable,
+            taskStatusReceipt: queuedRecoveryEval.stableReceipt,
+            taskStatusResult: queuedRecoveryEval.taskStatusResult,
+          },
+        ],
+        { driver: "codex", codexTaskStatusInlineCapBytes: inlineCapBytes },
+      );
+      const blockFor = (taskId: string): string => {
+        const marker = `taskId: ${taskId};`;
+        const start = sentText.indexOf(marker);
+        expect(start).toBeGreaterThan(-1);
+        const nextTask = sentText.indexOf('\n\nDelegated task "', start);
+        return nextTask === -1 ? sentText.slice(start) : sentText.slice(start, nextTask);
+      };
+
+      const overflowBlock = blockFor(overflowTaskId);
+      expect(overflowBlock).not.toContain("includeFullTranscript: true");
+      expect(overflowBlock).toContain("[truncated; call task_status for the full result]");
+
+      const eligibleBlock = blockFor(eligibleTaskId);
+      expect(eligibleBlock).toContain(
+        `task_status({ taskId: ${JSON.stringify(eligibleTaskId)}, includeFullTranscript: true })`,
+      );
+      expect(eligibleBlock).not.toContain("a".repeat(100));
+
+      const missingBlock = blockFor("task:codex-meta-missing");
+      expect(missingBlock).not.toContain("includeFullTranscript: true");
+      expect(missingBlock).toContain("[truncated; call task_status for the full result]");
+
+      const queuedRecoveryBlock = blockFor("task:codex-meta-queued-recovery");
+      expect(queuedRecoveryBlock).not.toContain("includeFullTranscript: true");
+      expect(queuedRecoveryBlock).toContain("[truncated; call task_status for the full result]");
+    }),
 );
 
 effectIt.effect(

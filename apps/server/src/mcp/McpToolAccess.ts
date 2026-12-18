@@ -2,6 +2,7 @@ import {
   type EnvironmentId,
   NodeId,
   type OrchestrationV2LinkOrigin,
+  type OrchestrationV2ThreadShell,
   type OrchestratorMcpDelegateTaskInput,
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
@@ -26,6 +27,8 @@ import {
   type DispatchModeRefusal,
 } from "../orchestration-v2/DispatchModeLimit.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import type * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import type * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import {
   assertFullAccessNamingLink,
@@ -802,6 +805,84 @@ const checkDelegatedToolAccess = Effect.fn("McpToolAccess.checkDelegatedToolAcce
     )
   )
     return yield* failure;
+});
+
+type ToolAccessThreads =
+  | Pick<ProjectionStore.ProjectionStoreV2["Service"], "getThreadRecords">
+  | Pick<ThreadManagementService.ThreadManagementService["Service"], "getThreadRecords">;
+
+/**
+ * Side-effect-free check matching `checkDelegatedToolAccess` and `loadReadableThread` self-read
+ * rules before emitting a tool-call reference instead of inline text. Fails closed when unproven.
+ */
+export const canDelegatedCallerReadReference = Effect.fn(
+  "McpToolAccess.canDelegatedCallerReadReference",
+)(function* (input: {
+  readonly callerThreadId: ThreadId;
+  readonly threads: ToolAccessThreads;
+  readonly caller?: Pick<OrchestrationV2ThreadShell, "id" | "title" | "lineage" | "delegatedFrom">;
+  readonly target:
+    | { readonly tool: "ec_thread_read"; readonly threadId: ThreadId }
+    | { readonly tool: "task_status"; readonly taskId: NodeId };
+}): Effect.fn.Return<boolean> {
+  const lineageDenied = () =>
+    new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: "Unable to verify the caller's delegated role.",
+    });
+  const readLineage = <K extends ProjectionStore.ProjectionRecordField>(
+    threadId: ThreadId,
+    fields: ReadonlyArray<K>,
+    filter?: ProjectionStore.ProjectionRecordFilter,
+  ): Effect.Effect<ProjectionStore.ProjectionRecords<K>, OrchestratorMcpFailure> => {
+    const read: Effect.Effect<
+      ProjectionStore.ProjectionRecords<K>,
+      ProjectionStore.ProjectionStoreV2Error | Orchestrator.OrchestratorV2Error
+    > = input.threads.getThreadRecords(threadId, fields, filter);
+    return Effect.mapError(read, () => lineageDenied());
+  };
+  const lineageThreads = {
+    getThreadRecords: readLineage,
+  } as unknown as Pick<
+    ThreadManagementService.ThreadManagementService["Service"],
+    "getThreadRecords"
+  >;
+  const callerScope: McpInvocationContext.McpThreadCaller = {
+    threadId: input.callerThreadId,
+    providerSessionId: "",
+    providerInstanceId: "" as McpInvocationContext.McpThreadCaller["providerInstanceId"],
+  };
+  const access = yield* resolveDelegatedLineageAccess(
+    { thread: callerScope },
+    lineageThreads,
+    input.caller,
+  ).pipe(Effect.option);
+  if (Option.isNone(access)) return false;
+  const { roles, isIndependentReviewer } = access.value;
+  const { target } = input;
+  const params: DelegatedToolParams & { readonly taskId?: NodeId } =
+    target.tool === "ec_thread_read" ? { threadId: target.threadId } : { taskId: target.taskId };
+  for (const role of roles) {
+    if (delegatedToolDenial(role, target.tool, params, input.callerThreadId) !== undefined) {
+      return false;
+    }
+  }
+  if (target.tool === "ec_thread_read") {
+    return !isIndependentReviewer || target.threadId === input.callerThreadId;
+  }
+  if (!roles.includes("planner")) return true;
+  const records = yield* readLineage(input.callerThreadId, ["subagents"], {
+    subagentIds: [target.taskId],
+  }).pipe(Effect.option);
+  if (Option.isNone(records)) return false;
+  return records.value.subagents.some(
+    (task) =>
+      task.id === target.taskId &&
+      task.threadId === input.callerThreadId &&
+      task.origin === "app_owned" &&
+      task.remoteChild === undefined &&
+      isLeafInspectorTask(task),
+  );
 });
 
 /**

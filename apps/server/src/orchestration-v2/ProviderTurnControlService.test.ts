@@ -24,6 +24,7 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 
+import { derive } from "@egresscode/provider-core/server/IdAllocator";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as EventSink from "./EventSink.ts";
@@ -467,4 +468,178 @@ it.effect("steers a running turn with its sender and the thread's MCP app model 
       { key: "mcp_app_turn-item_call-1", text: "Pressed: blue" },
     ]);
   }),
+);
+
+it.effect.each([
+  { label: "root receiver allowed", receiverKind: "root" as const, expectProjected: true },
+  {
+    label: "inspector receiver denied",
+    receiverKind: "inspector" as const,
+    expectProjected: false,
+  },
+  { label: "unproven lineage denied", receiverKind: "error" as const, expectProjected: false },
+])(
+  "gates long Codex agent steer references on effective receiver permission: $label",
+  ({ receiverKind, expectProjected }) =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const parentThreadId = ThreadId.make("thread:steer-parent");
+      const threadId = ThreadId.make(`thread:steer-${receiverKind}`);
+      const senderThreadId = ThreadId.make("thread:steer-sender");
+      const sessionId = ProviderSessionId.make(`provider-session:steer-${receiverKind}`);
+      const providerTurnId = ProviderTurnId.make(`provider-turn:steer-${receiverKind}`);
+      const attemptId = RunAttemptId.make(`run-attempt:steer-${receiverKind}`);
+      const messageId = MessageId.make(`message:steer-${receiverKind}`);
+      const runId = RunId.make(`run:steer-${receiverKind}`);
+      const itemId = derive.userTurnItem({ messageId });
+      const longText = `Detailed steer instructions.\n${"s".repeat(1400)}`;
+      const providerThread = {
+        id: ProviderThreadId.make(`provider-thread:steer-${receiverKind}`),
+        driver,
+        providerInstanceId,
+        providerSessionId: sessionId,
+      } as OrchestrationV2ProviderThread;
+      const projection = makeProjection({
+        now,
+        threadId,
+        providerThread,
+        providerTurnId,
+        attemptId,
+      });
+      const steered: Array<ProviderAdapter.ProviderAdapterV2SteerInput> = [];
+      const runtime = {
+        instanceId: providerInstanceId,
+        driver,
+        providerSessionId: sessionId,
+        steerTurn: (input: ProviderAdapter.ProviderAdapterV2SteerInput) =>
+          Effect.sync(() => void steered.push(input)),
+      } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+      const projectionLayer = Layer.succeed(ProjectionStore.ProjectionStoreV2, {
+        getProviderControlContext: () =>
+          Effect.succeed({
+            providerThread,
+            providerTurn: projection.providerTurns[0],
+            attempt: projection.attempts[0],
+            message: {
+              id: messageId,
+              text: longText,
+              attachments: [],
+              createdBy: "agent",
+              creationSource: "mcp",
+              senderThreadId,
+            } as unknown as NonNullable<
+              ProjectionStore.ProjectionProviderControlContext["message"]
+            >,
+            run: {
+              id: runId,
+              status: "running",
+              activeAttemptId: attemptId,
+            } as OrchestrationV2Run,
+          }),
+        getThreadRecords: (requestedThreadId: ThreadId, fields: ReadonlyArray<string>) => {
+          if (receiverKind === "error") {
+            return Effect.fail(
+              new ProjectionStore.ProjectionStoreReadError({
+                threadId: requestedThreadId,
+                cause: new Error("lineage unavailable"),
+              }),
+            );
+          }
+          if (fields.includes("turnItems")) {
+            return Effect.succeed({
+              thread: projection.thread,
+              turnItems: [
+                {
+                  id: itemId,
+                  threadId,
+                  runId,
+                  messageId,
+                  type: "user_message",
+                  text: longText,
+                },
+              ],
+            } as unknown as ProjectionStore.ProjectionRecords<never>);
+          }
+          if (receiverKind === "inspector" && requestedThreadId === threadId) {
+            return Effect.succeed({
+              thread: {
+                ...projection.thread,
+                lineage: {
+                  rootThreadId: parentThreadId,
+                  parentThreadId,
+                  relationshipToParent: "subagent",
+                },
+              },
+            } as unknown as ProjectionStore.ProjectionRecords<never>);
+          }
+          if (receiverKind === "inspector" && requestedThreadId === parentThreadId) {
+            return Effect.succeed({
+              thread: {
+                ...projection.thread,
+                id: parentThreadId,
+                lineage: {
+                  rootThreadId: parentThreadId,
+                  parentThreadId: null,
+                  relationshipToParent: null,
+                },
+              },
+              subagents: [
+                {
+                  id: NodeId.make("node:inspector-task"),
+                  threadId: parentThreadId,
+                  childThreadId: threadId,
+                  assignedRole: "inspector",
+                  prompt: "Inspect files.",
+                  title: "Inspector",
+                },
+              ],
+            } as unknown as ProjectionStore.ProjectionRecords<never>);
+          }
+          return Effect.succeed({
+            thread: projection.thread,
+            subagents: [],
+          } as unknown as ProjectionStore.ProjectionRecords<never>);
+        },
+      } as unknown as ProjectionStore.ProjectionStoreV2["Service"]);
+      const layerControl = ProviderTurnControlService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            projectionLayer,
+            layerSessions(sessionId, runtime),
+            Layer.mock(EventSink.EventSinkV2)({}),
+            Layer.mock(McpAppModelContext.McpAppModelContext)({
+              forThread: () => Effect.succeed([]),
+            }),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const control = yield* ProviderTurnControlService.ProviderTurnControlServiceV2;
+        yield* control.steer({
+          threadId,
+          providerSessionId: sessionId,
+          providerThreadId: providerThread.id,
+          providerTurnId,
+          messageId,
+        });
+      }).pipe(Effect.provide(layerControl));
+
+      assert.equal(steered.length, 1);
+      const sentText = steered[0]!.message.text;
+      assert.include(
+        sentText,
+        `[Egress Code: the agent in EC thread ${JSON.stringify(senderThreadId)} sent this message, not the user.]`,
+      );
+      if (expectProjected) {
+        assert.include(
+          sentText,
+          `ec_thread_read({ threadId: ${JSON.stringify(threadId)}, itemId: ${JSON.stringify(itemId)}`,
+        );
+        assert.notInclude(sentText, "s".repeat(100));
+      } else {
+        assert.include(sentText, longText);
+        assert.notInclude(sentText, "ec_thread_read(");
+      }
+    }),
 );

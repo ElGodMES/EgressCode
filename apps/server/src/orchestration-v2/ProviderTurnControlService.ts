@@ -24,6 +24,11 @@ import * as Stream from "effect/Stream";
 import { derive } from "@egresscode/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
+import * as McpToolAccess from "../mcp/McpToolAccess.ts";
+import {
+  isCodexAgentMessageCandidate,
+  projectCodexAgentMessageText,
+} from "./codexMessageReferences.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
@@ -573,13 +578,62 @@ export const layer: Layer.Layer<
             ...(appContext.length === 0 ? {} : { appContext }),
             message: {
               messageId: message.id,
-              text: withMessageSenderNote(
-                message,
-                projectComposerContextForProvider({
+              text: yield* Effect.gen(function* () {
+                const projectedComposerText = projectComposerContextForProvider({
                   text: message.text,
                   records: message.context?.records ?? [],
-                }),
-              ),
+                });
+                const driver = loaded.providerThread.driver;
+                const hasComposerContext = (message.context?.records?.length ?? 0) > 0;
+                if (
+                  projectedComposerText !== message.text ||
+                  !isCodexAgentMessageCandidate({
+                    driver,
+                    message,
+                    text: projectedComposerText,
+                    hasComposerContext,
+                  })
+                ) {
+                  return withMessageSenderNote(message, projectedComposerText);
+                }
+                const canRead = yield* McpToolAccess.canDelegatedCallerReadReference({
+                  callerThreadId: input.threadId,
+                  threads: projections,
+                  target: { tool: "ec_thread_read", threadId: input.threadId },
+                });
+                if (!canRead) {
+                  return withMessageSenderNote(message, projectedComposerText);
+                }
+                const expectedItemId = derive.userTurnItem({ messageId: message.id });
+                const persistedUserItem = yield* projections
+                  .getThreadRecords(input.threadId, ["turnItems"], {
+                    turnItemRunIds: [run.id],
+                    turnItemTypes: ["user_message"],
+                  })
+                  .pipe(
+                    Effect.map(({ turnItems }) =>
+                      turnItems.find(
+                        (item) =>
+                          item.type === "user_message" &&
+                          item.id === expectedItemId &&
+                          item.threadId === input.threadId &&
+                          item.messageId === message.id,
+                      ),
+                    ),
+                    Effect.orElseSucceed(() => undefined),
+                  );
+                return projectCodexAgentMessageText({
+                  driver,
+                  message,
+                  text: projectedComposerText,
+                  threadId: input.threadId,
+                  itemId: persistedUserItem?.id,
+                  persistedText:
+                    persistedUserItem?.type === "user_message" ? persistedUserItem.text : undefined,
+                  hasComposerContext,
+                  retrievable: canRead && persistedUserItem?.type === "user_message",
+                }).text;
+              }),
               attachments: message.attachments,
               createdBy: message.createdBy,
               creationSource: message.creationSource,

@@ -1,7 +1,7 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's Crypto digest is effectful; a sync hash keeps historyPath a plain function.
 import * as NodeCrypto from "node:crypto";
 
-import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
+import { withTerminalOpenReservation, withWorkspaceLease } from "../workspace/workspaceLease.ts";
 import {
   DEFAULT_TERMINAL_ID,
   DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
@@ -3586,11 +3586,30 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     return snapshot(liveSession);
   });
 
-  const openLocked = (input: TerminalOpenInput) =>
-    withWorkspaceLease(
-      path.resolve(input.worktreePath ?? input.cwd),
-      openWithWorkspaceLease(input),
+  const openLocked = Effect.fnUntraced(function* (input: TerminalOpenInput) {
+    // Runs under withThreadLock, so an omitted worktreePath inherits a stable session path.
+    const effectiveWorktreePath =
+      input.worktreePath !== undefined
+        ? (input.worktreePath ?? null)
+        : Option.match(yield* getSession(input.threadId, input.terminalId), {
+            onNone: () => null,
+            onSome: (session) => session.worktreePath,
+          });
+    const reservedPaths = effectiveWorktreePath ? [input.cwd, effectiveWorktreePath] : [input.cwd];
+    return yield* withTerminalOpenReservation(
+      fileSystem,
+      path,
+      reservedPaths,
+      withWorkspaceLease(
+        path.resolve(effectiveWorktreePath ?? input.cwd),
+        openWithWorkspaceLease(input),
+      ),
+    ).pipe(
+      Effect.catchTags({
+        PlatformError: (cause) => Effect.fail(new TerminalCwdStatError({ cwd: input.cwd, cause })),
+      }),
     );
+  });
 
   const open: TerminalManager["Service"]["open"] = (input) =>
     withThreadLock(
