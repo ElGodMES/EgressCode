@@ -21,6 +21,8 @@ type UndoOptions = {
   failureTitle: string;
   claim: ReturnType<typeof ThreadUndo.begin>;
   commit?: () => void;
+  /** Returns a refusal message when Undo cannot run yet, keeping the notice live for retry. */
+  undoBlockReason?: () => string | null;
 };
 
 type UndoNotice = {
@@ -84,6 +86,16 @@ let expiry: ReturnType<typeof setTimeout> | undefined;
 // another key or edits text. After that, mod+z is the field's own undo again.
 let shortcutClaimed = false;
 
+function reportUndoFailure(failureTitle: string, error: unknown) {
+  toastManager.add(
+    stackedThreadToast({
+      type: "error",
+      title: failureTitle,
+      description: thrownErrorMessage(error, m) ?? m(msg("An error occurred.")),
+    }),
+  );
+}
+
 function refreshNotice() {
   const stale = liveUndos.filter(({ claim }) => !claim.isCurrent());
   liveUndos = liveUndos.filter((entry) => !stale.includes(entry));
@@ -105,30 +117,34 @@ function refreshNotice() {
     count: group.length,
     undo: async () => {
       const current = group.filter((entry) => liveUndos.includes(entry) && entry.claim.isCurrent());
-      liveUndos = liveUndos.filter((entry) => !group.includes(entry));
-      // Claim before awaiting to prevent repeated actions restoring a group twice.
-      for (const entry of current) entry.claim.finish();
-      refreshNotice();
+      const runnable: UndoOptions[] = [];
+      const blocked: Array<{ entry: UndoOptions; reason: string }> = [];
+      for (const entry of current) {
+        const reason = entry.undoBlockReason?.() ?? null;
+        if (reason !== null) blocked.push({ entry, reason });
+        else runnable.push(entry);
+      }
+      if (runnable.length === 0 && blocked.length === 0) return;
+      if (runnable.length > 0) {
+        liveUndos = liveUndos.filter((entry) => !runnable.includes(entry));
+        // Claim before awaiting to prevent repeated actions restoring a group twice.
+        for (const entry of runnable) entry.claim.finish();
+        refreshNotice();
+      }
+      for (const { entry, reason } of blocked) {
+        reportUndoFailure(entry.failureTitle, new Error(reason));
+      }
       let undone = 0;
       await Promise.all(
-        current.map(async ({ undo, failureTitle }) => {
-          const reportFailure = (error: unknown) => {
-            toastManager.add(
-              stackedThreadToast({
-                type: "error",
-                title: failureTitle,
-                description: thrownErrorMessage(error, m) ?? m(msg("An error occurred.")),
-              }),
-            );
-          };
+        runnable.map(async ({ undo, failureTitle }) => {
           try {
             const result = await undo();
             if (result._tag === "Success") undone++;
             else if (!isAtomCommandInterrupted(result)) {
-              reportFailure(squashAtomCommandFailure(result));
+              reportUndoFailure(failureTitle, squashAtomCommandFailure(result));
             }
           } catch (error) {
-            reportFailure(error);
+            reportUndoFailure(failureTitle, error);
           }
         }),
       );

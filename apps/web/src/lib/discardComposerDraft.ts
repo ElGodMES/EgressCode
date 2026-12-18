@@ -37,7 +37,10 @@ export function discardComposerDraft(target: ComposerThreadTarget): void {
     store.clearComposerContent(target);
   }
 
+  let released = false;
   const releaseDiscardedDraft = () => {
+    if (released) return;
+    released = true;
     releaseDraftAttachments([...draft.images, ...draft.files]);
     // Draft-session removal already revoked these previews.
     if (!discardsSession) {
@@ -47,15 +50,22 @@ export function discardComposerDraft(target: ComposerThreadTarget): void {
     }
   };
 
+  const conflictMessage = () => {
+    const current = useComposerDraftStore.getState().draftsByThreadKey[key];
+    return current && composerDraftHasUserContent(current)
+      ? m(msg("The draft has new content."))
+      : null;
+  };
+
   showThreadUndoNotice({
     action: "Discarded",
     claim,
     failureTitle: m(msg("Failed to restore draft")),
+    undoBlockReason: conflictMessage,
     undo: async () => {
-      const current = useComposerDraftStore.getState().draftsByThreadKey[key];
-      if (current && composerDraftHasUserContent(current)) {
-        releaseDiscardedDraft();
-        return AsyncResult.failure(Cause.fail(new Error(m(msg("The draft has new content.")))));
+      const conflict = conflictMessage();
+      if (conflict !== null) {
+        return AsyncResult.failure(Cause.fail(new Error(conflict)));
       }
       useComposerDraftStore.setState((state) => {
         const logicalProjectDraftThreadKeyByLogicalProjectKey = {

@@ -2,6 +2,7 @@ import {
   CommandId,
   type GitCommandError,
   MessageId,
+  type OrchestrationV2Run,
   type ProjectId,
   WorktreeMcpFailure,
   type WorktreeMcpContinuationStatus,
@@ -12,6 +13,7 @@ import {
   type VcsListRefsInput,
   type VcsListRefsResult,
 } from "@egresscode/contracts";
+import { runRanAfter } from "@egresscode/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -23,6 +25,7 @@ import * as Option from "effect/Option";
 import type * as PlatformError from "effect/PlatformError";
 
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
+import { cancelledBeforeStart } from "../orchestration-v2/RestartBackgroundNote.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
@@ -61,6 +64,28 @@ function errorMessage(error: unknown): string {
   return String(error);
 }
 
+const AUTO_WORKTREE_CONTINUATION_PROMPT =
+  "Continue your unfinished work inside the new git worktree you just created with ec_worktree_handoff. Re-check the current directory, branch, and git status before editing files or re-running state-changing commands.";
+
+function isApplicableCallerRun(run: OrchestrationV2Run): boolean {
+  return run.status !== "queued" && !cancelledBeforeStart(run);
+}
+
+function findAuthorizedCallerRun(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  providerInstanceId: McpThreadInvocationScope["thread"]["providerInstanceId"],
+): OrchestrationV2Run | undefined {
+  return runs.reduce<OrchestrationV2Run | undefined>((latest, candidate) => {
+    if (!isApplicableCallerRun(candidate) || candidate.providerInstanceId !== providerInstanceId) {
+      return latest;
+    }
+    if (latest === undefined) return candidate;
+    if (candidate.status === "running" && latest.status !== "running") return candidate;
+    if (latest.status === "running" && candidate.status !== "running") return latest;
+    return runRanAfter(candidate, latest) ? candidate : latest;
+  }, undefined);
+}
+
 const asOperationFailed = (prefix: string) =>
   Effect.mapError((error: unknown) =>
     failure("operation_failed", `${prefix}: ${errorMessage(error)}`),
@@ -97,7 +122,7 @@ const make = Effect.gen(function* () {
         );
 
   const loadThread = (scope: McpThreadInvocationScope) =>
-    threadManagement.getThreadRecords(scope.thread.threadId, []).pipe(
+    threadManagement.getThreadRecords(scope.thread.threadId, ["runs"]).pipe(
       Effect.mapError((error) =>
         error._tag === "OrchestratorProjectionError"
           ? failure("thread_not_found", `Thread '${scope.thread.threadId}' was not found.`)
@@ -173,6 +198,10 @@ const make = Effect.gen(function* () {
         `Thread '${scope.thread.threadId}' is archived and cannot be handed off to a worktree.`,
       );
     }
+    const callerRunId =
+      input.continuationPrompt === undefined
+        ? findAuthorizedCallerRun(projection.runs ?? [], scope.thread.providerInstanceId)?.id
+        : undefined;
 
     const project = yield* loadProject(scope, projection.thread.projectId);
     const projectCwd = project.workspaceRoot;
@@ -292,6 +321,28 @@ const make = Effect.gen(function* () {
               `Thread '${scope.thread.threadId}' was archived while the worktree was being created; the handoff was rolled back.`,
             );
           }
+          const recheckRuns = recheck.runs ?? [];
+          const sourceRun =
+            callerRunId === undefined
+              ? undefined
+              : recheckRuns.find((run) => run.id === callerRunId);
+          if (callerRunId !== undefined) {
+            const superseded =
+              sourceRun === undefined ||
+              recheck.thread.providerInstanceId !== sourceRun.providerInstanceId ||
+              recheckRuns.some(
+                (run) =>
+                  run.id !== sourceRun.id &&
+                  isApplicableCallerRun(run) &&
+                  runRanAfter(run, sourceRun),
+              );
+            if (superseded) {
+              return yield* failure(
+                "invalid_request",
+                `Thread '${scope.thread.threadId}' started another run while the worktree was being created; the handoff was rolled back.`,
+              );
+            }
+          }
           return yield* threadManagement
             .dispatch({
               type: "thread.metadata.update",
@@ -301,14 +352,23 @@ const make = Effect.gen(function* () {
               worktreePath,
               expectedWorktreePath: null,
               // Binding detaches the session and ends the caller; a later send could lose the race.
-              ...(input.continuationPrompt === undefined
-                ? {}
-                : {
+              // Keep sourceRunId even if the caller ended so the orchestrator checks supersession atomically.
+              ...(input.continuationPrompt !== undefined
+                ? {
                     continuation: {
                       messageId: ids.continuationMessageId,
                       text: input.continuationPrompt,
                     },
-                  }),
+                  }
+                : callerRunId !== undefined
+                  ? {
+                      continuation: {
+                        messageId: ids.continuationMessageId,
+                        text: AUTO_WORKTREE_CONTINUATION_PROMPT,
+                        sourceRunId: callerRunId,
+                      },
+                    }
+                  : {}),
             })
             .pipe(
               Effect.catchCause((cause) =>
@@ -330,17 +390,19 @@ const make = Effect.gen(function* () {
         );
 
         const bound = yield* recheckAndBind;
+        const continuationRunEvent = bound.storedEvents.find(
+          ({ event }) => event.type === "run.created",
+        );
         const continuation: WorktreeMcpContinuationStatus =
-          input.continuationPrompt === undefined
-            ? { status: "skipped" }
-            : {
+          continuationRunEvent?.event.type === "run.created"
+            ? {
                 status: "scheduled",
-                delivery: bound.storedEvents.some(
-                  ({ event }) => event.type === "run.created" && event.payload.status !== "queued",
-                )
-                  ? "started"
-                  : "queued",
-              };
+                delivery:
+                  continuationRunEvent.event.payload.status !== "queued" ? "started" : "queued",
+              }
+            : input.continuationPrompt !== undefined
+              ? { status: "scheduled", delivery: "queued" }
+              : { status: "skipped" };
 
         yield* vcsStatusBroadcaster
           .refreshStatus(worktreePath)

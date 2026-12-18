@@ -4,14 +4,17 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   CommandId,
   EnvironmentId,
+  type OrchestrationV2Run,
   type OrchestrationV2ThreadProjection,
   type Project,
   ProjectId,
   ProviderInstanceId,
+  RunId,
   ThreadId,
   WorktreeMcpHandoffInput,
 } from "@egresscode/contracts";
 import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -62,9 +65,37 @@ interface ThreadFixture {
   readonly worktreePath?: string | null;
   readonly archivedAt?: string | null;
   readonly deletedAt?: string | null;
+  readonly providerInstanceId?: ProviderInstanceId;
 }
 
-const makeProjection = (overrides: ThreadFixture = {}): OrchestrationV2ThreadProjection =>
+const makeRun = (
+  id: string,
+  status: OrchestrationV2Run["status"],
+  ordinal: number,
+  providerInstanceId = ProviderInstanceId.make("claudeAgent"),
+): OrchestrationV2Run =>
+  ({
+    id: RunId.make(id),
+    threadId,
+    ordinal,
+    providerInstanceId,
+    status,
+    requestedAt: DateTime.makeUnsafe(`2026-01-01T00:00:0${ordinal}.000Z`),
+    startedAt:
+      status === "queued" ? null : DateTime.makeUnsafe(`2026-01-01T00:00:0${ordinal}.100Z`),
+    completedAt:
+      status === "completed" ||
+      status === "cancelled" ||
+      status === "failed" ||
+      status === "interrupted"
+        ? DateTime.makeUnsafe(`2026-01-01T00:00:0${ordinal}.200Z`)
+        : null,
+  }) as unknown as OrchestrationV2Run;
+
+const makeProjection = (
+  overrides: ThreadFixture = {},
+  runs?: ReadonlyArray<OrchestrationV2Run>,
+): OrchestrationV2ThreadProjection =>
   ({
     thread: {
       id: threadId,
@@ -74,8 +105,10 @@ const makeProjection = (overrides: ThreadFixture = {}): OrchestrationV2ThreadPro
       worktreePath: null,
       archivedAt: null,
       deletedAt: null,
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
       ...overrides,
     },
+    ...(runs === undefined ? {} : { runs }),
   }) as OrchestrationV2ThreadProjection;
 
 const project: Project = {
@@ -92,6 +125,8 @@ const project: Project = {
 interface HarnessOptions {
   readonly git?: Partial<GitWorkflowService.GitWorkflowService["Service"]>;
   readonly thread?: ThreadFixture | null;
+  readonly runs?: ReadonlyArray<OrchestrationV2Run>;
+  readonly runsOnRecheck?: ReadonlyArray<OrchestrationV2Run>;
   readonly threadReadError?: "projection" | "dispatch";
   readonly capabilities?: ReadonlySet<McpInvocationContext.McpCapability>;
   readonly currentBranch?: string | null;
@@ -103,6 +138,7 @@ interface HarnessOptions {
   readonly dispatchDies?: boolean;
   readonly dispatchInterrupts?: boolean;
   readonly dispatchGate?: Effect.Effect<void>;
+  readonly dispatchStoredEvents?: ReadonlyArray<unknown>;
   readonly threadAttachedOnRecheck?: boolean;
   readonly threadArchivedOnRecheck?: boolean;
   readonly threadReadFailsOnRecheck?: boolean;
@@ -130,7 +166,10 @@ const makeHarness = (options: HarnessOptions = {}) => {
             ? Effect.die(new Error("dispatch defect"))
             : options.dispatchFails
               ? (Effect.fail("simulated dispatch failure") as never)
-              : Effect.succeed({ sequence: 1, storedEvents: [] }),
+              : Effect.succeed({
+                  sequence: 1,
+                  storedEvents: (options.dispatchStoredEvents ?? []) as never,
+                }),
       ),
     ),
   );
@@ -164,7 +203,7 @@ const makeHarness = (options: HarnessOptions = {}) => {
       thread !== null
     ) {
       return Effect.succeed(
-        makeProjection({ ...thread, worktreePath: "/worktrees/project/raced" }),
+        makeProjection({ ...thread, worktreePath: "/worktrees/project/raced" }, options.runs),
       );
     }
     if (
@@ -172,10 +211,19 @@ const makeHarness = (options: HarnessOptions = {}) => {
       getThreadRecords.mock.calls.length > 1 &&
       thread !== null
     ) {
-      return Effect.succeed(makeProjection({ ...thread, archivedAt: "2026-01-02T00:00:00.000Z" }));
+      return Effect.succeed(
+        makeProjection(
+          { ...thread, archivedAt: "2026-01-02T00:00:00.000Z" },
+          options.runsOnRecheck ?? options.runs,
+        ),
+      );
     }
+    const runs =
+      getThreadRecords.mock.calls.length > 1 && options.runsOnRecheck !== undefined
+        ? options.runsOnRecheck
+        : options.runs;
     return id === threadId && thread !== null
-      ? Effect.succeed(makeProjection(thread))
+      ? Effect.succeed(makeProjection(thread, runs))
       : Effect.fail(new OrchestratorProjectionError({ threadId: id }));
   });
   const getById = vi.fn((id: ProjectId) =>
@@ -396,8 +444,277 @@ describe("ec_worktree_handoff", () => {
           continuation: expect.objectContaining({ text: "Keep going." }),
         }),
       );
+      const sent = harness.dispatch.mock.calls[0]?.[0] as {
+        continuation?: { sourceRunId?: string };
+      };
+      expect(sent.continuation?.sourceRunId).toBeUndefined();
     });
   });
+
+  // regression: T3 #59111 omitting continuationPrompt left unfinished work stopped after handoff
+  it.effect(
+    "auto-continues from the authorized live caller run when continuationPrompt is omitted",
+    () => {
+      const callerRun = makeRun("run-caller-1", "running", 1);
+      const harness = makeHarness({
+        runs: [callerRun],
+        dispatchStoredEvents: [{ event: { type: "run.created", payload: { status: "queued" } } }],
+      });
+      return Effect.gen(function* () {
+        const result = yield* runHandoff(harness, { branch: "feature/auto-continue" });
+        expect(result.continuation).toEqual({ status: "scheduled", delivery: "queued" });
+        expect(harness.dispatch).toHaveBeenCalledTimes(1);
+        expect(harness.dispatch).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "thread.metadata.update",
+            worktreePath: "/worktrees/project/feature/auto-continue",
+            continuation: expect.objectContaining({ sourceRunId: callerRun.id }),
+          }),
+        );
+      });
+    },
+  );
+
+  // regression: T3 #59111 dropping an ended caller before dispatch let a replacement run bind
+  it.effect(
+    "preserves sourceRunId when the caller run already ended so the orchestrator skips continuation",
+    () => {
+      const endedRun = makeRun("run-caller-ended", "completed", 1);
+      const harness = makeHarness({ runs: [endedRun] });
+      return Effect.gen(function* () {
+        const result = yield* runHandoff(harness, { branch: "feature/auto-ended" });
+        expect(result.continuation).toEqual({ status: "skipped" });
+        expect(harness.dispatch).toHaveBeenCalledTimes(1);
+        expect(harness.dispatch).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "thread.metadata.update",
+            worktreePath: "/worktrees/project/feature/auto-ended",
+            continuation: expect.objectContaining({ sourceRunId: endedRun.id }),
+          }),
+        );
+      });
+    },
+  );
+
+  it.effect(
+    "selects the latest applicable ended caller run and ignores queued or unstarted cancelled runs",
+    () => {
+      const olderEnded = makeRun("run-ended-1", "completed", 1);
+      const latestEnded = makeRun("run-ended-2", "failed", 2);
+      const queuedRun = makeRun("run-queued-3", "queued", 3);
+      const cancelledUnstarted = {
+        ...makeRun("run-cancelled-4", "cancelled", 4),
+        startedAt: null,
+      } as OrchestrationV2Run;
+      const harness = makeHarness({
+        runs: [olderEnded, latestEnded, queuedRun, cancelledUnstarted],
+      });
+      return Effect.gen(function* () {
+        const result = yield* runHandoff(harness, { branch: "feature/auto-ended-latest" });
+        expect(result.continuation).toEqual({ status: "skipped" });
+        expect(harness.dispatch).toHaveBeenCalledTimes(1);
+        expect(harness.dispatch).toHaveBeenCalledWith(
+          expect.objectContaining({
+            continuation: expect.objectContaining({ sourceRunId: latestEnded.id }),
+          }),
+        );
+      });
+    },
+  );
+
+  it.effect("omits continuation when no executed run history exists", () => {
+    const harness = makeHarness({ runs: [] });
+    return Effect.gen(function* () {
+      const result = yield* runHandoff(harness, { branch: "feature/auto-no-history" });
+      expect(result.continuation).toEqual({ status: "skipped" });
+      expect(harness.dispatch).toHaveBeenCalledTimes(1);
+      const sent = harness.dispatch.mock.calls[0]?.[0] as { continuation?: unknown };
+      expect(sent.continuation).toBeUndefined();
+    });
+  });
+
+  it.effect(
+    "rolls back before setup when a replacement run supersedes an already-ended caller during creation",
+    () => {
+      const endedRun = makeRun("run-caller-ended", "completed", 1);
+      const newerRun = makeRun("run-newer-2", "running", 2);
+      const harness = makeHarness({
+        runs: [endedRun],
+        runsOnRecheck: [endedRun, newerRun],
+      });
+      return Effect.gen(function* () {
+        const exit = yield* Effect.exit(
+          runHandoff(harness, { branch: "feature/auto-ended-during-create" }),
+        );
+        expectTypedFailure(exit, { _tag: "WorktreeMcpFailure", code: "invalid_request" });
+        expect(harness.dispatch).not.toHaveBeenCalled();
+        expect(harness.runForThread).not.toHaveBeenCalled();
+        expect(harness.removeWorktree).toHaveBeenCalledWith({
+          cwd: workspaceRoot,
+          path: "/worktrees/project/feature/auto-ended-during-create",
+          force: true,
+        });
+        expect(harness.deleteLocalBranch).toHaveBeenCalledWith({
+          cwd: workspaceRoot,
+          refName: "feature/auto-ended-during-create",
+          force: true,
+        });
+      });
+    },
+  );
+
+  it.effect(
+    "rolls back before setup when a replacement run supersedes an already-ended caller after recheck",
+    () => {
+      const endedRun = makeRun("run-caller-ended", "completed", 1);
+      const harness = makeHarness({
+        runs: [endedRun],
+        runsOnRecheck: [endedRun],
+      });
+      harness.dispatch.mockImplementationOnce((command: unknown) => {
+        const sourceRunId = (command as { continuation?: { sourceRunId?: string } }).continuation
+          ?.sourceRunId;
+        if (sourceRunId === endedRun.id) {
+          return Effect.fail(
+            new OrchestratorDispatchError({
+              commandId: CommandId.make("command:test:ended-superseded"),
+              commandType: "thread.metadata.update",
+              permanentRefusal: true,
+              cause: `Thread ${threadId} run ${sourceRunId} was superseded before the metadata update could be applied.`,
+            }),
+          ) as never;
+        }
+        return Effect.succeed({ sequence: 1, storedEvents: [] as never });
+      });
+      return Effect.gen(function* () {
+        const exit = yield* Effect.exit(
+          runHandoff(harness, { branch: "feature/auto-ended-after-recheck" }),
+        );
+        expectTypedFailure(exit, { _tag: "WorktreeMcpFailure", code: "operation_failed" });
+        expect(harness.dispatch).toHaveBeenCalledTimes(1);
+        expect(harness.dispatch).toHaveBeenCalledWith(
+          expect.objectContaining({
+            continuation: expect.objectContaining({ sourceRunId: endedRun.id }),
+          }),
+        );
+        expect(harness.runForThread).not.toHaveBeenCalled();
+        expect(harness.removeWorktree).toHaveBeenCalledWith({
+          cwd: workspaceRoot,
+          path: "/worktrees/project/feature/auto-ended-after-recheck",
+          force: true,
+        });
+        expect(harness.deleteLocalBranch).toHaveBeenCalledWith({
+          cwd: workspaceRoot,
+          refName: "feature/auto-ended-after-recheck",
+          force: true,
+        });
+      });
+    },
+  );
+
+  // regression: T3 #59111 dropping sourceRunId when the caller ended during creation let a replacement run bind
+  it.effect(
+    "preserves sourceRunId when the caller ends during creation so the orchestrator skips continuation",
+    () => {
+      const callerRun = makeRun("run-caller-1", "running", 1);
+      const endedRun = makeRun("run-caller-1", "completed", 1);
+      const harness = makeHarness({
+        runs: [callerRun],
+        runsOnRecheck: [endedRun],
+      });
+      return Effect.gen(function* () {
+        const result = yield* runHandoff(harness, { branch: "feature/auto-ended-recheck" });
+        expect(result.continuation).toEqual({ status: "skipped" });
+        expect(harness.dispatch).toHaveBeenCalledTimes(1);
+        expect(harness.dispatch).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "thread.metadata.update",
+            worktreePath: "/worktrees/project/feature/auto-ended-recheck",
+            continuation: expect.objectContaining({ sourceRunId: callerRun.id }),
+          }),
+        );
+      });
+    },
+  );
+
+  it.effect(
+    "rolls back before setup when a replacement run supersedes an ended caller before dispatch",
+    () => {
+      const callerRun = makeRun("run-caller-1", "running", 1);
+      const endedRun = makeRun("run-caller-1", "completed", 1);
+      const harness = makeHarness({
+        runs: [callerRun],
+        runsOnRecheck: [endedRun],
+      });
+      harness.dispatch.mockImplementationOnce((command: unknown) => {
+        const sourceRunId = (command as { continuation?: { sourceRunId?: string } }).continuation
+          ?.sourceRunId;
+        if (sourceRunId === callerRun.id) {
+          return Effect.fail(
+            new OrchestratorDispatchError({
+              commandId: CommandId.make("command:test:superseded"),
+              commandType: "thread.metadata.update",
+              permanentRefusal: true,
+              cause: `Thread ${threadId} run ${sourceRunId} was superseded before the metadata update could be applied.`,
+            }),
+          ) as never;
+        }
+        return Effect.succeed({ sequence: 1, storedEvents: [] as never });
+      });
+      return Effect.gen(function* () {
+        const exit = yield* Effect.exit(
+          runHandoff(harness, { branch: "feature/auto-ended-superseded" }),
+        );
+        expectTypedFailure(exit, { _tag: "WorktreeMcpFailure", code: "operation_failed" });
+        expect(harness.dispatch).toHaveBeenCalledTimes(1);
+        expect(harness.dispatch).toHaveBeenCalledWith(
+          expect.objectContaining({
+            continuation: expect.objectContaining({ sourceRunId: callerRun.id }),
+          }),
+        );
+        expect(harness.runForThread).not.toHaveBeenCalled();
+        expect(harness.removeWorktree).toHaveBeenCalledWith({
+          cwd: workspaceRoot,
+          path: "/worktrees/project/feature/auto-ended-superseded",
+          force: true,
+        });
+        expect(harness.deleteLocalBranch).toHaveBeenCalledWith({
+          cwd: workspaceRoot,
+          refName: "feature/auto-ended-superseded",
+          force: true,
+        });
+      });
+    },
+  );
+
+  it.effect(
+    "rolls back before setup when another run supersedes the caller during worktree creation",
+    () => {
+      const callerRun = makeRun("run-caller-1", "running", 1);
+      const supersededRun = makeRun("run-caller-1", "completed", 1);
+      const newerRun = makeRun("run-newer-2", "running", 2);
+      const harness = makeHarness({
+        runs: [callerRun],
+        runsOnRecheck: [supersededRun, newerRun],
+      });
+      return Effect.gen(function* () {
+        const exit = yield* Effect.exit(runHandoff(harness, { branch: "feature/auto-superseded" }));
+        expectTypedFailure(exit, { _tag: "WorktreeMcpFailure", code: "invalid_request" });
+        expect(harness.dispatch).not.toHaveBeenCalled();
+        expect(harness.runForThread).not.toHaveBeenCalled();
+        expect(harness.removeWorktree).toHaveBeenCalledWith({
+          cwd: workspaceRoot,
+          path: "/worktrees/project/feature/auto-superseded",
+          force: true,
+        });
+        expect(harness.deleteLocalBranch).toHaveBeenCalledWith({
+          cwd: workspaceRoot,
+          refName: "feature/auto-superseded",
+          force: true,
+        });
+      });
+    },
+  );
 
   it.effect("uses the fetched commit and remote PR base for an explicit local alias", () =>
     Effect.gen(function* () {

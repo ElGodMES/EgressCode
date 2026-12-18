@@ -74,6 +74,24 @@ it("detects draft edits during upload preparation without treating upload metada
   expect(composerDraftContentChanged(draft, { ...draft, threadContexts: [localThread] })).toBe(
     true,
   );
+  const reviewComment = {
+    id: "review-1",
+    sectionId: "file:a.ts",
+    sectionTitle: "File comment",
+    filePath: "a.ts",
+    startIndex: 0,
+    endIndex: 0,
+    rangeLabel: "L1",
+    text: "initial note",
+    diff: "@@ -1 +1 @@\n-a\n+b",
+  };
+  const draftWithReview = { ...draft, reviewComments: [reviewComment] };
+  expect(
+    composerDraftContentChanged(draftWithReview, {
+      ...draftWithReview,
+      reviewComments: [{ ...reviewComment, text: "edited note" }],
+    }),
+  ).toBe(true);
 });
 
 describe("referencedThreadContexts", () => {

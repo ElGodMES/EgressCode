@@ -6171,4 +6171,537 @@ describe("orchestration v2 provider switching", () => {
         );
       }),
   );
+
+  it.live.each([
+    ["shared", true],
+    ["distinct", false],
+  ] as const)(
+    "switches Claude instances via thread.model-selection.set with %s continuation identity",
+    ([mode, sharedHistory]) =>
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace(`claude-model-selection-switch-${mode}`);
+        const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const closedSessions = yield* Ref.make<ReadonlyArray<string>>([]);
+        const nativeThreadGeneration = yield* Ref.make(0);
+        const secondSelection: ModelSelection = {
+          ...CLAUDE_MODEL_SELECTION,
+          instanceId: ProviderInstanceId.make("claude-second-account"),
+        };
+        const adapters = [
+          makeTestAdapter({
+            instanceId: CLAUDE_MODEL_SELECTION.instanceId,
+            driver: CLAUDE_DRIVER,
+            capabilities: ClaudeProviderCapabilitiesV2,
+            modelSelection: CLAUDE_MODEL_SELECTION,
+            responseByRunOrdinal: {
+              1: "Primary reply one",
+              4: "Primary reply four",
+            },
+            capturedTurns,
+            closedSessions,
+            nativeThreadGeneration,
+          }),
+          makeTestAdapter({
+            instanceId: secondSelection.instanceId,
+            driver: CLAUDE_DRIVER,
+            capabilities: ClaudeProviderCapabilitiesV2,
+            modelSelection: secondSelection,
+            responseByRunOrdinal: {
+              2: "Second reply two",
+              3: "Second reply three",
+            },
+            capturedTurns,
+            closedSessions,
+            nativeThreadGeneration,
+          }),
+        ];
+        const layerRegistry = Layer.succeed(
+          ProviderAdapterRegistry.ProviderAdapterRegistryV2,
+          ProviderAdapterRegistry.ProviderAdapterRegistryV2.of({
+            get: (instanceId) => {
+              const adapter = adapters.find((candidate) => candidate.instanceId === instanceId);
+              return adapter === undefined
+                ? Effect.fail(
+                    new ProviderAdapterRegistry.ProviderAdapterRegistryLookupError({
+                      instanceId,
+                    }),
+                  )
+                : Effect.succeed(adapter);
+            },
+            list: () => Effect.succeed(adapters.map((adapter) => adapter.instanceId)),
+            getMetadata: (instanceId) =>
+              Effect.succeed({
+                driver: CLAUDE_DRIVER,
+                continuationKey: sharedHistory
+                  ? "claude:shared-native-account-history"
+                  : `claude:distinct-account:${instanceId}`,
+                enabled: true,
+                capabilities: ClaudeProviderCapabilitiesV2,
+              }),
+          }),
+        );
+        const switchThreadId = ThreadId.make(`thread:claude-model-selection-switch:${mode}`);
+        const countOccurrences = (text: string, needle: string) => text.split(needle).length - 1;
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const send = (name: string) =>
+            orchestrator.dispatch({
+              type: "message.dispatch",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make(`command:claude-select:${mode}:${name}`),
+              threadId: switchThreadId,
+              messageId: MessageId.make(`message:claude-select:${mode}:${name}`),
+              text: `Prompt ${name}`,
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+            });
+          const select = (name: string, modelSelection: ModelSelection) =>
+            Effect.gen(function* () {
+              const commandId = CommandId.make(`command:claude-select:${mode}:set:${name}`);
+              yield* orchestrator.dispatch({
+                type: "thread.model-selection.set",
+                commandId,
+                threadId: switchThreadId,
+                modelSelection,
+              });
+              const effects = yield* outbox.listByCommandId(commandId);
+              yield* Effect.forEach(effects, (effect) => outbox.awaitSettled(effect.id), {
+                discard: true,
+              });
+            });
+          const settle = () =>
+            worker.drain().pipe(
+              Effect.andThen(waitForIdle(switchThreadId)),
+              Effect.tap(() => worker.drain()),
+            );
+
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`command:claude-select:${mode}:create`),
+            threadId: switchThreadId,
+            projectId: ProjectId.make(`project:claude-select:${mode}`),
+            title: `Claude model selection switch (${mode})`,
+            modelSelection: CLAUDE_MODEL_SELECTION,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+          });
+
+          yield* send("primary-1");
+          const after1 = yield* settle();
+          const session1 = after1.providerSessions.find(
+            (session) => session.providerInstanceId === CLAUDE_MODEL_SELECTION.instanceId,
+          )!;
+          assert.equal(session1.status, "ready");
+          assert.lengthOf(after1.providerSessions, 1);
+
+          yield* select("to-second", secondSelection);
+          yield* worker.drain();
+          const afterSelectSecond = yield* orchestrator.getThreadProjection(switchThreadId);
+          assert.deepEqual(afterSelectSecond.thread.modelSelection, secondSelection);
+          assert.equal(afterSelectSecond.thread.providerInstanceId, secondSelection.instanceId);
+          assert.deepEqual(afterSelectSecond.providerSessions, []);
+          assert.deepEqual(yield* Ref.get(closedSessions), [session1.id]);
+
+          // First ordinary send after switching inherits thread.modelSelection without an override.
+          yield* send("second-1");
+          const after2 = yield* settle();
+          const session2 = after2.providerSessions.find(
+            (session) => session.providerInstanceId === secondSelection.instanceId,
+          )!;
+          assert.equal(session2.status, "ready");
+          assert.notEqual(session2.id, session1.id);
+          assert.deepEqual(
+            after2.providerSessions.map((session) => session.id),
+            [session2.id],
+          );
+          assert.deepEqual(yield* Ref.get(closedSessions), [session1.id]);
+
+          yield* send("second-2");
+          const after3 = yield* settle();
+          assert.deepEqual(
+            after3.providerSessions.map((session) => session.id),
+            [session2.id],
+          );
+          assert.deepEqual(yield* Ref.get(closedSessions), [session1.id]);
+
+          yield* select("back-to-primary", CLAUDE_MODEL_SELECTION);
+          yield* worker.drain();
+          const afterSelectPrimary = yield* orchestrator.getThreadProjection(switchThreadId);
+          assert.deepEqual(afterSelectPrimary.thread.modelSelection, CLAUDE_MODEL_SELECTION);
+          assert.equal(
+            afterSelectPrimary.thread.providerInstanceId,
+            CLAUDE_MODEL_SELECTION.instanceId,
+          );
+          assert.deepEqual(yield* Ref.get(closedSessions), [session1.id, session2.id]);
+
+          yield* send("primary-2");
+          const after4 = yield* settle();
+          const session3 = after4.providerSessions.find(
+            (session) => session.providerInstanceId === CLAUDE_MODEL_SELECTION.instanceId,
+          )!;
+          assert.equal(session3.status, "ready");
+          assert.deepEqual(
+            after4.providerSessions.map((session) => session.id),
+            [session3.id],
+          );
+          assert.deepEqual(yield* Ref.get(closedSessions), [session1.id, session2.id]);
+
+          const turns = yield* Ref.get(capturedTurns);
+          assert.lengthOf(turns, 4);
+          const [turn1, turn2, turn3, turn4] = turns as [
+            CapturedTurn,
+            CapturedTurn,
+            CapturedTurn,
+            CapturedTurn,
+          ];
+          assert.deepEqual(turn1.modelSelection, CLAUDE_MODEL_SELECTION);
+          assert.deepEqual(turn2.modelSelection, secondSelection);
+          assert.deepEqual(turn3.modelSelection, secondSelection);
+          assert.deepEqual(turn4.modelSelection, CLAUDE_MODEL_SELECTION);
+          assert.equal(turn1.text, "Prompt primary-1");
+          assert.equal(turn3.text, "Prompt second-2");
+          assert.equal(turn3.providerThreadId, turn2.providerThreadId);
+          assert.equal(turn3.nativeThreadId, turn2.nativeThreadId);
+
+          if (sharedHistory) {
+            assert.equal(turn2.providerThreadId, turn1.providerThreadId);
+            assert.equal(turn2.nativeThreadId, turn1.nativeThreadId);
+            assert.equal(countOccurrences(turn2.text, "Prompt second-1"), 1);
+            assert.isTrue(turn2.text.endsWith("Prompt second-1"));
+            assert.notInclude(turn2.text, "Prompt primary-1");
+            assert.notInclude(turn2.text, "Primary reply one");
+            assert.equal(turn4.providerThreadId, turn1.providerThreadId);
+            assert.equal(turn4.nativeThreadId, turn1.nativeThreadId);
+            assert.equal(countOccurrences(turn4.text, "Prompt primary-2"), 1);
+            assert.isTrue(turn4.text.endsWith("Prompt primary-2"));
+            assert.notInclude(turn4.text, "Prompt second-1");
+            assert.notInclude(turn4.text, "Prompt second-2");
+            assert.isEmpty(after4.contextHandoffs);
+          } else {
+            assert.notEqual(turn2.providerThreadId, turn1.providerThreadId);
+            assert.notEqual(turn2.nativeThreadId, turn1.nativeThreadId);
+            assert.equal(countOccurrences(turn2.text, "Prompt primary-1"), 1);
+            assert.equal(countOccurrences(turn2.text, "Primary reply one"), 1);
+            assert.isTrue(turn2.text.endsWith("Prompt second-1"));
+            assert.equal(turn4.providerThreadId, turn1.providerThreadId);
+            assert.equal(turn4.nativeThreadId, turn1.nativeThreadId);
+            assert.equal(countOccurrences(turn4.text, "Prompt second-1"), 1);
+            assert.equal(countOccurrences(turn4.text, "Second reply two"), 1);
+            assert.equal(countOccurrences(turn4.text, "Prompt second-2"), 1);
+            assert.equal(countOccurrences(turn4.text, "Second reply three"), 1);
+            assert.notInclude(turn4.text, "Prompt primary-1");
+            assert.notInclude(turn4.text, "Primary reply one");
+            assert.isTrue(turn4.text.endsWith("Prompt primary-2"));
+            assert.lengthOf(after2.contextHandoffs, 1);
+            assert.lengthOf(after3.contextHandoffs, 1);
+            assert.lengthOf(after4.contextHandoffs, 2);
+          }
+        }).pipe(
+          Effect.provide(
+            ProviderReplayHarness.layerWithRegistry(
+              {
+                name: `claude-model-selection-switch-${mode}`,
+                runtimePolicyOverride: {
+                  cwd,
+                  approvalPolicy: "never",
+                  sandboxPolicy: {
+                    type: "readOnly",
+                    access: { type: "fullAccess" },
+                    networkAccess: false,
+                  },
+                },
+              },
+              layerRegistry,
+            ),
+          ),
+        );
+      }),
+  );
+
+  it.live.each([
+    ["shared", true],
+    ["distinct", false],
+  ] as const)(
+    "isolates a queued fresh-context Claude turn across thread.model-selection.set (%s continuation identity)",
+    ([mode, sharedHistory]) =>
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace(`claude-select-queued-fresh-${mode}`);
+        const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const closedSessions = yield* Ref.make<ReadonlyArray<string>>([]);
+        const nativeThreadGeneration = yield* Ref.make(0);
+        const started = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const secondSelection: ModelSelection = {
+          ...CLAUDE_MODEL_SELECTION,
+          instanceId: ProviderInstanceId.make("claude-second-account"),
+        };
+        const adapters = [
+          makeTestAdapter({
+            instanceId: CLAUDE_MODEL_SELECTION.instanceId,
+            driver: CLAUDE_DRIVER,
+            capabilities: ClaudeProviderCapabilitiesV2,
+            modelSelection: CLAUDE_MODEL_SELECTION,
+            responseByRunOrdinal: {
+              1: "Primary alpha reply",
+            },
+            capturedTurns,
+            closedSessions,
+            nativeThreadGeneration,
+          }),
+          makeTestAdapter({
+            instanceId: secondSelection.instanceId,
+            driver: CLAUDE_DRIVER,
+            capabilities: ClaudeProviderCapabilitiesV2,
+            modelSelection: secondSelection,
+            responseByRunOrdinal: {
+              2: "Second beta reply",
+              3: "Fresh isolated reply",
+            },
+            capturedTurns,
+            closedSessions,
+            nativeThreadGeneration,
+            holdFirstTurn: started,
+            releaseFirstTurn: release,
+            holdRunOrdinal: 2,
+          }),
+        ];
+        const layerRegistry = Layer.succeed(
+          ProviderAdapterRegistry.ProviderAdapterRegistryV2,
+          ProviderAdapterRegistry.ProviderAdapterRegistryV2.of({
+            get: (instanceId) => {
+              const adapter = adapters.find((candidate) => candidate.instanceId === instanceId);
+              return adapter === undefined
+                ? Effect.fail(
+                    new ProviderAdapterRegistry.ProviderAdapterRegistryLookupError({
+                      instanceId,
+                    }),
+                  )
+                : Effect.succeed(adapter);
+            },
+            list: () => Effect.succeed(adapters.map((adapter) => adapter.instanceId)),
+            getMetadata: (instanceId) =>
+              Effect.succeed({
+                driver: CLAUDE_DRIVER,
+                continuationKey: sharedHistory
+                  ? "claude:shared-native-account-history"
+                  : `claude:distinct-account:${instanceId}`,
+                enabled: true,
+                capabilities: ClaudeProviderCapabilitiesV2,
+              }),
+          }),
+        );
+        const isolatedThreadId = ThreadId.make(`thread:claude-select-queued-fresh:${mode}`);
+        const countOccurrences = (text: string, needle: string) => text.split(needle).length - 1;
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const send = (
+            name: string,
+            options: {
+              readonly freshContext?: boolean;
+              readonly modelSelection?: ModelSelection;
+              readonly dispatchMode?: "start_immediately" | "queue_after_active";
+            } = {},
+          ) =>
+            orchestrator.dispatch({
+              type: "message.dispatch",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make(`command:claude-select-fresh:${mode}:${name}`),
+              threadId: isolatedThreadId,
+              messageId: MessageId.make(`message:claude-select-fresh:${mode}:${name}`),
+              text: `Prompt ${name}`,
+              attachments: [],
+              ...(options.modelSelection === undefined
+                ? {}
+                : { modelSelection: options.modelSelection }),
+              ...(options.freshContext ? { freshContext: true } : {}),
+              dispatchMode: { type: options.dispatchMode ?? "start_immediately" },
+            });
+          const select = (name: string, modelSelection: ModelSelection) =>
+            Effect.gen(function* () {
+              const commandId = CommandId.make(`command:claude-select-fresh:${mode}:set:${name}`);
+              yield* orchestrator.dispatch({
+                type: "thread.model-selection.set",
+                commandId,
+                threadId: isolatedThreadId,
+                modelSelection,
+              });
+              const effects = yield* outbox.listByCommandId(commandId);
+              yield* Effect.forEach(effects, (effect) => outbox.awaitSettled(effect.id), {
+                discard: true,
+              });
+            });
+          const settle = () =>
+            worker.drain().pipe(
+              Effect.andThen(waitForIdle(isolatedThreadId)),
+              Effect.tap(() => worker.drain()),
+            );
+
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`command:claude-select-fresh:${mode}:create`),
+            threadId: isolatedThreadId,
+            projectId: ProjectId.make(`project:claude-select-fresh:${mode}`),
+            title: `Claude queued fresh isolation (${mode})`,
+            modelSelection: CLAUDE_MODEL_SELECTION,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+          });
+
+          yield* send("alpha-primary");
+          const after1 = yield* settle();
+          const session1 = after1.providerSessions.find(
+            (session) => session.providerInstanceId === CLAUDE_MODEL_SELECTION.instanceId,
+          )!;
+
+          yield* select("to-second", secondSelection);
+          yield* worker.drain();
+          assert.deepEqual(yield* Ref.get(closedSessions), [session1.id]);
+
+          yield* send("beta-second");
+          yield* Deferred.await(started);
+          yield* worker.drain();
+          const running = yield* orchestrator.getThreadProjection(isolatedThreadId);
+          const session2 = running.providerSessions.find(
+            (session) => session.providerInstanceId === secondSelection.instanceId,
+          )!;
+          assert.equal(session2.status, "ready");
+
+          // Queue a fresh turn on the selected second instance, then a follow-up queued back on primary.
+          yield* send("fresh-second", {
+            freshContext: true,
+            dispatchMode: "queue_after_active",
+          });
+          yield* send("queued-primary-after-fresh", {
+            modelSelection: CLAUDE_MODEL_SELECTION,
+            dispatchMode: "queue_after_active",
+          });
+          yield* Deferred.succeed(release, undefined);
+          const afterQueue = yield* settle();
+
+          const freshRun = afterQueue.runs.find(
+            (run) => run.userMessageId === `message:claude-select-fresh:${mode}:fresh-second`,
+          )!;
+          assert.isTrue(freshRun.freshContext);
+          assert.equal(freshRun.contextHandoffId, null);
+
+          yield* select("back-to-second", secondSelection);
+          yield* worker.drain();
+          yield* send("after-fresh-second");
+          const afterFinal = yield* settle();
+
+          const turns = yield* Ref.get(capturedTurns);
+          assert.lengthOf(turns, 5);
+          const [alpha, beta, fresh, afterFreshPrimary, afterFreshSecond] = turns as [
+            CapturedTurn,
+            CapturedTurn,
+            CapturedTurn,
+            CapturedTurn,
+            CapturedTurn,
+          ];
+
+          assert.deepEqual(alpha.modelSelection, CLAUDE_MODEL_SELECTION);
+          assert.deepEqual(beta.modelSelection, secondSelection);
+          assert.deepEqual(fresh.modelSelection, secondSelection);
+          assert.deepEqual(afterFreshPrimary.modelSelection, CLAUDE_MODEL_SELECTION);
+          assert.deepEqual(afterFreshSecond.modelSelection, secondSelection);
+
+          // The queued fresh run always starts clean and isolated from prior history.
+          assert.equal(fresh.text, "Prompt fresh-second");
+          assert.notEqual(fresh.providerThreadId, alpha.providerThreadId);
+          assert.notEqual(fresh.providerThreadId, beta.providerThreadId);
+          assert.notEqual(fresh.nativeThreadId, alpha.nativeThreadId);
+          assert.notEqual(fresh.nativeThreadId, beta.nativeThreadId);
+          assert.include(yield* Ref.get(closedSessions), session1.id);
+          assert.include(yield* Ref.get(closedSessions), session2.id);
+
+          // Neither post-fresh turn may leak pre-fresh history or reuse alpha's pre-fresh thread.
+          assert.notEqual(afterFreshPrimary.providerThreadId, alpha.providerThreadId);
+          assert.notEqual(afterFreshPrimary.nativeThreadId, alpha.nativeThreadId);
+          assert.notInclude(afterFreshPrimary.text, "Prompt alpha-primary");
+          assert.notInclude(afterFreshPrimary.text, "Primary alpha reply");
+          assert.notInclude(afterFreshPrimary.text, "Prompt beta-second");
+          assert.notInclude(afterFreshPrimary.text, "Second beta reply");
+
+          assert.notEqual(afterFreshSecond.providerThreadId, alpha.providerThreadId);
+          assert.notEqual(afterFreshSecond.providerThreadId, beta.providerThreadId);
+          assert.notEqual(afterFreshSecond.nativeThreadId, alpha.nativeThreadId);
+          assert.notEqual(afterFreshSecond.nativeThreadId, beta.nativeThreadId);
+          assert.notInclude(afterFreshSecond.text, "Prompt alpha-primary");
+          assert.notInclude(afterFreshSecond.text, "Prompt beta-second");
+
+          if (sharedHistory) {
+            assert.equal(beta.providerThreadId, alpha.providerThreadId);
+            assert.equal(beta.nativeThreadId, alpha.nativeThreadId);
+            assert.equal(countOccurrences(beta.text, "Prompt beta-second"), 1);
+            assert.isTrue(beta.text.endsWith("Prompt beta-second"));
+            assert.notInclude(beta.text, "Prompt alpha-primary");
+            assert.notInclude(beta.text, "Primary alpha reply");
+            // Queued cross-instance resume keeps its pre-reserved providerThreadId while sharing nativeThreadId.
+            assert.notEqual(afterFreshPrimary.providerThreadId, beta.providerThreadId);
+            assert.equal(afterFreshPrimary.nativeThreadId, fresh.nativeThreadId);
+            assert.equal(
+              countOccurrences(afterFreshPrimary.text, "Prompt queued-primary-after-fresh"),
+              1,
+            );
+            assert.isTrue(afterFreshPrimary.text.endsWith("Prompt queued-primary-after-fresh"));
+            assert.notInclude(afterFreshPrimary.text, "Prompt fresh-second");
+            assert.equal(afterFreshSecond.providerThreadId, afterFreshPrimary.providerThreadId);
+            assert.equal(afterFreshSecond.nativeThreadId, fresh.nativeThreadId);
+            assert.equal(countOccurrences(afterFreshSecond.text, "Prompt after-fresh-second"), 1);
+            assert.isTrue(afterFreshSecond.text.endsWith("Prompt after-fresh-second"));
+            assert.notInclude(afterFreshSecond.text, "Prompt fresh-second");
+            assert.isEmpty(afterFinal.contextHandoffs);
+          } else {
+            assert.notEqual(beta.providerThreadId, alpha.providerThreadId);
+            assert.notEqual(beta.nativeThreadId, alpha.nativeThreadId);
+            assert.equal(countOccurrences(beta.text, "Prompt alpha-primary"), 1);
+            assert.equal(countOccurrences(beta.text, "Primary alpha reply"), 1);
+            assert.notEqual(afterFreshPrimary.providerThreadId, fresh.providerThreadId);
+            assert.notEqual(afterFreshPrimary.nativeThreadId, fresh.nativeThreadId);
+            assert.equal(countOccurrences(afterFreshPrimary.text, "Prompt fresh-second"), 1);
+            assert.equal(countOccurrences(afterFreshPrimary.text, "Fresh isolated reply"), 1);
+            assert.equal(afterFreshSecond.providerThreadId, fresh.providerThreadId);
+            assert.equal(afterFreshSecond.nativeThreadId, fresh.nativeThreadId);
+            assert.equal(
+              countOccurrences(afterFreshSecond.text, "Prompt queued-primary-after-fresh"),
+              1,
+            );
+            assert.notInclude(afterFreshSecond.text, "Prompt fresh-second");
+            assert.lengthOf(afterFinal.contextHandoffs, 3);
+          }
+        }).pipe(
+          Effect.provide(
+            ProviderReplayHarness.layerWithRegistry(
+              {
+                name: `claude-select-queued-fresh-${mode}`,
+                runtimePolicyOverride: {
+                  cwd,
+                  approvalPolicy: "never",
+                  sandboxPolicy: {
+                    type: "readOnly",
+                    access: { type: "fullAccess" },
+                    networkAccess: false,
+                  },
+                },
+              },
+              layerRegistry,
+            ),
+          ),
+        );
+      }),
+  );
 });

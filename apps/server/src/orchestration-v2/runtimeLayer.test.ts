@@ -7997,6 +7997,217 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
+  it.effect(
+    "handles atomic worktree handoff auto-continuation, skips stopped/ended runs, and rejects superseded runs",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const createLiveThread = (id: string) =>
+          Effect.gen(function* () {
+            const tid = ThreadId.make(id);
+            yield* orchestrator.dispatch({
+              type: "thread.create",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make(`${id}:create`),
+              threadId: tid,
+              projectId: ProjectId.make("restart-project"),
+              title: "Handoff auto-continue",
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: "/tmp/runtime-layer-handoff-base",
+            });
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make(`${id}:start`),
+              threadId: tid,
+              messageId: MessageId.make(`${id}:start-msg`),
+              text: "Start task",
+              attachments: [],
+              modelSelection,
+              dispatchMode: { type: "start_immediately" },
+            });
+            const proj = yield* orchestrator.getThreadProjection(tid);
+            const run = proj.runs[0]!;
+            const now = yield* DateTime.now;
+            yield* eventSink.commitCommand({
+              commandId: CommandId.make(`${id}:running`),
+              threadId: tid,
+              commandType: "provider-runtime.reconcile",
+              acceptedAt: now,
+              events: [
+                {
+                  id: EventId.make(`${id}:running-ev`),
+                  type: "run.updated",
+                  threadId: tid,
+                  runId: run.id,
+                  occurredAt: now,
+                  payload: { ...run, status: "running", startedAt: now },
+                },
+              ],
+              effects: [],
+            });
+            return { tid, run };
+          });
+
+        // 1. Live caller run auto-continues once atomically with no visible user_message.
+        const live = yield* createLiveThread("runtime-layer-handoff-live");
+        const autoCmd = {
+          type: "thread.metadata.update" as const,
+          commandId: CommandId.make("handoff-live-bind"),
+          threadId: live.tid,
+          branch: "feature/handoff-live",
+          worktreePath: "/tmp/ec-handoff-live",
+          expectedWorktreePath: "/tmp/runtime-layer-handoff-base",
+          continuation: {
+            messageId: MessageId.make("handoff-live-msg"),
+            text: "Continue in the new worktree.",
+            sourceRunId: live.run.id,
+          },
+        };
+        const boundLive = yield* orchestrator.dispatch(autoCmd);
+        const retriedLive = yield* orchestrator.dispatch(autoCmd);
+        assert.equal(retriedLive.sequence, boundLive.sequence);
+        const liveProj = yield* orchestrator.getThreadProjection(live.tid);
+        assert.equal(liveProj.thread.worktreePath, "/tmp/ec-handoff-live");
+        assert.lengthOf(liveProj.runs, 2);
+        const autoMsg = liveProj.messages.find((m) => m.id === "handoff-live-msg");
+        assert.isDefined(autoMsg);
+        assert.equal(autoMsg?.creationSource, "server");
+        assert.equal(autoMsg?.notification?.source.kind, "system");
+        assert.isFalse(
+          liveProj.turnItems.some(
+            (item) => item.type === "user_message" && item.messageId === "handoff-live-msg",
+          ),
+        );
+
+        // 2. Stopped caller run binds metadata and skips auto-continuation.
+        const stopped = yield* createLiveThread("runtime-layer-handoff-stopped");
+        yield* orchestrator.dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make("handoff-stop"),
+          threadId: stopped.tid,
+          runId: stopped.run.id,
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make("handoff-stopped-bind"),
+          threadId: stopped.tid,
+          branch: "feature/handoff-stopped",
+          worktreePath: "/tmp/ec-handoff-stopped",
+          expectedWorktreePath: "/tmp/runtime-layer-handoff-base",
+          continuation: {
+            messageId: MessageId.make("handoff-stopped-msg"),
+            text: "Should not queue.",
+            sourceRunId: stopped.run.id,
+          },
+        });
+        const stoppedProj = yield* orchestrator.getThreadProjection(stopped.tid);
+        assert.equal(stoppedProj.thread.worktreePath, "/tmp/ec-handoff-stopped");
+        assert.lengthOf(stoppedProj.runs, 1);
+        assert.isFalse(stoppedProj.messages.some((m) => m.id === "handoff-stopped-msg"));
+
+        // 3. Ended caller run binds metadata and skips auto-continuation.
+        const ended = yield* createLiveThread("runtime-layer-handoff-ended");
+        const endedNow = yield* DateTime.now;
+        yield* eventSink.commitCommand({
+          commandId: CommandId.make("handoff-end"),
+          threadId: ended.tid,
+          commandType: "provider-runtime.reconcile",
+          acceptedAt: endedNow,
+          events: [
+            {
+              id: EventId.make("handoff-end-ev"),
+              type: "run.updated",
+              threadId: ended.tid,
+              runId: ended.run.id,
+              occurredAt: endedNow,
+              payload: { ...ended.run, status: "completed", completedAt: endedNow },
+            },
+          ],
+          effects: [],
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make("handoff-ended-bind"),
+          threadId: ended.tid,
+          branch: "feature/handoff-ended",
+          worktreePath: "/tmp/ec-handoff-ended",
+          expectedWorktreePath: "/tmp/runtime-layer-handoff-base",
+          continuation: {
+            messageId: MessageId.make("handoff-ended-msg"),
+            text: "Should not queue.",
+            sourceRunId: ended.run.id,
+          },
+        });
+        const endedProj = yield* orchestrator.getThreadProjection(ended.tid);
+        assert.equal(endedProj.thread.worktreePath, "/tmp/ec-handoff-ended");
+        assert.lengthOf(endedProj.runs, 1);
+        assert.isFalse(endedProj.messages.some((m) => m.id === "handoff-ended-msg"));
+
+        // 4. Superseded caller run rejects metadata update without changing worktreePath.
+        const superseded = yield* createLiveThread("runtime-layer-handoff-superseded");
+        const supNow = yield* DateTime.now;
+        yield* eventSink.commitCommand({
+          commandId: CommandId.make("handoff-supersede"),
+          threadId: superseded.tid,
+          commandType: "provider-runtime.reconcile",
+          acceptedAt: supNow,
+          events: [
+            {
+              id: EventId.make("handoff-sup-old-ev"),
+              type: "run.updated",
+              threadId: superseded.tid,
+              runId: superseded.run.id,
+              occurredAt: supNow,
+              payload: { ...superseded.run, status: "completed", completedAt: supNow },
+            },
+            {
+              id: EventId.make("handoff-sup-new-ev"),
+              type: "run.created",
+              threadId: superseded.tid,
+              runId: RunId.make("handoff-sup-newer-run"),
+              occurredAt: supNow,
+              payload: {
+                ...superseded.run,
+                id: RunId.make("handoff-sup-newer-run"),
+                ordinal: 2,
+                status: "running",
+                startedAt: supNow,
+                completedAt: null,
+              },
+            },
+          ],
+          effects: [],
+        });
+        const supError = yield* orchestrator
+          .dispatch({
+            type: "thread.metadata.update",
+            commandId: CommandId.make("handoff-superseded-bind"),
+            threadId: superseded.tid,
+            branch: "feature/handoff-superseded",
+            worktreePath: "/tmp/ec-handoff-superseded",
+            expectedWorktreePath: "/tmp/runtime-layer-handoff-base",
+            continuation: {
+              messageId: MessageId.make("handoff-superseded-msg"),
+              text: "Should reject.",
+              sourceRunId: superseded.run.id,
+            },
+          })
+          .pipe(Effect.flip);
+        assert.instanceOf(supError, Orchestrator.OrchestratorDispatchError);
+        const supProj = yield* orchestrator.getThreadProjection(superseded.tid);
+        assert.equal(supProj.thread.worktreePath, "/tmp/runtime-layer-handoff-base");
+        assert.lengthOf(supProj.runs, 2);
+        assert.isFalse(supProj.messages.some((m) => m.id === "handoff-superseded-msg"));
+      }),
+  );
+
   it.effect.each([
     ["failed", "shell", false],
     ["completed", "shell", false],

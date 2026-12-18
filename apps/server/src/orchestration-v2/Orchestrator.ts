@@ -1011,19 +1011,29 @@ function askedForLinkedMachine(
 function metadataUpdateContinuation(
   command: Extract<OrchestrationV2Command, { readonly type: "thread.metadata.update" }>,
 ): Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }> | undefined {
-  return command.continuation === undefined
-    ? undefined
-    : {
-        type: "message.dispatch",
-        commandId: command.commandId,
-        threadId: command.threadId,
-        messageId: command.continuation.messageId,
-        text: command.continuation.text,
-        attachments: [],
-        dispatchMode: { type: "queue_after_active" },
-        createdBy: "agent",
-        creationSource: "mcp",
-      };
+  if (command.continuation === undefined) return undefined;
+  const isAutoContinuation = command.continuation.sourceRunId !== undefined;
+  return {
+    type: "message.dispatch",
+    commandId: command.commandId,
+    threadId: command.threadId,
+    messageId: command.continuation.messageId,
+    text: command.continuation.text,
+    attachments: [],
+    dispatchMode: { type: "queue_after_active" },
+    createdBy: "agent",
+    creationSource: isAutoContinuation ? "server" : "mcp",
+    ...(isAutoContinuation
+      ? {
+          notification: {
+            source: { kind: "system" },
+            outcome: "updated",
+            summary: "Continuing in the new worktree",
+            detail: command.continuation.text,
+          },
+        }
+      : {}),
+  };
 }
 
 // A later command for the first message would leave the new thread committed with no run,
@@ -17422,10 +17432,38 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             });
           }
         }
-        const continuation =
+        let continuation =
           draft === undefined
             ? metadataUpdateContinuation(command)
             : withoutGuestAttribution(draft.message);
+        const sourceRunId = draft === undefined ? command.continuation?.sourceRunId : undefined;
+        if (sourceRunId !== undefined) {
+          const records = yield* projectionStore
+            .getThreadRecords(command.threadId, ["runs"])
+            .pipe(mapDispatchError(command));
+          const source = records.runs.find((run) => run.id === sourceRunId);
+          const superseded =
+            source === undefined ||
+            records.thread.providerInstanceId !== source.providerInstanceId ||
+            records.runs.some(
+              (run) =>
+                run.id !== source.id &&
+                run.status !== "queued" &&
+                !cancelledBeforeStart(run) &&
+                runRanAfter(run, source),
+            );
+          if (superseded) {
+            return yield* new OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              permanentRefusal: true,
+              cause: `Thread ${command.threadId} run ${sourceRunId} was superseded before the metadata update could be applied.`,
+            });
+          }
+          if (!isLiveRun(source) || (yield* stopReachedRun(command, command.threadId, source.id))) {
+            continuation = undefined;
+          }
+        }
         if (continuation !== undefined) yield* refuseNativeSubagentMessage(command);
         yield* dispatchThreadMutation(command, events, effects);
         if (continuation !== undefined) {
