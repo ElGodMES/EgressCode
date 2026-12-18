@@ -5344,4 +5344,1399 @@ describe("UsageService", () => {
         );
       }),
   );
+
+  it.effect(
+    "answers a fresh startup provisional read from the persisted settled daily summary before loading the scan cache, then exact follow-up reflects changes",
+    () =>
+      Effect.gen(function* () {
+        const { transcript, settings, home } = yield* setup;
+        yield* TestClock.setTime(Date.parse("2026-08-02T12:00:00Z"));
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+        const secretCanary = "secret-env-canary-must-not-persist";
+        const configuredSettings = {
+          ...settings,
+          providerInstances: {
+            ...settings.providerInstances,
+            "claude-canary": {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              environment: [{ name: "CANARY_TOKEN", value: secretCanary, sensitive: true }],
+            },
+          },
+        };
+        const claudeOf = (summary: UsageSummary) =>
+          summary.sources.find((source) => source.fingerprint.provider === "claude");
+        const codexOf = (summary: UsageSummary) =>
+          summary.sources.find((source) => source.fingerprint.provider === "codex");
+
+        yield* Effect.gen(function* () {
+          const { stateDir } = yield* ServerConfig.ServerConfig;
+          const baseFs = yield* FileSystem.FileSystem;
+
+          const first = yield* UsageService.make;
+          const settled = yield* first.readSummary(WINDOW);
+          assert.strictEqual(totalOutputTokens(settled), 5);
+          assert.isUndefined(claudeOf(settled)?.refreshing);
+          yield* first.awaitPersisted;
+
+          // Persisted startup summary must exist and never store raw settings or environment secrets.
+          const persistedFiles = (yield* Effect.promise(() => NodeFSP.readdir(stateDir))).filter(
+            (fileName) => fileName.startsWith("usage-settled-daily-summary"),
+          );
+          assert.strictEqual(persistedFiles.length, 1);
+          const rawPersisted = yield* Effect.promise(() =>
+            NodeFSP.readFile(NodePath.join(stateDir, persistedFiles[0]!), "utf8"),
+          );
+          assert.isFalse(rawPersisted.includes(secretCanary));
+
+          // Append new usage while stopped so the exact follow-up must update totals.
+          yield* TestClock.adjust(Duration.minutes(5));
+          yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(2, 7)));
+
+          let scanCacheReads = 0;
+          const countingFs = FileSystem.FileSystem.of({
+            ...baseFs,
+            readFileString: (filePath, encoding) =>
+              Effect.suspend(() => {
+                if (NodePath.basename(filePath) === SCAN_CACHE_FILE_NAME) {
+                  scanCacheReads += 1;
+                }
+                return baseFs.readFileString(filePath, encoding);
+              }),
+          });
+
+          const restarted = yield* UsageService.make.pipe(
+            Effect.provideService(FileSystem.FileSystem, countingFs),
+          );
+
+          const provisional = yield* restarted.readSummary({ ...WINDOW, provisional: true });
+          assert.strictEqual(scanCacheReads, 0);
+          assert.strictEqual(provisional.readAt, settled.readAt);
+          assert.deepStrictEqual(provisional.buckets, settled.buckets);
+          assert.strictEqual(provisional.pricing.status, "cached");
+          assert.strictEqual(provisional.pricing.fetchedAt, settled.pricing.fetchedAt);
+          assert.isTrue(claudeOf(provisional)?.refreshing);
+          assert.isUndefined(codexOf(provisional)?.refreshing);
+
+          const exact = yield* restarted.readSummary({ ...WINDOW, awaitRefresh: true });
+          assert.strictEqual(scanCacheReads, 1);
+          assert.strictEqual(totalOutputTokens(exact), 12);
+          assert.notStrictEqual(exact.readAt, settled.readAt);
+          assert.isUndefined(claudeOf(exact)?.refreshing);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerService({
+              prefix: "usage-service-startup-settled-summary",
+              home,
+              settings: configuredSettings,
+              ratesDocument: COPY_RATES,
+            }),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
+    "invalidates the persisted startup daily summary across restart on cache tampering, deletion, corruption, settings, retention, and rates changes",
+    () =>
+      Effect.gen(function* () {
+        const { transcript, settings, home } = yield* setup;
+        yield* TestClock.setTime(Date.parse("2026-08-02T12:00:00Z"));
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+        let currentRatesDoc: Record<string, unknown> = COPY_RATES;
+        const claudeOf = (summary: UsageSummary) =>
+          summary.sources.find((source) => source.fingerprint.provider === "claude");
+
+        yield* Effect.gen(function* () {
+          const { stateDir } = yield* ServerConfig.ServerConfig;
+          const baseFs = yield* FileSystem.FileSystem;
+          const settingsService = yield* ServerSettings.ServerSettingsService;
+          const scanCachePath = NodePath.join(stateDir, SCAN_CACHE_FILE_NAME);
+          const summaryPath = NodePath.join(stateDir, "usage-settled-daily-summary-v1.json");
+
+          const makeCountingRestart = () =>
+            Effect.gen(function* () {
+              let scanCacheReads = 0;
+              const countingFs = FileSystem.FileSystem.of({
+                ...baseFs,
+                readFileString: (filePath, encoding) =>
+                  Effect.suspend(() => {
+                    if (NodePath.basename(filePath) === SCAN_CACHE_FILE_NAME) {
+                      scanCacheReads += 1;
+                    }
+                    return baseFs.readFileString(filePath, encoding);
+                  }),
+              });
+              const service = yield* UsageService.make.pipe(
+                Effect.provideService(FileSystem.FileSystem, countingFs),
+              );
+              return { service, reads: () => scanCacheReads };
+            });
+
+          const settleAndPersist = () =>
+            Effect.gen(function* () {
+              const service = yield* UsageService.make;
+              const settled = yield* service.readSummary(WINDOW);
+              yield* service.awaitPersisted;
+              return settled;
+            });
+
+          // 1. Non-matching window, single-day, hourly, and modelFilter bypass startup summary.
+          const settled = yield* settleAndPersist();
+          for (const input of [
+            { ...WINDOW, provisional: true, sinceDay: UsageDay.make("2026-07-30") },
+            {
+              ...WINDOW,
+              provisional: true,
+              sinceDay: UsageDay.make("2026-08-01"),
+              untilDay: UsageDay.make("2026-08-01"),
+            },
+            {
+              ...WINDOW,
+              provisional: true,
+              resolution: "hour" as const,
+              sinceTime: "2026-08-01T00:00:00Z",
+              untilTime: "2026-08-02T00:00:00Z",
+            },
+            {
+              ...WINDOW,
+              provisional: true,
+              modelFilter: { include: [{ provider: "claude", model: "claude-fable-5" }] },
+            },
+          ]) {
+            const { service, reads } = yield* makeCountingRestart();
+            yield* service.readSummary(input);
+            yield* service.awaitPersisted;
+            assert.strictEqual(reads(), 1);
+          }
+
+          // 2. Settings change before restart invalidates startup summary via matchKey digest.
+          yield* settleAndPersist();
+          yield* settingsService.updateSettings({
+            usagePriceOverrides: {
+              "claude-fable-5": {
+                inputCostPerMillionTokens: 100,
+                outputCostPerMillionTokens: 200,
+                cacheReadCostPerMillionTokens: 10,
+                cacheWriteCostPerMillionTokens: 100,
+              },
+            },
+          });
+          {
+            const { service, reads } = yield* makeCountingRestart();
+            const repriced = yield* service.readSummary({ ...WINDOW, provisional: true });
+            assert.strictEqual(reads(), 1);
+            assert.isAbove(
+              repriced.buckets.reduce((sum, bucket) => sum + bucket.costUsd, 0),
+              settled.buckets.reduce((sum, bucket) => sum + bucket.costUsd, 0),
+            );
+          }
+          yield* settingsService.updateSettings({
+            usagePriceOverrides: { "claude-fable-5": null },
+          });
+
+          // 3. Retention cutoff advancing into the window invalidates startup summary.
+          yield* settingsService.updateSettings({ usageHistoryRetentionDays: 2 });
+          yield* settleAndPersist();
+          yield* TestClock.adjust(Duration.hours(1));
+          {
+            const { service, reads } = yield* makeCountingRestart();
+            yield* service.readSummary({ ...WINDOW, provisional: true });
+            assert.strictEqual(reads(), 1);
+          }
+          yield* settingsService.updateSettings({ usageHistoryRetentionDays: "unlimited" });
+
+          // 4. Rate refresh without a subsequent exact read invalidates persisted startup summary.
+          {
+            const service = yield* UsageService.make;
+            const beforeRates = yield* service.readSummary(WINDOW);
+            yield* service.awaitPersisted;
+            currentRatesDoc = {
+              "claude-fable-5": {
+                input_cost_per_token: 2e-5,
+                output_cost_per_token: 1e-4,
+              },
+            };
+            yield* TestClock.adjust(Duration.minutes(2));
+            yield* service.refreshRates;
+
+            const { service: restarted, reads } = yield* makeCountingRestart();
+            const afterRates = yield* restarted.readSummary({ ...WINDOW, provisional: true });
+            assert.strictEqual(reads(), 1);
+            assert.isAbove(
+              afterRates.buckets.reduce((sum, bucket) => sum + bucket.costUsd, 0),
+              beforeRates.buckets.reduce((sum, bucket) => sum + bucket.costUsd, 0),
+            );
+          }
+
+          // 5. Corrupt persisted JSON and strict schema violations fall back cleanly.
+          yield* settleAndPersist();
+          const validRaw = yield* Effect.promise(() => NodeFSP.readFile(summaryPath, "utf8"));
+          yield* Effect.promise(() => NodeFSP.writeFile(summaryPath, "{not-valid-json"));
+          {
+            const { service, reads } = yield* makeCountingRestart();
+            const recovered = yield* service.readSummary({ ...WINDOW, provisional: true });
+            assert.strictEqual(reads(), 1);
+            assert.strictEqual(totalOutputTokens(recovered), 5);
+            assert.isTrue(claudeOf(recovered)?.refreshing);
+          }
+          yield* Effect.promise(async () => {
+            const parsed = decodeUnknownJsonString(validRaw) as {
+              summary: { buckets: Array<Record<string, unknown>> };
+            };
+            parsed.summary.buckets.push({ broken: true });
+            await NodeFSP.writeFile(summaryPath, encodeUnknownJsonString(parsed));
+          });
+          {
+            const { service, reads } = yield* makeCountingRestart();
+            const recovered = yield* service.readSummary({ ...WINDOW, provisional: true });
+            assert.strictEqual(reads(), 1);
+            assert.strictEqual(totalOutputTokens(recovered), 5);
+          }
+
+          // 6. Tampered or deleted scan cache invalidates startup summary via file binding.
+          yield* settleAndPersist();
+          yield* Effect.promise(async () => {
+            const document = decodeUnknownJsonString(
+              await NodeFSP.readFile(scanCachePath, "utf8"),
+            ) as { files: Record<string, Record<string, unknown>> };
+            const [entry] = Object.values(document.files);
+            document.files[NodePath.join(NodePath.dirname(transcript), "broken.jsonl")] = {
+              ...entry,
+              r: "broken",
+            };
+            await NodeFSP.writeFile(scanCachePath, encodeUnknownJsonString(document));
+          });
+          {
+            const { service, reads } = yield* makeCountingRestart();
+            const afterTamper = yield* service.readSummary({ ...WINDOW, provisional: true });
+            assert.strictEqual(reads(), 1);
+            assert.isUndefined(claudeOf(afterTamper)?.refreshing);
+          }
+
+          yield* settleAndPersist();
+          yield* Effect.promise(() => NodeFSP.rm(scanCachePath));
+          {
+            const { service, reads } = yield* makeCountingRestart();
+            const afterDelete = yield* service.readSummary({ ...WINDOW, provisional: true });
+            assert.strictEqual(reads(), 1);
+            assert.isUndefined(claudeOf(afterDelete)?.refreshing);
+            assert.strictEqual(totalOutputTokens(afterDelete), 5);
+          }
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerService({
+              prefix: "usage-service-startup-invalidation",
+              home,
+              settings,
+              ratesResponse: () => Effect.succeed(Response.json(currentRatesDoc)),
+            }),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
+    "revalidates Cursor account identity and host identity before reusing a persisted startup summary after restart",
+    () =>
+      Effect.gen(function* () {
+        const { transcript, settings, home } = yield* setup;
+        yield* TestClock.setTime(CURSOR_NOW);
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+
+        let activeApiKey: string | null = "first-account-key";
+        const signIn = () =>
+          activeApiKey === null
+            ? Option.none()
+            : Option.some(
+                new TextEncoder().encode(
+                  encodeUnknownJsonString({
+                    version: 1,
+                    backendUrl: "https://api2.cursor.sh",
+                    apiKey: activeApiKey,
+                    createdAtMs: 0,
+                  }),
+                ),
+              );
+
+        const cursor = makeFakeCursor();
+        cursor.state.accountKey = "account-a";
+        cursor.state.events = [{ timestampMs: CURSOR_NOW - 3 * HOUR_MS, outputTokens: 7 }];
+
+        yield* Effect.gen(function* () {
+          const baseFs = yield* FileSystem.FileSystem;
+
+          const makeCountingCursorRestart = (envOverride?: Record<string, string>) =>
+            Effect.gen(function* () {
+              let scanCacheReads = 0;
+              const countingFs = FileSystem.FileSystem.of({
+                ...baseFs,
+                readFileString: (filePath, encoding) =>
+                  Effect.suspend(() => {
+                    if (NodePath.basename(filePath) === SCAN_CACHE_FILE_NAME) {
+                      scanCacheReads += 1;
+                    }
+                    return baseFs.readFileString(filePath, encoding);
+                  }),
+              });
+              let effect = makeWithCursor(cursor.read).pipe(
+                Effect.provideService(FileSystem.FileSystem, countingFs),
+              );
+              if (envOverride !== undefined) {
+                effect = effect.pipe(Effect.provideService(HostProcess.Environment, envOverride));
+              }
+              const service = yield* effect;
+              return { service, reads: () => scanCacheReads };
+            });
+
+          const first = yield* makeWithCursor(cursor.read);
+          const settled = yield* first.readSummary({ ...WINDOW, awaitRefresh: true });
+          assert.strictEqual(totalOutputTokens(settled), 12);
+          assert.strictEqual(cursorSource(settled)?.fingerprint.volumeId, "account-a");
+          yield* first.awaitPersisted;
+          const callsAfterSettle = cursor.state.calls.length;
+
+          // Same Cursor account on fresh restart reuses persisted summary without loading scan cache.
+          yield* TestClock.adjust(Duration.seconds(30));
+          {
+            const { service, reads } = yield* makeCountingCursorRestart();
+            const reused = yield* service.readSummary({ ...WINDOW, provisional: true });
+            assert.strictEqual(reads(), 0);
+            assert.strictEqual(reused.readAt, settled.readAt);
+            assert.strictEqual(totalOutputTokens(reused), 12);
+            assert.isTrue(cursorSource(reused)?.refreshing);
+            assert.strictEqual(cursor.state.calls.length, callsAfterSettle);
+          }
+
+          // Host identity change invalidates persisted startup summary.
+          {
+            const { service, reads } = yield* makeCountingCursorRestart({
+              ECCODE_HOST_ID: "different-host",
+            });
+            const reloaded = yield* service.readSummary({ ...WINDOW, provisional: true });
+            assert.strictEqual(reads(), 1);
+            assert.strictEqual(
+              reloaded.sources.find((source) => source.fingerprint.provider === "claude")
+                ?.fingerprint.hostId,
+              "different-host",
+            );
+          }
+
+          // Signed-out Cursor account on fresh restart must not reuse account-a's persisted summary.
+          activeApiKey = null;
+          {
+            const { service, reads } = yield* makeCountingCursorRestart();
+            const signedOut = yield* service.readSummary({ ...WINDOW, provisional: true });
+            assert.strictEqual(reads(), 1);
+            assert.isUndefined(cursorSource(signedOut));
+            assert.isFalse(signedOut.buckets.some((bucket) => bucket.provider === "cursor"));
+            assert.strictEqual(totalOutputTokens(signedOut), 5);
+          }
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerService({
+              prefix: "usage-service-startup-cursor-revalidation",
+              home,
+              settings,
+              platform: "darwin",
+              environment: {},
+              secretStore: { get: () => Effect.sync(signIn) },
+            }),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
+    "invalidates persisted startup summary across restart when ANTIGRAVITY_DATA_DIR changes or switches between explicit and default roots while keeping matching roots fast",
+    () =>
+      Effect.gen(function* () {
+        const { transcript, settings, home } = yield* setup;
+        yield* TestClock.setTime(Date.parse("2026-08-02T12:00:00Z"));
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+
+        const rootA = NodePath.join(home, "antigravity-restart-a");
+        const rootB = NodePath.join(home, "antigravity-restart-b");
+        const defaultRoot = NodePath.join(home, ".gemini", "antigravity");
+
+        yield* Effect.promise(async () => {
+          for (const [dir, outputTokens] of [
+            [rootA, 7],
+            [rootB, 13],
+            [defaultRoot, 19],
+          ] as const) {
+            await NodeFSP.mkdir(dir, { recursive: true });
+            const db = new NodeSqlite.DatabaseSync(
+              NodePath.join(dir, `${NodePath.basename(dir)}.db`),
+            );
+            try {
+              db.exec("CREATE TABLE steps (idx INTEGER, metadata BLOB)");
+              const metadata = new Uint8Array([
+                0x4a,
+                4,
+                0x10,
+                100,
+                0x18,
+                outputTokens,
+                ...Buffer.from("420608a087b7d306", "hex"),
+              ]);
+              db.prepare("INSERT INTO steps VALUES (?, ?)").run(0, metadata);
+            } finally {
+              db.close();
+            }
+          }
+        });
+
+        const realRootA = yield* Effect.promise(() => NodeFSP.realpath(rootA));
+        const realRootB = yield* Effect.promise(() => NodeFSP.realpath(rootB));
+        const realDefaultRoot = yield* Effect.promise(() => NodeFSP.realpath(defaultRoot));
+        const antigravitySources = (summary: UsageSummary) =>
+          summary.sources.filter((source) => source.fingerprint.provider === "antigravity");
+
+        const runFreshLaunch = <A, E>(
+          antigravityDataDir: string | undefined,
+          body: (ctx: {
+            readonly service: Effect.Success<typeof UsageService.make>;
+            readonly reads: () => number;
+            readonly stateDir: string;
+          }) => Effect.Effect<A, E>,
+        ) =>
+          Effect.gen(function* () {
+            const { stateDir } = yield* ServerConfig.ServerConfig;
+            const baseFs = yield* FileSystem.FileSystem;
+            let scanCacheReads = 0;
+            const countingFs = FileSystem.FileSystem.of({
+              ...baseFs,
+              readFileString: (filePath, encoding) =>
+                Effect.suspend(() => {
+                  if (NodePath.basename(filePath) === SCAN_CACHE_FILE_NAME) {
+                    scanCacheReads += 1;
+                  }
+                  return baseFs.readFileString(filePath, encoding);
+                }),
+            });
+            const service = yield* UsageService.make.pipe(
+              Effect.provideService(FileSystem.FileSystem, countingFs),
+            );
+            return yield* body({ service, reads: () => scanCacheReads, stateDir });
+          }).pipe(
+            Effect.scoped,
+            Effect.provide(
+              layerService({
+                prefix: "usage-service-startup-antigravity-root",
+                home,
+                settings,
+                ratesDocument: COPY_RATES,
+                environment: { ANTIGRAVITY_DATA_DIR: antigravityDataDir },
+              }),
+            ),
+          );
+
+        const settledA = yield* runFreshLaunch(rootA, ({ service, stateDir }) =>
+          Effect.gen(function* () {
+            const summary = yield* service.readSummary(WINDOW);
+            yield* service.awaitPersisted;
+            const rawPersisted = yield* Effect.promise(() =>
+              NodeFSP.readFile(
+                NodePath.join(stateDir, "usage-settled-daily-summary-v1.json"),
+                "utf8",
+              ),
+            );
+            assert.isFalse(rawPersisted.includes("ANTIGRAVITY_DATA_DIR"));
+            return summary;
+          }),
+        );
+        assert.strictEqual(totalOutputTokens(settledA), 12);
+        assert.deepStrictEqual(
+          antigravitySources(settledA).map((source) => source.fingerprint.resolvedHomePath),
+          [realRootA],
+        );
+
+        // Matching explicit root on fresh restart stays on the fast startup path.
+        yield* TestClock.adjust(Duration.seconds(30));
+        yield* runFreshLaunch(rootA, ({ service, reads }) =>
+          Effect.gen(function* () {
+            const reused = yield* service.readSummary({ ...WINDOW, provisional: true });
+            assert.strictEqual(reads(), 0);
+            assert.strictEqual(reused.readAt, settledA.readAt);
+            assert.strictEqual(totalOutputTokens(reused), 12);
+            assert.deepStrictEqual(
+              antigravitySources(reused).map((source) => source.fingerprint.resolvedHomePath),
+              [realRootA],
+            );
+            assert.isTrue(antigravitySources(reused)[0]?.refreshing);
+          }),
+        );
+
+        // Switched explicit ANTIGRAVITY_DATA_DIR must invalidate and read the new root.
+        yield* runFreshLaunch(rootB, ({ service, reads }) =>
+          Effect.gen(function* () {
+            const switched = yield* service.readSummary({ ...WINDOW, provisional: true });
+            assert.strictEqual(reads(), 1);
+            assert.strictEqual(totalOutputTokens(switched), 18);
+            assert.deepStrictEqual(
+              antigravitySources(switched).map((source) => source.fingerprint.resolvedHomePath),
+              [realRootB],
+            );
+            yield* service.readSummary({ ...WINDOW, awaitRefresh: true });
+            yield* service.awaitPersisted;
+          }),
+        );
+
+        // Matching rootB stays fast after settling on rootB.
+        yield* runFreshLaunch(rootB, ({ service, reads }) =>
+          Effect.gen(function* () {
+            const reusedB = yield* service.readSummary({ ...WINDOW, provisional: true });
+            assert.strictEqual(reads(), 0);
+            assert.strictEqual(totalOutputTokens(reusedB), 18);
+            assert.deepStrictEqual(
+              antigravitySources(reusedB).map((source) => source.fingerprint.resolvedHomePath),
+              [realRootB],
+            );
+          }),
+        );
+
+        // Switching from explicit rootB to unset (default roots) must invalidate.
+        yield* runFreshLaunch(undefined, ({ service, reads }) =>
+          Effect.gen(function* () {
+            const toDefault = yield* service.readSummary({ ...WINDOW, provisional: true });
+            assert.strictEqual(reads(), 1);
+            assert.strictEqual(totalOutputTokens(toDefault), 24);
+            const defaultPaths = antigravitySources(toDefault).map(
+              (source) => source.fingerprint.resolvedHomePath,
+            );
+            assert.include(defaultPaths, realDefaultRoot);
+            assert.notInclude(defaultPaths, realRootB);
+            yield* service.readSummary({ ...WINDOW, awaitRefresh: true });
+            yield* service.awaitPersisted;
+          }),
+        );
+
+        // Staying on unset (default roots) stays fast on fresh restart.
+        yield* runFreshLaunch(undefined, ({ service, reads }) =>
+          Effect.gen(function* () {
+            const reusedDefault = yield* service.readSummary({ ...WINDOW, provisional: true });
+            assert.strictEqual(reads(), 0);
+            assert.strictEqual(totalOutputTokens(reusedDefault), 24);
+            assert.include(
+              antigravitySources(reusedDefault).map(
+                (source) => source.fingerprint.resolvedHomePath,
+              ),
+              realDefaultRoot,
+            );
+          }),
+        );
+
+        // Switching from default roots back to explicit rootA must invalidate.
+        const volumeIdA = yield* runFreshLaunch(rootA, ({ service, reads }) =>
+          Effect.gen(function* () {
+            const backToExplicit = yield* service.readSummary({ ...WINDOW, provisional: true });
+            assert.strictEqual(reads(), 1);
+            assert.strictEqual(totalOutputTokens(backToExplicit), 12);
+            assert.deepStrictEqual(
+              antigravitySources(backToExplicit).map(
+                (source) => source.fingerprint.resolvedHomePath,
+              ),
+              [realRootA],
+            );
+            const settled = yield* service.readSummary({ ...WINDOW, awaitRefresh: true });
+            yield* service.awaitPersisted;
+            const volumeId = antigravitySources(settled)[0]?.fingerprint.volumeId ?? "";
+            assert.notStrictEqual(volumeId, "");
+            return volumeId;
+          }),
+        );
+
+        // Moving a replacement directory into the same configured path while stopped must invalidate daily startup reuse.
+        const rootAAside = NodePath.join(home, "antigravity-restart-a-aside");
+        yield* Effect.promise(async () => {
+          await NodeFSP.rename(rootA, rootAAside);
+          await NodeFSP.rename(rootB, rootA);
+        });
+
+        const swappedVolumeId = yield* runFreshLaunch(rootA, ({ service, reads }) =>
+          Effect.gen(function* () {
+            const afterSwap = yield* service.readSummary({ ...WINDOW, provisional: true });
+            assert.strictEqual(reads(), 1);
+            assert.strictEqual(totalOutputTokens(afterSwap), 18);
+            assert.deepStrictEqual(
+              antigravitySources(afterSwap).map((source) => source.fingerprint.resolvedHomePath),
+              [realRootA],
+            );
+            const nextVolumeId = antigravitySources(afterSwap)[0]?.fingerprint.volumeId ?? "";
+            assert.notStrictEqual(nextVolumeId, "");
+            assert.notStrictEqual(nextVolumeId, volumeIdA);
+            yield* service.readSummary({ ...WINDOW, awaitRefresh: true });
+            yield* service.awaitPersisted;
+            return nextVolumeId;
+          }),
+        );
+
+        // Matching swapped root stays fast after settling.
+        yield* runFreshLaunch(rootA, ({ service, reads }) =>
+          Effect.gen(function* () {
+            const reusedAfterSwap = yield* service.readSummary({ ...WINDOW, provisional: true });
+            assert.strictEqual(reads(), 0);
+            assert.strictEqual(totalOutputTokens(reusedAfterSwap), 18);
+            assert.strictEqual(
+              antigravitySources(reusedAfterSwap)[0]?.fingerprint.volumeId,
+              swappedVolumeId,
+            );
+          }),
+        );
+
+        // Same in-place directory replacement must also invalidate persisted rolling 24h hourly startup reuse.
+        const hourlyWindow: UsageSummaryInput = {
+          timeZone: "UTC",
+          sinceDay: UsageDay.make("2026-08-01"),
+          untilDay: UsageDay.make("2026-08-02"),
+          resolution: "hour",
+          sinceTime: "2026-08-01T06:00:00.000Z",
+          untilTime: "2026-08-02T06:00:00.000Z",
+        };
+        yield* runFreshLaunch(rootA, ({ service }) =>
+          Effect.gen(function* () {
+            const settledHourly = yield* service.readSummary({
+              ...hourlyWindow,
+              awaitRefresh: true,
+            });
+            yield* service.awaitPersisted;
+            assert.strictEqual(totalOutputTokens(settledHourly), 18);
+            assert.strictEqual(
+              antigravitySources(settledHourly)[0]?.fingerprint.volumeId,
+              swappedVolumeId,
+            );
+          }),
+        );
+
+        yield* runFreshLaunch(rootA, ({ service, reads }) =>
+          Effect.gen(function* () {
+            const reusedHourly = yield* service.readSummary({
+              ...hourlyWindow,
+              provisional: true,
+            });
+            assert.strictEqual(reads(), 0);
+            assert.strictEqual(totalOutputTokens(reusedHourly), 18);
+            assert.strictEqual(
+              antigravitySources(reusedHourly)[0]?.fingerprint.volumeId,
+              swappedVolumeId,
+            );
+          }),
+        );
+
+        yield* Effect.promise(async () => {
+          await NodeFSP.rename(rootA, rootB);
+          await NodeFSP.rename(rootAAside, rootA);
+        });
+
+        yield* runFreshLaunch(rootA, ({ service, reads }) =>
+          Effect.gen(function* () {
+            const hourlyAfterSwap = yield* service.readSummary({
+              ...hourlyWindow,
+              provisional: true,
+            });
+            assert.strictEqual(reads(), 1);
+            assert.strictEqual(totalOutputTokens(hourlyAfterSwap), 12);
+            assert.deepStrictEqual(
+              antigravitySources(hourlyAfterSwap).map(
+                (source) => source.fingerprint.resolvedHomePath,
+              ),
+              [realRootA],
+            );
+            assert.strictEqual(
+              antigravitySources(hourlyAfterSwap)[0]?.fingerprint.volumeId,
+              volumeIdA,
+            );
+          }),
+        );
+      }),
+  );
+
+  it.effect.each([
+    {
+      days: 7,
+      sinceDay: UsageDay.make("2026-07-27"),
+      otherSinceDay: UsageDay.make("2026-05-05"),
+      expectedInitialOutput: 5,
+      expectedInitialSessions: 1,
+    },
+    {
+      days: 30,
+      sinceDay: UsageDay.make("2026-07-04"),
+      otherSinceDay: UsageDay.make("2026-07-27"),
+      expectedInitialOutput: 12,
+      expectedInitialSessions: 2,
+    },
+    {
+      days: 90,
+      sinceDay: UsageDay.make("2026-05-05"),
+      otherSinceDay: UsageDay.make("2026-07-04"),
+      expectedInitialOutput: 23,
+      expectedInitialSessions: 3,
+    },
+  ] as const)(
+    "answers a fresh startup provisional read for the $days-day preset as last selected window without loading the scan cache, then exact follow-up reflects changes",
+    ({ days, sinceDay, otherSinceDay, expectedInitialOutput, expectedInitialSessions }) =>
+      Effect.gen(function* () {
+        const { transcript, settings, home } = yield* setup;
+        yield* TestClock.setTime(Date.parse("2026-08-02T12:00:00Z"));
+        const lineAt = (
+          id: number,
+          timestamp: string,
+          outputTokens: number,
+          sessionId: string,
+        ): string =>
+          `${JSON.stringify({
+            type: "assistant",
+            timestamp,
+            requestId: `req_${id}`,
+            sessionId,
+            message: {
+              id: `msg_${id}`,
+              model: "claude-fable-5",
+              usage: { input_tokens: 10, output_tokens: outputTokens },
+            },
+          })}\n`;
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(
+            transcript,
+            [
+              lineAt(1, "2026-08-01T10:00:00Z", 5, "session-7d"),
+              lineAt(2, "2026-07-15T10:00:00Z", 7, "session-30d"),
+              lineAt(3, "2026-06-01T10:00:00Z", 11, "session-90d"),
+            ].join(""),
+          ),
+        );
+
+        const targetWindow: UsageSummaryInput = {
+          sinceDay,
+          untilDay: UsageDay.make("2026-08-02"),
+          timeZone: "UTC",
+        };
+        const otherWindow: UsageSummaryInput = {
+          sinceDay: otherSinceDay,
+          untilDay: UsageDay.make("2026-08-02"),
+          timeZone: "UTC",
+        };
+        const claudeOf = (summary: UsageSummary) =>
+          summary.sources.find((source) => source.fingerprint.provider === "claude");
+
+        yield* Effect.gen(function* () {
+          const { stateDir } = yield* ServerConfig.ServerConfig;
+          const baseFs = yield* FileSystem.FileSystem;
+
+          const makeCountingRestart = () =>
+            Effect.gen(function* () {
+              let scanCacheReads = 0;
+              const countingFs = FileSystem.FileSystem.of({
+                ...baseFs,
+                readFileString: (filePath, encoding) =>
+                  Effect.suspend(() => {
+                    if (NodePath.basename(filePath) === SCAN_CACHE_FILE_NAME) {
+                      scanCacheReads += 1;
+                    }
+                    return baseFs.readFileString(filePath, encoding);
+                  }),
+              });
+              const service = yield* UsageService.make.pipe(
+                Effect.provideService(FileSystem.FileSystem, countingFs),
+              );
+              return { service, reads: () => scanCacheReads };
+            });
+
+          // Settle a different preset first, then settle the target preset as last selected.
+          const first = yield* UsageService.make;
+          yield* first.readSummary(otherWindow);
+          const settled = yield* first.readSummary(targetWindow);
+          assert.strictEqual(totalOutputTokens(settled), expectedInitialOutput);
+          assert.strictEqual(claudeOf(settled)?.distinctSessions, expectedInitialSessions);
+          yield* first.awaitPersisted;
+
+          const snapshotFiles = (yield* Effect.promise(() => NodeFSP.readdir(stateDir))).filter(
+            (fileName) => fileName.startsWith("usage-settled-"),
+          );
+          assert.strictEqual(snapshotFiles.length, 1);
+
+          // Append usage while stopped so exact follow-up must update totals.
+          yield* TestClock.adjust(Duration.minutes(5));
+          yield* Effect.promise(() =>
+            NodeFSP.appendFile(transcript, lineAt(4, "2026-08-02T12:03:00Z", 13, "session-new")),
+          );
+
+          // Matching last-selected preset on fresh restart answers with zero scan-cache reads.
+          const { service: restarted, reads } = yield* makeCountingRestart();
+          const provisional = yield* restarted.readSummary({ ...targetWindow, provisional: true });
+          assert.strictEqual(reads(), 0);
+          assert.strictEqual(provisional.sinceDay, targetWindow.sinceDay);
+          assert.strictEqual(provisional.untilDay, targetWindow.untilDay);
+          assert.strictEqual(provisional.readAt, settled.readAt);
+          assert.strictEqual(totalOutputTokens(provisional), expectedInitialOutput);
+          assert.strictEqual(claudeOf(provisional)?.distinctSessions, expectedInitialSessions);
+          assert.strictEqual(provisional.pricing.status, "cached");
+          assert.isTrue(claudeOf(provisional)?.refreshing);
+
+          // A different preset on fresh restart must miss the last-selected snapshot.
+          {
+            const { service: otherRestarted, reads: otherReads } = yield* makeCountingRestart();
+            yield* otherRestarted.readSummary({ ...otherWindow, provisional: true });
+            assert.strictEqual(otherReads(), 1);
+          }
+
+          const exact = yield* restarted.readSummary({ ...targetWindow, awaitRefresh: true });
+          assert.strictEqual(reads(), 1);
+          assert.strictEqual(totalOutputTokens(exact), expectedInitialOutput + 13);
+          assert.strictEqual(claudeOf(exact)?.distinctSessions, expectedInitialSessions + 1);
+          assert.isUndefined(claudeOf(exact)?.refreshing);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerService({
+              prefix: `usage-service-startup-preset-${days}d`,
+              home,
+              settings,
+              ratesDocument: COPY_RATES,
+            }),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
+    "answers a fresh startup provisional Past 24h read after the minute advances without loading the scan cache, recomputing rolling bins, costs, distinct sessions, and dedupe before exact follow-up",
+    () =>
+      Effect.gen(function* () {
+        const { transcript, settings, home } = yield* setup;
+        yield* TestClock.setTime(Date.parse("2026-08-02T12:00:00Z"));
+        const secretCanary = "secret-hourly-env-canary-must-not-persist";
+        const configuredSettings = {
+          ...settings,
+          providerInstances: {
+            ...settings.providerInstances,
+            "claude-canary": {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              environment: [{ name: "CANARY_TOKEN", value: secretCanary, sensitive: true }],
+            },
+          },
+        };
+        const makeRecordLine = (args: {
+          readonly id: string;
+          readonly timestamp: string;
+          readonly outputTokens: number;
+          readonly sessionId: string;
+          readonly inputTokens?: number;
+        }): string =>
+          `${JSON.stringify({
+            type: "assistant",
+            timestamp: args.timestamp,
+            requestId: `req_${args.id}`,
+            sessionId: args.sessionId,
+            message: {
+              id: `msg_${args.id}`,
+              model: "claude-fable-5",
+              usage: {
+                input_tokens: args.inputTokens ?? 10,
+                output_tokens: args.outputTokens,
+              },
+            },
+          })}\n`;
+
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(
+            transcript,
+            [
+              // Expiring single record (before 12:05 after minute advances).
+              makeRecordLine({
+                id: "exp",
+                timestamp: "2026-08-01T12:02:00.000Z",
+                outputTokens: 5,
+                sessionId: "session-expiring",
+              }),
+              // Keyed message whose first copy expires at 12:03 while second copy sits at 12:10;
+              // after advancing to 12:05 it must stay dropped, never resurrecting the 12:10 copy.
+              makeRecordLine({
+                id: "dup_exp",
+                timestamp: "2026-08-01T12:03:00.000Z",
+                outputTokens: 2,
+                sessionId: "session-expiring",
+              }),
+              makeRecordLine({
+                id: "dup_exp",
+                timestamp: "2026-08-01T12:10:00.000Z",
+                outputTokens: 9,
+                sessionId: "session-expiring",
+              }),
+              // Out-of-window first copy at 11:00 suppresses the in-window 15:00 copy at both T0 and T1.
+              makeRecordLine({
+                id: "old_sup",
+                timestamp: "2026-08-01T11:00:00.000Z",
+                outputTokens: 40,
+                sessionId: "session-old",
+              }),
+              makeRecordLine({
+                id: "old_sup",
+                timestamp: "2026-08-01T15:00:00.000Z",
+                outputTokens: 40,
+                sessionId: "session-old",
+              }),
+              // Same 13:00 bin at T0, splits into 12:05 and 13:05 bins at T1.
+              makeRecordLine({
+                id: "split_a",
+                timestamp: "2026-08-01T13:02:00.000Z",
+                outputTokens: 7,
+                sessionId: "session-keep",
+              }),
+              makeRecordLine({
+                id: "split_b",
+                timestamp: "2026-08-01T13:10:00.000Z",
+                outputTokens: 3,
+                sessionId: "session-keep",
+              }),
+              makeRecordLine({
+                id: "split_b",
+                timestamp: "2026-08-01T13:11:00.000Z",
+                outputTokens: 11,
+                sessionId: "session-keep",
+              }),
+              // Recent record that stays in the final rolling bin.
+              makeRecordLine({
+                id: "recent",
+                timestamp: "2026-08-02T11:30:00.000Z",
+                outputTokens: 13,
+                sessionId: "session-keep-2",
+              }),
+            ].join(""),
+          ),
+        );
+
+        const windowT0: UsageSummaryInput = {
+          sinceDay: UsageDay.make("2026-08-01"),
+          untilDay: UsageDay.make("2026-08-02"),
+          timeZone: "UTC",
+          resolution: "hour",
+          sinceTime: "2026-08-01T12:00:00.000Z",
+          untilTime: "2026-08-02T12:00:00.000Z",
+        };
+        const windowT1: UsageSummaryInput = {
+          sinceDay: UsageDay.make("2026-08-01"),
+          untilDay: UsageDay.make("2026-08-02"),
+          timeZone: "UTC",
+          resolution: "hour",
+          sinceTime: "2026-08-01T12:05:00.000Z",
+          untilTime: "2026-08-02T12:05:00.000Z",
+        };
+        const claudeOf = (summary: UsageSummary) =>
+          summary.sources.find((source) => source.fingerprint.provider === "claude");
+
+        yield* Effect.gen(function* () {
+          const { stateDir } = yield* ServerConfig.ServerConfig;
+          const baseFs = yield* FileSystem.FileSystem;
+
+          // Seed a daily snapshot first to verify settling Past 24h replaces it (bounded 1 snapshot).
+          const first = yield* UsageService.make;
+          yield* first.readSummary(WINDOW);
+          yield* first.awaitPersisted;
+          const settled = yield* first.readSummary(windowT0);
+          assert.strictEqual(totalOutputTokens(settled), 5 + 9 + 7 + 11 + 13);
+          assert.strictEqual(claudeOf(settled)?.distinctSessions, 3);
+          yield* first.awaitPersisted;
+
+          const snapshotFiles = (yield* Effect.promise(() => NodeFSP.readdir(stateDir))).filter(
+            (fileName) => fileName.startsWith("usage-settled-"),
+          );
+          assert.strictEqual(snapshotFiles.length, 1);
+          assert.isTrue(snapshotFiles[0]!.startsWith("usage-settled-hourly-summary"));
+          const rawPersisted = yield* Effect.promise(() =>
+            NodeFSP.readFile(NodePath.join(stateDir, snapshotFiles[0]!), "utf8"),
+          );
+          assert.isFalse(rawPersisted.includes(secretCanary));
+
+          // Advance 5 minutes and append new usage while stopped.
+          yield* TestClock.adjust(Duration.minutes(5));
+          yield* Effect.promise(() =>
+            NodeFSP.appendFile(
+              transcript,
+              makeRecordLine({
+                id: "new",
+                timestamp: "2026-08-02T12:03:00.000Z",
+                outputTokens: 19,
+                sessionId: "session-new",
+              }),
+            ),
+          );
+
+          let scanCacheReads = 0;
+          const countingFs = FileSystem.FileSystem.of({
+            ...baseFs,
+            readFileString: (filePath, encoding) =>
+              Effect.suspend(() => {
+                if (NodePath.basename(filePath) === SCAN_CACHE_FILE_NAME) {
+                  scanCacheReads += 1;
+                }
+                return baseFs.readFileString(filePath, encoding);
+              }),
+          });
+          const restarted = yield* UsageService.make.pipe(
+            Effect.provideService(FileSystem.FileSystem, countingFs),
+          );
+
+          const provisional = yield* restarted.readSummary({ ...windowT1, provisional: true });
+          assert.strictEqual(scanCacheReads, 0);
+          assert.strictEqual(provisional.readAt, settled.readAt);
+          assert.strictEqual(provisional.sinceDay, windowT1.sinceDay);
+          assert.strictEqual(provisional.untilDay, windowT1.untilDay);
+          assert.strictEqual(provisional.pricing.status, "cached");
+          assert.strictEqual(provisional.pricing.fetchedAt, settled.pricing.fetchedAt);
+          assert.isTrue(claudeOf(provisional)?.refreshing);
+          assert.strictEqual(claudeOf(provisional)?.distinctSessions, 2);
+          assert.strictEqual(totalOutputTokens(provisional), 7 + 11 + 13);
+          assert.deepStrictEqual(
+            provisional.buckets.map((bucket) => ({
+              hourStart: bucket.hourStart,
+              output: bucket.totals.outputTokens,
+              sessions: bucket.sessions,
+            })),
+            [
+              { hourStart: "2026-08-01T12:05:00.000Z", output: 7, sessions: 1 },
+              { hourStart: "2026-08-01T13:05:00.000Z", output: 11, sessions: 1 },
+              { hourStart: "2026-08-02T11:05:00.000Z", output: 13, sessions: 1 },
+            ],
+          );
+          assert.isAbove(
+            provisional.buckets.reduce((sum, bucket) => sum + bucket.costUsd, 0),
+            0,
+          );
+
+          // Exact follow-up loads scan cache and picks up the appended record.
+          const exact = yield* restarted.readSummary({ ...windowT1, awaitRefresh: true });
+          assert.strictEqual(scanCacheReads, 1);
+          assert.notStrictEqual(exact.readAt, settled.readAt);
+          assert.isUndefined(claudeOf(exact)?.refreshing);
+          assert.strictEqual(claudeOf(exact)?.distinctSessions, 3);
+          assert.strictEqual(totalOutputTokens(exact), 7 + 11 + 13 + 19);
+          assert.deepStrictEqual(
+            exact.buckets.map((bucket) => ({
+              hourStart: bucket.hourStart,
+              output: bucket.totals.outputTokens,
+              sessions: bucket.sessions,
+            })),
+            [
+              { hourStart: "2026-08-01T12:05:00.000Z", output: 7, sessions: 1 },
+              { hourStart: "2026-08-01T13:05:00.000Z", output: 11, sessions: 1 },
+              { hourStart: "2026-08-02T11:05:00.000Z", output: 32, sessions: 2 },
+            ],
+          );
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerService({
+              prefix: "usage-service-startup-rolling-24h",
+              home,
+              settings: configuredSettings,
+              ratesDocument: COPY_RATES,
+            }),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
+    "isolates and invalidates persisted rolling 24h startup snapshots on daily/filtered requests, earlier or expired bounds, tampering, corruption, settings, retention, and rates changes",
+    () =>
+      Effect.gen(function* () {
+        const { transcript, settings, home } = yield* setup;
+        yield* TestClock.setTime(Date.parse("2026-08-02T23:55:00Z"));
+        const makeRecordLine = (id: number, timestamp: string, outputTokens: number): string =>
+          `${JSON.stringify({
+            type: "assistant",
+            timestamp,
+            requestId: `req_${id}`,
+            sessionId: `session-${id}`,
+            message: {
+              id: `msg_${id}`,
+              model: "claude-fable-5",
+              usage: { input_tokens: 10, output_tokens: outputTokens },
+            },
+          })}\n`;
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(
+            transcript,
+            [
+              makeRecordLine(1, "2026-08-01T23:58:00.000Z", 5),
+              makeRecordLine(2, "2026-08-02T22:15:00.000Z", 7),
+            ].join(""),
+          ),
+        );
+
+        const windowBeforeMidnight: UsageSummaryInput = {
+          sinceDay: UsageDay.make("2026-08-01"),
+          untilDay: UsageDay.make("2026-08-02"),
+          timeZone: "UTC",
+          resolution: "hour",
+          sinceTime: "2026-08-01T23:55:00.000Z",
+          untilTime: "2026-08-02T23:55:00.000Z",
+        };
+        const windowAfterMidnight: UsageSummaryInput = {
+          sinceDay: UsageDay.make("2026-08-02"),
+          untilDay: UsageDay.make("2026-08-03"),
+          timeZone: "UTC",
+          resolution: "hour",
+          sinceTime: "2026-08-02T00:05:00.000Z",
+          untilTime: "2026-08-03T00:05:00.000Z",
+        };
+        let currentRatesDoc: Record<string, unknown> = COPY_RATES;
+        const claudeOf = (summary: UsageSummary) =>
+          summary.sources.find((source) => source.fingerprint.provider === "claude");
+
+        yield* Effect.gen(function* () {
+          const { stateDir } = yield* ServerConfig.ServerConfig;
+          const baseFs = yield* FileSystem.FileSystem;
+          const settingsService = yield* ServerSettings.ServerSettingsService;
+          const scanCachePath = NodePath.join(stateDir, SCAN_CACHE_FILE_NAME);
+          const hourlySummaryPath = NodePath.join(stateDir, "usage-settled-hourly-summary-v1.json");
+
+          const makeCountingRestart = () =>
+            Effect.gen(function* () {
+              let scanCacheReads = 0;
+              const countingFs = FileSystem.FileSystem.of({
+                ...baseFs,
+                readFileString: (filePath, encoding) =>
+                  Effect.suspend(() => {
+                    if (NodePath.basename(filePath) === SCAN_CACHE_FILE_NAME) {
+                      scanCacheReads += 1;
+                    }
+                    return baseFs.readFileString(filePath, encoding);
+                  }),
+              });
+              const service = yield* UsageService.make.pipe(
+                Effect.provideService(FileSystem.FileSystem, countingFs),
+              );
+              return { service, reads: () => scanCacheReads };
+            });
+
+          const settleHourly = () =>
+            Effect.gen(function* () {
+              const service = yield* UsageService.make;
+              const settled = yield* service.readSummary(windowBeforeMidnight);
+              yield* service.awaitPersisted;
+              return settled;
+            });
+
+          // 1. Midnight rollover stays fast with updated sinceDay/untilDay and drops expired record.
+          yield* settleHourly();
+          {
+            const { service, reads } = yield* makeCountingRestart();
+            const rolled = yield* service.readSummary({
+              ...windowAfterMidnight,
+              provisional: true,
+            });
+            assert.strictEqual(reads(), 0);
+            assert.strictEqual(rolled.sinceDay, UsageDay.make("2026-08-02"));
+            assert.strictEqual(rolled.untilDay, UsageDay.make("2026-08-03"));
+            assert.strictEqual(totalOutputTokens(rolled), 7);
+            assert.strictEqual(claudeOf(rolled)?.distinctSessions, 1);
+            assert.isTrue(claudeOf(rolled)?.refreshing);
+          }
+
+          // 2. Daily, filtered, earlier-start, and fully-expired windows bypass hourly snapshot.
+          for (const input of [
+            { ...WINDOW, provisional: true },
+            {
+              ...windowBeforeMidnight,
+              provisional: true,
+              modelFilter: { include: [{ provider: "claude", model: "claude-fable-5" }] },
+            },
+            {
+              ...windowBeforeMidnight,
+              provisional: true,
+              sinceTime: "2026-08-01T23:50:00.000Z",
+              untilTime: "2026-08-02T23:50:00.000Z",
+            },
+            {
+              sinceDay: UsageDay.make("2026-08-03"),
+              untilDay: UsageDay.make("2026-08-04"),
+              timeZone: "UTC",
+              resolution: "hour" as const,
+              sinceTime: "2026-08-03T00:00:00.000Z",
+              untilTime: "2026-08-04T00:00:00.000Z",
+              provisional: true,
+            },
+          ]) {
+            yield* settleHourly();
+            const { service, reads } = yield* makeCountingRestart();
+            yield* service.readSummary(input);
+            assert.strictEqual(reads(), 1);
+          }
+
+          // 3. Settings change invalidates hourly snapshot.
+          const settled = yield* settleHourly();
+          yield* settingsService.updateSettings({
+            usagePriceOverrides: {
+              "claude-fable-5": {
+                inputCostPerMillionTokens: 100,
+                outputCostPerMillionTokens: 200,
+                cacheReadCostPerMillionTokens: 10,
+                cacheWriteCostPerMillionTokens: 100,
+              },
+            },
+          });
+          {
+            const { service, reads } = yield* makeCountingRestart();
+            const repriced = yield* service.readSummary({
+              ...windowBeforeMidnight,
+              provisional: true,
+            });
+            assert.strictEqual(reads(), 1);
+            assert.isAbove(
+              repriced.buckets.reduce((sum, bucket) => sum + bucket.costUsd, 0),
+              settled.buckets.reduce((sum, bucket) => sum + bucket.costUsd, 0),
+            );
+          }
+          yield* settingsService.updateSettings({
+            usagePriceOverrides: { "claude-fable-5": null },
+          });
+
+          // 4. Retention cutoff advancing inside window+slack invalidates hourly snapshot.
+          yield* settingsService.updateSettings({ usageHistoryRetentionDays: 2 });
+          yield* settleHourly();
+          yield* TestClock.adjust(Duration.hours(1));
+          {
+            const { service, reads } = yield* makeCountingRestart();
+            yield* service.readSummary({ ...windowAfterMidnight, provisional: true });
+            assert.strictEqual(reads(), 1);
+          }
+          yield* settingsService.updateSettings({ usageHistoryRetentionDays: "unlimited" });
+
+          // 5. Rate refresh invalidates persisted hourly snapshot.
+          {
+            const service = yield* UsageService.make;
+            const beforeRates = yield* service.readSummary(windowBeforeMidnight);
+            yield* service.awaitPersisted;
+            currentRatesDoc = {
+              "claude-fable-5": {
+                input_cost_per_token: 2e-5,
+                output_cost_per_token: 1e-4,
+              },
+            };
+            yield* TestClock.adjust(Duration.minutes(2));
+            yield* service.refreshRates;
+
+            const { service: restarted, reads } = yield* makeCountingRestart();
+            const afterRates = yield* restarted.readSummary({
+              ...windowBeforeMidnight,
+              provisional: true,
+            });
+            assert.strictEqual(reads(), 1);
+            assert.isAbove(
+              afterRates.buckets.reduce((sum, bucket) => sum + bucket.costUsd, 0),
+              beforeRates.buckets.reduce((sum, bucket) => sum + bucket.costUsd, 0),
+            );
+          }
+
+          // 6. Corrupt hourly snapshot JSON and out-of-range record index fall back cleanly.
+          yield* settleHourly();
+          const validRaw = yield* Effect.promise(() => NodeFSP.readFile(hourlySummaryPath, "utf8"));
+          yield* Effect.promise(() => NodeFSP.writeFile(hourlySummaryPath, "{broken"));
+          {
+            const { service, reads } = yield* makeCountingRestart();
+            const recovered = yield* service.readSummary({
+              ...windowBeforeMidnight,
+              provisional: true,
+            });
+            assert.strictEqual(reads(), 1);
+            assert.strictEqual(totalOutputTokens(recovered), 12);
+          }
+          yield* Effect.promise(async () => {
+            const parsed = decodeUnknownJsonString(validRaw) as {
+              records: Array<Array<unknown>>;
+            };
+            parsed.records[0]![2] = 999;
+            await NodeFSP.writeFile(hourlySummaryPath, encodeUnknownJsonString(parsed));
+          });
+          {
+            const { service, reads } = yield* makeCountingRestart();
+            const recovered = yield* service.readSummary({
+              ...windowBeforeMidnight,
+              provisional: true,
+            });
+            assert.strictEqual(reads(), 1);
+            assert.strictEqual(totalOutputTokens(recovered), 12);
+          }
+
+          // 7. Tampered or deleted scan cache invalidates hourly snapshot via file binding.
+          yield* settleHourly();
+          yield* Effect.promise(async () => {
+            const document = decodeUnknownJsonString(
+              await NodeFSP.readFile(scanCachePath, "utf8"),
+            ) as { files: Record<string, Record<string, unknown>> };
+            const [entry] = Object.values(document.files);
+            document.files[NodePath.join(NodePath.dirname(transcript), "broken.jsonl")] = {
+              ...entry,
+              r: "broken",
+            };
+            await NodeFSP.writeFile(scanCachePath, encodeUnknownJsonString(document));
+          });
+          {
+            const { service, reads } = yield* makeCountingRestart();
+            const afterTamper = yield* service.readSummary({
+              ...windowBeforeMidnight,
+              provisional: true,
+            });
+            assert.strictEqual(reads(), 1);
+            assert.strictEqual(totalOutputTokens(afterTamper), 12);
+          }
+
+          yield* settleHourly();
+          yield* Effect.promise(() => NodeFSP.rm(scanCachePath));
+          {
+            const { service, reads } = yield* makeCountingRestart();
+            const afterDelete = yield* service.readSummary({
+              ...windowBeforeMidnight,
+              provisional: true,
+            });
+            assert.strictEqual(reads(), 1);
+            assert.strictEqual(totalOutputTokens(afterDelete), 12);
+          }
+
+          // 8. Runtime source root env change (ANTIGRAVITY_DATA_DIR) invalidates hourly snapshot.
+          yield* settleHourly();
+          {
+            let scanCacheReads = 0;
+            const countingFs = FileSystem.FileSystem.of({
+              ...baseFs,
+              readFileString: (filePath, encoding) =>
+                Effect.suspend(() => {
+                  if (NodePath.basename(filePath) === SCAN_CACHE_FILE_NAME) {
+                    scanCacheReads += 1;
+                  }
+                  return baseFs.readFileString(filePath, encoding);
+                }),
+            });
+            const switched = yield* UsageService.make.pipe(
+              Effect.provideService(FileSystem.FileSystem, countingFs),
+              Effect.provideService(HostProcess.Environment, {
+                ANTIGRAVITY_DATA_DIR: NodePath.join(home, "antigravity-other-hourly"),
+              }),
+            );
+            const afterEnv = yield* switched.readSummary({
+              ...windowBeforeMidnight,
+              provisional: true,
+            });
+            assert.strictEqual(scanCacheReads, 1);
+            assert.strictEqual(totalOutputTokens(afterEnv), 12);
+          }
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerService({
+              prefix: "usage-service-startup-rolling-24h-invalidation",
+              home,
+              settings,
+              ratesResponse: () => Effect.succeed(Response.json(currentRatesDoc)),
+            }),
+          ),
+        );
+      }),
+  );
 });

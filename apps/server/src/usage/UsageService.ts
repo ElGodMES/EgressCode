@@ -1,11 +1,17 @@
 import {
+  NonNegativeInt,
   type ProviderInstanceConfig,
   ProviderInstanceId,
+  TrimmedNonEmptyString,
   USAGE_CONTRACT_VERSION,
   type ServerSettings as ServerSettingsValue,
+  UsageBucket,
+  type UsageCategoryCost,
+  UsageDay,
+  UsageModelFilter,
+  UsagePricing,
   type UsageProviderKind,
-  type UsageSource,
-  type UsagePricing,
+  UsageSource,
   type UsageSummary,
   type UsageSummaryInput,
   UsageReadError,
@@ -39,8 +45,14 @@ import type {
   ProviderUsageInstance,
   TranscriptUsageFormat,
   UsageRecord,
+  UsageSpeed,
 } from "@egresscode/provider-core/server/usage";
-import { canonicalModelFilter, resolveModelAliases, UsageAggregator } from "./usageAggregation.ts";
+import {
+  canonicalModelFilter,
+  mergeUsageCopies,
+  resolveModelAliases,
+  UsageAggregator,
+} from "./usageAggregation.ts";
 import type { ThreadPricing } from "./threadUsage.ts";
 import {
   createOverrideRateTable,
@@ -124,6 +136,404 @@ const decodeScanCacheFile = Schema.decodeUnknownEffect(ScanCacheJson);
 const encodeUsageRecordKey = Schema.encodeSync(ScanCacheJson);
 const CachedSource = Schema.Struct({ dir: Schema.String, volumeId: Schema.String });
 
+const SETTLED_DAILY_SUMMARY_VERSION = 1 as const;
+const SETTLED_DAILY_SUMMARY_FILE_NAME = "usage-settled-daily-summary-v1.json";
+const SETTLED_HOURLY_SUMMARY_VERSION = 1 as const;
+const SETTLED_HOURLY_SUMMARY_FILE_NAME = "usage-settled-hourly-summary-v1.json";
+const MAX_SETTLED_HOURLY_RECORDS = 50_000;
+const HOURLY_SPEEDS: readonly UsageSpeed[] = ["standard", "fast", "ultrafast"];
+
+const FileStatBinding = Schema.Struct({
+  size: NonNegativeInt,
+  mtimeMs: Schema.Finite,
+});
+type FileStatBinding = typeof FileStatBinding.Type;
+
+const StrictUsageSummary = Schema.Struct({
+  contractVersion: Schema.Literal(USAGE_CONTRACT_VERSION),
+  readAt: Schema.String,
+  timeZone: TrimmedNonEmptyString,
+  sinceDay: UsageDay,
+  untilDay: UsageDay,
+  buckets: Schema.Array(UsageBucket),
+  sources: Schema.Array(UsageSource),
+  pricing: UsagePricing,
+  scanDurationMs: NonNegativeInt,
+  modelFilter: Schema.optional(UsageModelFilter),
+});
+
+const PersistedSettledDailySummary = Schema.Struct({
+  version: Schema.Literal(SETTLED_DAILY_SUMMARY_VERSION),
+  matchKey: TrimmedNonEmptyString,
+  hostId: TrimmedNonEmptyString,
+  retainedSinceMs: Schema.Finite,
+  transcriptIdentity: Schema.String,
+  cursorSourceIdentities: Schema.Array(Schema.String),
+  contributingSourceIndices: Schema.Array(NonNegativeInt),
+  scanCacheFileName: Schema.Literal(SCAN_CACHE_FILE_NAME),
+  scanCache: FileStatBinding,
+  ratesCache: Schema.NullOr(FileStatBinding),
+  summary: StrictUsageSummary,
+});
+type PersistedSettledDailySummary = typeof PersistedSettledDailySummary.Type;
+
+const decodePersistedSettledDailySummary = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(PersistedSettledDailySummary),
+);
+const encodePersistedSettledDailySummary = Schema.encodeEffect(
+  Schema.fromJsonString(PersistedSettledDailySummary),
+);
+
+const PersistedSettledHourlySummary = Schema.Struct({
+  version: Schema.Literal(SETTLED_HOURLY_SUMMARY_VERSION),
+  contractVersion: Schema.Literal(USAGE_CONTRACT_VERSION),
+  matchKey: TrimmedNonEmptyString,
+  hostId: TrimmedNonEmptyString,
+  sinceTimeMs: Schema.Finite,
+  untilTimeMs: Schema.Finite,
+  windowStartMs: Schema.Finite,
+  retentionCutoffMs: Schema.Finite,
+  readAt: Schema.String,
+  transcriptIdentity: Schema.String,
+  cursorSourceIdentities: Schema.Array(Schema.String),
+  scanCacheFileName: Schema.Literal(SCAN_CACHE_FILE_NAME),
+  scanCache: FileStatBinding,
+  ratesCache: Schema.NullOr(FileStatBinding),
+  pricing: UsagePricing,
+  sources: Schema.Array(UsageSource),
+  models: Schema.Array(Schema.String),
+  sessions: Schema.Array(Schema.String),
+  records: Schema.Array(Schema.Unknown),
+});
+type PersistedSettledHourlySummary = typeof PersistedSettledHourlySummary.Type;
+
+const decodePersistedSettledHourlySummary = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(PersistedSettledHourlySummary),
+);
+const encodePersistedSettledHourlySummary = Schema.encodeEffect(
+  Schema.fromJsonString(PersistedSettledHourlySummary),
+);
+
+interface HourlySubsetEntry {
+  readonly sourceIndex: number;
+  readonly record: UsageRecord;
+}
+
+function sameFileStatBinding(
+  expected: FileStatBinding | null,
+  actual: FileStatBinding | null,
+): boolean {
+  if (expected === null || actual === null) return expected === actual;
+  return expected.size === actual.size && Object.is(expected.mtimeMs, actual.mtimeMs);
+}
+
+function isSafeNonNegativeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function validatePersistedSourcesAndPricing(args: {
+  readonly sources: readonly UsageSource[];
+  readonly cursorSourceIdentities: readonly string[];
+  readonly pricing: UsagePricing;
+  readonly ratesCache: FileStatBinding | null;
+}): boolean {
+  const expectedCursorIdentities: string[] = [];
+  for (const source of args.sources) {
+    if (source.refreshing === true || source.status === "partial") return false;
+    if (source.fingerprint.provider === "cursor") {
+      if (source.status !== "ok" || source.fingerprint.volumeId.length === 0) return false;
+      expectedCursorIdentities.push(
+        `${source.fingerprint.resolvedHomePath}\0${source.fingerprint.volumeId}`,
+      );
+    }
+  }
+  if (expectedCursorIdentities.length !== args.cursorSourceIdentities.length) return false;
+  for (let index = 0; index < expectedCursorIdentities.length; index += 1) {
+    if (expectedCursorIdentities[index] !== args.cursorSourceIdentities[index]) return false;
+  }
+  if (args.pricing.fetchedAt === null) {
+    if (args.ratesCache !== null || args.pricing.status !== "unavailable") return false;
+  } else if (args.ratesCache === null) {
+    return false;
+  }
+  return true;
+}
+
+function isValidPersistedSettledDailySummary(value: PersistedSettledDailySummary): boolean {
+  const { summary, contributingSourceIndices, cursorSourceIdentities, ratesCache } = value;
+  if (summary.sinceDay >= summary.untilDay || summary.buckets.length === 0) return false;
+  if (contributingSourceIndices.length === 0) return false;
+  const seenIndices = new Set<number>();
+  for (const index of contributingSourceIndices) {
+    if (index >= summary.sources.length || seenIndices.has(index)) return false;
+    seenIndices.add(index);
+  }
+  return validatePersistedSourcesAndPricing({
+    sources: summary.sources,
+    cursorSourceIdentities,
+    pricing: summary.pricing,
+    ratesCache,
+  });
+}
+
+function smallestGrokCopy(held: UsageRecord, copy: UsageRecord): UsageRecord {
+  const a = held.totals;
+  const b = copy.totals;
+  const reportedCostUsd =
+    held.reportedCostUsd === null || copy.reportedCostUsd === null
+      ? (held.reportedCostUsd ?? copy.reportedCostUsd)
+      : Math.min(held.reportedCostUsd, copy.reportedCostUsd);
+  return {
+    ...held,
+    totals: {
+      uncachedInputTokens: Math.min(a.uncachedInputTokens, b.uncachedInputTokens),
+      cachedInputTokens: Math.min(a.cachedInputTokens, b.cachedInputTokens),
+      cacheCreationTokens: Math.min(a.cacheCreationTokens, b.cacheCreationTokens),
+      outputTokens: Math.min(a.outputTokens, b.outputTokens),
+      reasoningTokens: Math.min(a.reasoningTokens, b.reasoningTokens),
+    },
+    reportedCostUsd,
+  };
+}
+
+function encodeHourlySubsetRecords(entries: readonly HourlySubsetEntry[]): {
+  readonly models: readonly string[];
+  readonly sessions: readonly string[];
+  readonly records: readonly unknown[];
+} {
+  const models: string[] = [];
+  const sessions: string[] = [];
+  const modelIndex = new Map<string, number>();
+  const sessionIndex = new Map<string, number>();
+  const intern = (table: string[], index: Map<string, number>, value: string): number => {
+    const existing = index.get(value);
+    if (existing !== undefined) return existing;
+    const next = table.length;
+    table.push(value);
+    index.set(value, next);
+    return next;
+  };
+  const records = entries.map(({ sourceIndex, record }) => {
+    const speedIndex = HOURLY_SPEEDS.indexOf(record.speed);
+    const rateModelIndex =
+      record.rateModel === undefined ? null : intern(models, modelIndex, record.rateModel);
+    const cacheCreation1hTokens = record.cacheCreation1hTokens ?? null;
+    const estimatedCategoryCostUsd =
+      record.estimatedCategoryCostUsd === undefined
+        ? null
+        : [
+            record.estimatedCategoryCostUsd.input,
+            record.estimatedCategoryCostUsd.cacheRead,
+            record.estimatedCategoryCostUsd.cacheWrite,
+            record.estimatedCategoryCostUsd.output,
+          ];
+    const estimatedCacheSavingsUsd = record.estimatedCacheSavingsUsd ?? null;
+    const tuple: unknown[] = [
+      sourceIndex,
+      record.timestampMs,
+      intern(models, modelIndex, record.model),
+      intern(sessions, sessionIndex, record.sessionId),
+      record.totals.uncachedInputTokens,
+      record.totals.cachedInputTokens,
+      record.totals.cacheCreationTokens,
+      record.totals.outputTokens,
+      record.totals.reasoningTokens,
+      record.reportedCostUsd,
+      speedIndex === -1 ? 0 : speedIndex,
+    ];
+    if (estimatedCacheSavingsUsd !== null) {
+      tuple.push(
+        rateModelIndex,
+        cacheCreation1hTokens,
+        estimatedCategoryCostUsd,
+        estimatedCacheSavingsUsd,
+      );
+    } else if (estimatedCategoryCostUsd !== null) {
+      tuple.push(rateModelIndex, cacheCreation1hTokens, estimatedCategoryCostUsd);
+    } else if (cacheCreation1hTokens !== null) {
+      tuple.push(rateModelIndex, cacheCreation1hTokens);
+    } else if (rateModelIndex !== null) {
+      tuple.push(rateModelIndex);
+    }
+    return tuple;
+  });
+  return { models, sessions, records };
+}
+
+function decodeValidatedPersistedHourlySummary(
+  value: PersistedSettledHourlySummary,
+): readonly HourlySubsetEntry[] | null {
+  const {
+    sinceTimeMs,
+    untilTimeMs,
+    windowStartMs,
+    retentionCutoffMs,
+    sources,
+    cursorSourceIdentities,
+    pricing,
+    ratesCache,
+    models,
+    sessions,
+    records,
+  } = value;
+  const durationMs = untilTimeMs - sinceTimeMs;
+  if (
+    durationMs <= 0 ||
+    durationMs > MAX_HOURLY_WINDOW_MS ||
+    !Object.is(windowStartMs, sinceTimeMs - MTIME_SLACK_MS) ||
+    retentionCutoffMs < 0 ||
+    records.length === 0 ||
+    records.length > MAX_SETTLED_HOURLY_RECORDS
+  ) {
+    return null;
+  }
+  if (
+    !validatePersistedSourcesAndPricing({
+      sources,
+      cursorSourceIdentities,
+      pricing,
+      ratesCache,
+    })
+  ) {
+    return null;
+  }
+
+  const decoded: HourlySubsetEntry[] = [];
+  for (const raw of records) {
+    if (!Array.isArray(raw) || raw.length < 11 || raw.length > 15) return null;
+    const sourceIndex = raw[0];
+    const timestampMs = raw[1];
+    const modelIdx = raw[2];
+    const sessionIdx = raw[3];
+    const uncachedInputTokens = raw[4];
+    const cachedInputTokens = raw[5];
+    const cacheCreationTokens = raw[6];
+    const outputTokens = raw[7];
+    const reasoningTokens = raw[8];
+    const reportedCostUsd = raw[9];
+    const speedIdx = raw[10];
+    if (
+      !isSafeNonNegativeInt(sourceIndex) ||
+      sourceIndex >= sources.length ||
+      !isFiniteNumber(timestampMs) ||
+      timestampMs < sinceTimeMs ||
+      timestampMs >= untilTimeMs ||
+      !isSafeNonNegativeInt(modelIdx) ||
+      modelIdx >= models.length ||
+      !isSafeNonNegativeInt(sessionIdx) ||
+      sessionIdx >= sessions.length ||
+      !isSafeNonNegativeInt(uncachedInputTokens) ||
+      !isSafeNonNegativeInt(cachedInputTokens) ||
+      !isSafeNonNegativeInt(cacheCreationTokens) ||
+      !isSafeNonNegativeInt(outputTokens) ||
+      !isSafeNonNegativeInt(reasoningTokens) ||
+      (reportedCostUsd !== null && !isFiniteNumber(reportedCostUsd)) ||
+      !isSafeNonNegativeInt(speedIdx) ||
+      speedIdx >= HOURLY_SPEEDS.length
+    ) {
+      return null;
+    }
+    const model = models[modelIdx]!;
+    if (model.trim().length === 0) return null;
+    const sessionId = sessions[sessionIdx]!;
+    const speed = HOURLY_SPEEDS[speedIdx]!;
+
+    const rawRateModelIdx = raw[11];
+    let rateModel: string | undefined;
+    if (rawRateModelIdx !== undefined && rawRateModelIdx !== null) {
+      if (!isSafeNonNegativeInt(rawRateModelIdx) || rawRateModelIdx >= models.length) return null;
+      rateModel = models[rawRateModelIdx]!;
+    }
+
+    const rawCacheCreation1h = raw[12];
+    let cacheCreation1hTokens: number | undefined;
+    if (rawCacheCreation1h !== undefined && rawCacheCreation1h !== null) {
+      if (!isSafeNonNegativeInt(rawCacheCreation1h)) return null;
+      cacheCreation1hTokens = rawCacheCreation1h;
+    }
+
+    const rawCategoryCost = raw[13];
+    let estimatedCategoryCostUsd: UsageCategoryCost | undefined;
+    if (rawCategoryCost !== undefined && rawCategoryCost !== null) {
+      if (
+        !Array.isArray(rawCategoryCost) ||
+        rawCategoryCost.length !== 4 ||
+        !isFiniteNumber(rawCategoryCost[0]) ||
+        !isFiniteNumber(rawCategoryCost[1]) ||
+        !isFiniteNumber(rawCategoryCost[2]) ||
+        !isFiniteNumber(rawCategoryCost[3])
+      ) {
+        return null;
+      }
+      estimatedCategoryCostUsd = {
+        input: rawCategoryCost[0],
+        cacheRead: rawCategoryCost[1],
+        cacheWrite: rawCategoryCost[2],
+        output: rawCategoryCost[3],
+      };
+    }
+
+    const rawCacheSavings = raw[14];
+    let estimatedCacheSavingsUsd: number | undefined;
+    if (rawCacheSavings !== undefined && rawCacheSavings !== null) {
+      if (!isFiniteNumber(rawCacheSavings)) return null;
+      estimatedCacheSavingsUsd = rawCacheSavings;
+    }
+
+    decoded.push({
+      sourceIndex,
+      record: {
+        provider: sources[sourceIndex]!.fingerprint.provider,
+        timestampMs,
+        model,
+        ...(rateModel === undefined ? {} : { rateModel }),
+        sessionId,
+        totals: {
+          uncachedInputTokens,
+          cachedInputTokens,
+          cacheCreationTokens,
+          outputTokens,
+          reasoningTokens,
+        },
+        ...(cacheCreation1hTokens === undefined ? {} : { cacheCreation1hTokens }),
+        reportedCostUsd,
+        ...(estimatedCategoryCostUsd === undefined ? {} : { estimatedCategoryCostUsd }),
+        ...(estimatedCacheSavingsUsd === undefined ? {} : { estimatedCacheSavingsUsd }),
+        speed,
+        dedupeKey: null,
+      },
+    });
+  }
+  return decoded;
+}
+
+function isCompatibleHourlyBounds(args: {
+  readonly savedSinceTimeMs: number;
+  readonly savedUntilTimeMs: number;
+  readonly savedWindowStartMs: number;
+  readonly savedRetentionCutoffMs: number;
+  readonly requestedSinceTimeMs: number;
+  readonly requestedUntilTimeMs: number;
+  readonly windowStartMs: number;
+  readonly retentionCutoffMs: number;
+}): boolean {
+  if (args.requestedSinceTimeMs < args.savedSinceTimeMs) return false;
+  if (args.requestedSinceTimeMs >= args.savedUntilTimeMs) return false;
+  if (args.requestedUntilTimeMs <= args.requestedSinceTimeMs) return false;
+  if (
+    (args.retentionCutoffMs > args.windowStartMs ||
+      args.savedRetentionCutoffMs > args.savedWindowStartMs) &&
+    args.retentionCutoffMs !== args.savedRetentionCutoffMs
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function isLaterRead(a: CachedFile, b: CachedFile): boolean {
   return a.mtimeMs > b.mtimeMs || (a.mtimeMs === b.mtimeMs && a.size > b.size);
 }
@@ -181,6 +591,7 @@ export const make = Effect.gen(function* () {
   const httpClient = yield* HttpClient.HttpClient;
   const hostEnvironment = yield* HostProcess.Environment;
   const hostPlatform = yield* HostProcess.Platform;
+  const hostHome = yield* HostProcess.HomeDirectory;
   const hostScope = hostEnvironment[DESKTOP_HOST_SCOPE_ENV]?.trim();
   // A mount or a directory's on-disk name does not change under a running server.
   // A miss is not cached: the directory may not exist yet.
@@ -230,11 +641,69 @@ export const make = Effect.gen(function* () {
 
   const ratesCachePath = path.join(config.stateDir, "usage-model-rates.json");
   const scanCachePath = path.join(config.stateDir, SCAN_CACHE_FILE_NAME);
+  const settledDailySummaryPath = path.join(config.stateDir, SETTLED_DAILY_SUMMARY_FILE_NAME);
+  const settledHourlySummaryPath = path.join(config.stateDir, SETTLED_HOURLY_SUMMARY_FILE_NAME);
+  const readFileStatBinding = (filePath: string): Effect.Effect<FileStatBinding | null> =>
+    fileSystem.stat(filePath).pipe(
+      Effect.map((info): FileStatBinding | null => {
+        const mtimeMs = Option.getOrUndefined(info.mtime)?.getTime();
+        if (info.type !== "File" || mtimeMs === undefined || !Number.isFinite(mtimeMs)) {
+          return null;
+        }
+        return { size: Number(info.size), mtimeMs };
+      }),
+      Effect.catchCause(() => Effect.succeed(null)),
+    );
   const writeCacheFile = (filePath: string, contents: string | Iterable<string>) =>
     writeFileStringAtomically({ filePath, contents }).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
     );
+  // Serialize writes so concurrently finished window scans cannot overwrite newer snapshots.
+  const persistLock = yield* Semaphore.make(1);
+  let scanCacheLoaded = false;
+  let ratesFetchedInProcess = false;
+  let settledStartupSnapshotDirty = false;
+  let settledDailyOnDiskKnownAbsent = false;
+  let settledHourlyOnDiskKnownAbsent = false;
+  const removeSettledDailySummaryFile = Effect.suspend(() =>
+    settledDailyOnDiskKnownAbsent
+      ? Effect.void
+      : fileSystem.remove(settledDailySummaryPath).pipe(
+          Effect.catchIf(
+            (error) => error.reason._tag === "NotFound",
+            () => Effect.void,
+          ),
+          Effect.tap(() =>
+            Effect.sync(() => {
+              settledDailyOnDiskKnownAbsent = true;
+            }),
+          ),
+          Effect.ignore,
+        ),
+  );
+  const removeSettledHourlySummaryFile = Effect.suspend(() =>
+    settledHourlyOnDiskKnownAbsent
+      ? Effect.void
+      : fileSystem.remove(settledHourlySummaryPath).pipe(
+          Effect.catchIf(
+            (error) => error.reason._tag === "NotFound",
+            () => Effect.void,
+          ),
+          Effect.tap(() =>
+            Effect.sync(() => {
+              settledHourlyOnDiskKnownAbsent = true;
+            }),
+          ),
+          Effect.ignore,
+        ),
+  );
+  const removeAllSettledSummaryFiles = Effect.all([
+    removeSettledDailySummaryFile,
+    removeSettledHourlySummaryFile,
+  ]).pipe(Effect.asVoid);
+  const hasPossibleSettledSummaryOnDisk = () =>
+    !settledDailyOnDiskKnownAbsent || !settledHourlyOnDiskKnownAbsent;
   const hostIdPath = path.join(config.baseDir, "usage-host-id");
   const explicitHostId = hostEnvironment["ECCODE_HOST_ID"]?.trim();
   const hostId =
@@ -280,6 +749,35 @@ export const make = Effect.gen(function* () {
     fetchedAtMs: null,
     status: "unavailable",
   };
+  interface SettledDailySummary {
+    readonly kind: "day";
+    readonly matchKey: string;
+    readonly retainedSinceMs: number;
+    readonly rateSnapshot: RateSnapshot;
+    readonly cacheVersion: number;
+    readonly transcriptIdentity: string;
+    readonly cursorSourceIdentities: readonly string[];
+    readonly contributingSourceIndices: ReadonlySet<number>;
+    readonly summary: UsageSummary;
+  }
+  interface SettledHourlySummary {
+    readonly kind: "hour";
+    readonly matchKey: string;
+    readonly sinceTimeMs: number;
+    readonly untilTimeMs: number;
+    readonly windowStartMs: number;
+    readonly retentionCutoffMs: number;
+    readonly readAt: string;
+    readonly rateSnapshot: RateSnapshot;
+    readonly cacheVersion: number;
+    readonly transcriptIdentity: string;
+    readonly cursorSourceIdentities: readonly string[];
+    readonly pricing: UsagePricing;
+    readonly sources: readonly UsageSource[];
+    readonly records: readonly HourlySubsetEntry[];
+  }
+  type SettledStartupSnapshot = SettledDailySummary | SettledHourlySummary;
+  let settledStartupSnapshot: SettledStartupSnapshot | null = null;
   let ratesLastFailedAtMs: number | null = null;
   let inflightRatesFetch: InflightRatesFetch | null = null;
 
@@ -360,6 +858,8 @@ export const make = Effect.gen(function* () {
       fetchedAtMs: now,
       status: "fresh",
     };
+    ratesFetchedInProcess = true;
+    settledStartupSnapshot = null;
     ratesLastFailedAtMs = null;
     if (loaded !== undefined) yield* Deferred.succeed(loaded, undefined);
 
@@ -367,6 +867,9 @@ export const make = Effect.gen(function* () {
       Effect.flatMap((contents) => writeCacheFile(ratesCachePath, contents)),
       Effect.ignoreCause,
     );
+    yield* Effect.suspend(() =>
+      settledStartupSnapshot === null ? removeAllSettledSummaryFiles : Effect.void,
+    ).pipe(persistLock.withPermit);
   });
 
   const startRatesLoad = Effect.fn("UsageService.startRatesLoad")(function* (force: boolean) {
@@ -560,6 +1063,48 @@ export const make = Effect.gen(function* () {
     return { dirs, pending };
   });
 
+  // Read-only probe for startup provisional reuse before ensureScanCacheLoaded populates sourceCache.
+  const probeTranscriptDirs = Effect.fn("UsageService.probeTranscriptDirs")(function* (
+    settings: ServerSettingsValue,
+  ) {
+    const dirs: Array<TranscriptSource> = [];
+    const pending: Array<ScannedDir> = [];
+    const seen = new Set<string>();
+    for (const { driver, reader } of transcriptReaders) {
+      const { provider, format } = reader;
+      const directories = yield* Effect.forEach(
+        yield* usageInstances(driver, settings),
+        (instance) => reader.directories(instance, { awaitRefresh: false }),
+      );
+      for (const { dir: directory, fileName, refreshing } of directories.flat()) {
+        if (refreshing) {
+          const key = `${provider}\0${directory}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          pending.push({ provider, dir: directory, volumeId: "", files: [], refreshing });
+          continue;
+        }
+        const dir = yield* fileSystem
+          .realPath(directory)
+          .pipe(Effect.orElseSucceed(() => directory));
+        const volumeId = yield* Effect.promise(() => readDirectoryVolumeId(dir));
+        const key = `${provider}\0${dir}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const sourceId = yield* physicalSourceId(dir);
+        dirs.push({
+          provider,
+          format,
+          dir,
+          volumeId,
+          ...(sourceId === undefined ? {} : { physicalSourceId: sourceId }),
+          ...(fileName === undefined ? {} : { fileName }),
+        });
+      }
+    }
+    return { dirs, pending };
+  });
+
   // Share first loads so concurrent readers cannot scan against a still-empty cache.
   const ensureScanCacheLoaded = yield* Effect.cached(
     Effect.gen(function* () {
@@ -575,28 +1120,28 @@ export const make = Effect.gen(function* () {
         document = yield* readDocument(path.join(config.stateDir, fileName));
         cacheDirty = document !== null;
       }
-      if (document === null) return;
-      const decoded = decodeScanCache(document, transcriptFormats);
-      for (const [path, entry] of decoded) fileCache.set(path, entry);
-      const saved = (document as { readonly files?: unknown }).files;
-      const complete =
-        typeof saved === "object" && saved !== null && Object.keys(saved).length === decoded.size;
-      const sources = decodeCachedSources(document);
-      if (Option.isSome(sources)) {
-        for (const [key, source] of Object.entries(sources.value.sources))
-          sourceCache.set(key, source);
-        // Coverage describes the saved files, so it needs every one, in this version's format.
-        if (current && complete && fileCache.size > 0) {
-          for (const [key, since] of Object.entries(sources.value.coveredSince ?? {}))
-            coveredSince.set(key, since);
+      if (document !== null) {
+        const decoded = decodeScanCache(document, transcriptFormats);
+        for (const [path, entry] of decoded) fileCache.set(path, entry);
+        const saved = (document as { readonly files?: unknown }).files;
+        const complete =
+          typeof saved === "object" && saved !== null && Object.keys(saved).length === decoded.size;
+        const sources = decodeCachedSources(document);
+        if (Option.isSome(sources)) {
+          for (const [key, source] of Object.entries(sources.value.sources))
+            sourceCache.set(key, source);
+          // Coverage describes the saved files, so it needs every one, in this version's format.
+          if (current && complete && fileCache.size > 0) {
+            for (const [key, since] of Object.entries(sources.value.coveredSince ?? {}))
+              coveredSince.set(key, since);
+          }
         }
       }
+      scanCacheLoaded = true;
     }),
   );
 
   const writeScanCache = makeScanCacheWriter();
-  // Serialize writes so concurrently finished window scans cannot overwrite newer snapshots.
-  const persistLock = yield* Semaphore.make(1);
 
   // The saved cache supersedes older versions. Temp folders an aborted write left behind are
   // removed once idle for an hour, so a write in progress from another server survives.
@@ -605,9 +1150,12 @@ export const make = Effect.gen(function* () {
     for (const fileName of LEGACY_SCAN_CACHE_FILE_NAMES) {
       yield* fileSystem.remove(path.join(config.stateDir, fileName)).pipe(Effect.ignore);
     }
-    const tempPrefixes = [SCAN_CACHE_FILE_NAME, ...LEGACY_SCAN_CACHE_FILE_NAMES].map(
-      (fileName) => `${fileName}.`,
-    );
+    const tempPrefixes = [
+      SCAN_CACHE_FILE_NAME,
+      SETTLED_DAILY_SUMMARY_FILE_NAME,
+      SETTLED_HOURLY_SUMMARY_FILE_NAME,
+      ...LEGACY_SCAN_CACHE_FILE_NAMES,
+    ].map((fileName) => `${fileName}.`);
     const staleBeforeMs = (yield* Clock.currentTimeMillis) - STALE_TEMP_DIRECTORY_MS;
     for (const name of yield* fileSystem.readDirectory(config.stateDir)) {
       if (!tempPrefixes.some((prefix) => name.startsWith(prefix))) continue;
@@ -626,6 +1174,7 @@ export const make = Effect.gen(function* () {
 
   // Clear dirty before encoding to retain concurrent changes; restore it on failure for retry.
   const persistCaches = Effect.gen(function* () {
+    let scanCacheWriteFailed = false;
     if (cacheDirty) {
       cacheDirty = false;
       yield* Effect.sync(() =>
@@ -645,9 +1194,124 @@ export const make = Effect.gen(function* () {
         Effect.catchCause(() =>
           Effect.sync(() => {
             cacheDirty = true;
+            scanCacheWriteFailed = true;
           }),
         ),
       );
+      if (
+        !scanCacheWriteFailed &&
+        (settledStartupSnapshot === null ||
+          settledStartupSnapshot.cacheVersion !== cacheVersion ||
+          settledStartupSnapshot.rateSnapshot !== currentRates)
+      ) {
+        settledStartupSnapshot = null;
+        if (hasPossibleSettledSummaryOnDisk()) settledStartupSnapshotDirty = true;
+      }
+    }
+
+    if (settledStartupSnapshotDirty && !scanCacheWriteFailed && !cacheDirty) {
+      settledStartupSnapshotDirty = false;
+      const candidate = settledStartupSnapshot;
+      if (
+        candidate === null ||
+        fileCache.size === 0 ||
+        candidate.cacheVersion !== cacheVersion ||
+        candidate.rateSnapshot !== currentRates
+      ) {
+        yield* removeAllSettledSummaryFiles;
+      } else {
+        const [scanCacheStat, ratesCacheStat] = yield* Effect.all([
+          readFileStatBinding(scanCachePath),
+          readFileStatBinding(ratesCachePath),
+        ]);
+        const ratesBindingMatches =
+          candidate.rateSnapshot.fetchedAtMs === null
+            ? ratesCacheStat === null
+            : ratesCacheStat !== null;
+        if (
+          scanCacheStat !== null &&
+          ratesBindingMatches &&
+          settledStartupSnapshot === candidate &&
+          candidate.cacheVersion === cacheVersion &&
+          candidate.rateSnapshot === currentRates &&
+          !cacheDirty &&
+          fileCache.size > 0
+        ) {
+          if (candidate.kind === "day") {
+            yield* removeSettledHourlySummaryFile;
+            const payload: PersistedSettledDailySummary = {
+              version: SETTLED_DAILY_SUMMARY_VERSION,
+              matchKey: candidate.matchKey,
+              hostId,
+              retainedSinceMs: candidate.retainedSinceMs,
+              transcriptIdentity: candidate.transcriptIdentity,
+              cursorSourceIdentities: [...candidate.cursorSourceIdentities],
+              contributingSourceIndices: [...candidate.contributingSourceIndices],
+              scanCacheFileName: SCAN_CACHE_FILE_NAME,
+              scanCache: scanCacheStat,
+              ratesCache: ratesCacheStat,
+              summary: {
+                ...candidate.summary,
+                contractVersion: USAGE_CONTRACT_VERSION,
+              },
+            };
+            yield* encodePersistedSettledDailySummary(payload).pipe(
+              Effect.flatMap((contents) => writeCacheFile(settledDailySummaryPath, contents)),
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  settledDailyOnDiskKnownAbsent = false;
+                }),
+              ),
+              Effect.catchCause(() =>
+                Effect.sync(() => {
+                  settledStartupSnapshotDirty = true;
+                }),
+              ),
+            );
+          } else {
+            yield* removeSettledDailySummaryFile;
+            const encodedRecords = encodeHourlySubsetRecords(candidate.records);
+            const payload: PersistedSettledHourlySummary = {
+              version: SETTLED_HOURLY_SUMMARY_VERSION,
+              contractVersion: USAGE_CONTRACT_VERSION,
+              matchKey: candidate.matchKey,
+              hostId,
+              sinceTimeMs: candidate.sinceTimeMs,
+              untilTimeMs: candidate.untilTimeMs,
+              windowStartMs: candidate.windowStartMs,
+              retentionCutoffMs: candidate.retentionCutoffMs,
+              readAt: candidate.readAt,
+              transcriptIdentity: candidate.transcriptIdentity,
+              cursorSourceIdentities: [...candidate.cursorSourceIdentities],
+              scanCacheFileName: SCAN_CACHE_FILE_NAME,
+              scanCache: scanCacheStat,
+              ratesCache: ratesCacheStat,
+              pricing: candidate.pricing,
+              sources: [...candidate.sources],
+              models: [...encodedRecords.models],
+              sessions: [...encodedRecords.sessions],
+              records: [...encodedRecords.records],
+            };
+            yield* encodePersistedSettledHourlySummary(payload).pipe(
+              Effect.flatMap((contents) => writeCacheFile(settledHourlySummaryPath, contents)),
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  settledHourlyOnDiskKnownAbsent = false;
+                }),
+              ),
+              Effect.catchCause(() =>
+                Effect.sync(() => {
+                  settledStartupSnapshotDirty = true;
+                }),
+              ),
+            );
+          }
+        } else if (cacheDirty || settledStartupSnapshot !== candidate) {
+          settledStartupSnapshotDirty = true;
+        } else {
+          yield* removeAllSettledSummaryFiles;
+        }
+      }
     }
   }).pipe(persistLock.withPermit, Effect.withSpan("UsageService.persistCaches"));
 
@@ -940,38 +1604,198 @@ export const make = Effect.gen(function* () {
     return { scanned, transcriptCacheVersion };
   });
 
-  interface SettledDailySummary {
-    readonly matchKey: string;
-    readonly retainedSinceMs: number;
-    readonly rateSnapshot: RateSnapshot;
-    readonly cacheVersion: number;
-    readonly transcriptIdentity: string;
-    readonly cursorSourceIdentities: readonly string[];
-    readonly contributingSourceIndices: ReadonlySet<number>;
-    readonly summary: UsageSummary;
-  }
-  let settledDailySummary: SettledDailySummary | null = null;
   let nextScanSeq = 0;
   let latestCompletedScanSeq = 0;
 
-  const dailySummaryKey = (
+  const antigravityScanDriver = scanReaders.find(
+    ({ reader }) => reader.provider === "antigravity",
+  )?.driver;
+  const openCodeScanDriver = scanReaders.find(
+    ({ reader }) => reader.provider === "opencode",
+  )?.driver;
+  const devinScanDriver = scanReaders.find(({ reader }) => reader.provider === "devin")?.driver;
+
+  const canonicalizePath = (dir: string): Effect.Effect<string> => {
+    const resolved = path.resolve(dir);
+    return fileSystem.realPath(resolved).pipe(Effect.orElseSucceed(() => resolved));
+  };
+
+  const envLookup = (environment: NodeJS.ProcessEnv, name: string): string | undefined => {
+    const direct = environment[name];
+    if (direct !== undefined) return direct.trim() || undefined;
+    if (hostPlatform !== "win32") return undefined;
+    const target = name.toUpperCase();
+    for (const [key, value] of Object.entries(environment)) {
+      if (key.toUpperCase() === target && value !== undefined) {
+        return value.trim() || undefined;
+      }
+    }
+    return undefined;
+  };
+
+  const expandHome = (value: string, home: string): string => {
+    if (value === "~") return home;
+    if (value.startsWith("~/") || value.startsWith("~\\")) {
+      return path.join(home, value.slice(2));
+    }
+    return value;
+  };
+
+  const resolveRuntimeSourceRootIdentity = Effect.fn(
+    "UsageService.resolveRuntimeSourceRootIdentity",
+  )(function* (settings: ServerSettingsValue) {
+    const resolveInstances = <Config>(driver: ProviderDriver<Config, unknown, unknown>) =>
+      usageInstances(driver, settings).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, hostHome),
+        Effect.provideService(HostProcess.Platform, hostPlatform),
+      );
+
+    const antigravityDirs = new Set<string>();
+    if (antigravityScanDriver !== undefined) {
+      const defaults = [
+        ...["antigravity", "antigravity-cli", "antigravity-ide", "antigravity-backup"].map((name) =>
+          path.join(hostHome, ".gemini", name),
+        ),
+        path.join(hostHome, ".config", "antigravity"),
+      ];
+      for (const instance of yield* resolveInstances(antigravityScanDriver)) {
+        const configured = instance.environment["ANTIGRAVITY_DATA_DIR"]
+          ?.split(",")
+          .map((value) => value.trim())
+          .filter(Boolean);
+        for (const root of configured?.length ? configured : defaults) {
+          const resolved = path.resolve(expandHome(root, hostHome));
+          const canonical = yield* fileSystem.realPath(resolved).pipe(Effect.option);
+          if (Option.isNone(canonical)) {
+            antigravityDirs.add(resolved);
+            continue;
+          }
+          const nested = path.join(canonical.value, "conversations");
+          const nestedCanonical = yield* fileSystem.realPath(nested).pipe(Effect.option);
+          antigravityDirs.add(
+            Option.isSome(nestedCanonical) ? nestedCanonical.value : canonical.value,
+          );
+        }
+      }
+    }
+
+    const openCodeDirs = new Set<string>();
+    if (openCodeScanDriver !== undefined) {
+      for (const instance of yield* resolveInstances(openCodeScanDriver)) {
+        const configured = instance.environment["OPENCODE_DATA_DIR"]
+          ?.split(",")
+          .map((value) => value.trim())
+          .filter(Boolean);
+        const dataHome = instance.environment["XDG_DATA_HOME"]?.trim();
+        const defaults = [
+          path.join(
+            dataHome && path.isAbsolute(dataHome)
+              ? dataHome
+              : path.join(hostHome, ".local", "share"),
+            "opencode",
+          ),
+        ];
+        for (const root of configured?.length ? configured : defaults) {
+          openCodeDirs.add(yield* canonicalizePath(expandHome(root, hostHome)));
+        }
+      }
+    }
+
+    const devinDirs = new Set<string>();
+    if (devinScanDriver !== undefined) {
+      const resolveDevinCliDir = (configDir: string) =>
+        canonicalizePath(configDir).pipe(
+          Effect.flatMap((canonicalConfig) => canonicalizePath(path.join(canonicalConfig, "cli"))),
+        );
+      for (const instance of yield* resolveInstances(devinScanDriver)) {
+        const env = instance.environment;
+        const home =
+          hostPlatform === "win32"
+            ? envLookup(env, "USERPROFILE") || envLookup(env, "HOME") || hostHome
+            : envLookup(env, "HOME") || envLookup(env, "USERPROFILE") || hostHome;
+        const configured = envLookup(env, "DEVIN_CONFIG_DIR");
+        if (configured) {
+          devinDirs.add(yield* resolveDevinCliDir(expandHome(configured, home)));
+          continue;
+        }
+        if (hostPlatform === "win32") {
+          const appData = envLookup(env, "APPDATA");
+          const dataHome = appData
+            ? expandHome(appData, home)
+            : path.join(home, "AppData", "Roaming");
+          devinDirs.add(yield* resolveDevinCliDir(path.join(dataHome, "devin")));
+          continue;
+        }
+        const rawDataHome = envLookup(env, "XDG_DATA_HOME");
+        const expandedDataHome = rawDataHome ? expandHome(rawDataHome, home) : undefined;
+        const xdgDataRoot = path.join(
+          expandedDataHome && path.isAbsolute(expandedDataHome)
+            ? expandedDataHome
+            : path.join(home, ".local", "share"),
+          "devin",
+        );
+        devinDirs.add(yield* resolveDevinCliDir(xdgDataRoot));
+        devinDirs.add(yield* resolveDevinCliDir(path.join(home, ".config", "devin")));
+      }
+    }
+
+    const bindDirectoryVolumeIds = (dirs: ReadonlySet<string>) =>
+      Effect.forEach(
+        [...dirs],
+        (dir) =>
+          Effect.promise(() => readDirectoryVolumeId(dir)).pipe(
+            Effect.map((volumeId) => [dir, volumeId] as const),
+          ),
+        { concurrency: "unbounded" },
+      );
+
+    const [antigravity, opencode, devin] = yield* Effect.all(
+      [
+        bindDirectoryVolumeIds(antigravityDirs),
+        bindDirectoryVolumeIds(openCodeDirs),
+        bindDirectoryVolumeIds(devinDirs),
+      ],
+      { concurrency: "unbounded" },
+    );
+
+    return {
+      hostPlatform,
+      hostHome,
+      stateDir: config.stateDir,
+      antigravity,
+      opencode,
+      devin,
+    };
+  });
+
+  const encodeDailySummaryKeyPayload = Schema.encodeEffect(ScanCacheJson);
+  const dailySummaryKey = Effect.fn("UsageService.dailySummaryKey")(function* (
     input: UsageSummaryInput,
     settings: ServerSettingsValue,
-  ): Effect.Effect<string> =>
-    digest
-      .digestHex(
-        Digest.sha256,
-        textEncoder.encode(
-          JSON.stringify([
-            input.timeZone,
-            input.sinceDay,
-            input.untilDay,
-            input.modelFilter ?? null,
-            settings,
-          ]),
-        ),
-      )
-      .pipe(Effect.orDie);
+  ) {
+    const runtimeSourceRoots = yield* resolveRuntimeSourceRootIdentity(settings);
+    const payload = yield* encodeDailySummaryKeyPayload([
+      input.timeZone,
+      input.sinceDay,
+      input.untilDay,
+      input.modelFilter ?? null,
+      settings,
+      runtimeSourceRoots,
+    ]).pipe(Effect.orDie);
+    return yield* digest.digestHex(Digest.sha256, textEncoder.encode(payload)).pipe(Effect.orDie);
+  });
+
+  const hourlySummaryKey = Effect.fn("UsageService.hourlySummaryKey")(function* (
+    settings: ServerSettingsValue,
+  ) {
+    const runtimeSourceRoots = yield* resolveRuntimeSourceRootIdentity(settings);
+    const payload = yield* encodeDailySummaryKeyPayload([
+      "hour",
+      settings,
+      runtimeSourceRoots,
+    ]).pipe(Effect.orDie);
+    return yield* digest.digestHex(Digest.sha256, textEncoder.encode(payload)).pipe(Effect.orDie);
+  });
 
   const transcriptIdentityOf = (
     resolved: Effect.Success<ReturnType<typeof resolveTranscriptDirs>>,
@@ -1029,6 +1853,298 @@ export const make = Effect.gen(function* () {
     return { valid: true, refreshingDirs } as const;
   });
 
+  const tryReadPersistedSettledDailySummary = Effect.fn(
+    "UsageService.tryReadPersistedSettledDailySummary",
+  )(function* (args: {
+    readonly matchKey: string;
+    readonly retainedSinceMs: number;
+    readonly windowStartMs: number;
+    readonly settings: ServerSettingsValue;
+    readonly retentionCutoffMs: number;
+    readonly startedAtMs: number;
+  }): Effect.fn.Return<UsageSummary | null> {
+    const raw = yield* fileSystem
+      .readFileString(settledDailySummaryPath)
+      .pipe(Effect.catchCause(() => Effect.succeed(null)));
+    if (raw === null) return null;
+
+    const decoded = yield* decodePersistedSettledDailySummary(raw).pipe(
+      Effect.catchCause(() => Effect.succeed(null)),
+    );
+    if (decoded === null || !isValidPersistedSettledDailySummary(decoded)) return null;
+
+    if (
+      decoded.hostId !== hostId ||
+      decoded.matchKey !== args.matchKey ||
+      decoded.retainedSinceMs !== args.retainedSinceMs ||
+      ratesFetchedInProcess
+    ) {
+      return null;
+    }
+
+    if (currentRates.fetchedAtMs !== null) {
+      const currentFetchedAt = DateTime.formatIso(DateTime.makeUnsafe(currentRates.fetchedAtMs));
+      if (
+        decoded.summary.pricing.fetchedAt !== currentFetchedAt ||
+        decoded.summary.pricing.knownModels !== currentRates.rates.size
+      ) {
+        return null;
+      }
+    }
+
+    const [scanCacheStat, ratesCacheStat] = yield* Effect.all([
+      readFileStatBinding(scanCachePath),
+      readFileStatBinding(ratesCachePath),
+    ]);
+    if (
+      !sameFileStatBinding(decoded.scanCache, scanCacheStat) ||
+      !sameFileStatBinding(decoded.ratesCache, ratesCacheStat)
+    ) {
+      return null;
+    }
+
+    const probed = yield* probeTranscriptDirs(args.settings).pipe(
+      Effect.provideContext(readerContext),
+    );
+    const uniqueProbedDirs =
+      new Set(probed.dirs.map((source) => source.dir)).size === probed.dirs.length;
+    if (
+      probed.pending.length > 0 ||
+      !uniqueProbedDirs ||
+      transcriptIdentityOf(probed) !== decoded.transcriptIdentity
+    ) {
+      return null;
+    }
+
+    const cursorCheck = yield* revalidateCursorSources(
+      decoded.cursorSourceIdentities,
+      args.windowStartMs,
+      args.settings,
+      args.retentionCutoffMs,
+    );
+    if (!cursorCheck.valid) return null;
+
+    if (scanCacheLoaded || settledStartupSnapshot !== null || ratesFetchedInProcess) return null;
+    if (currentRates.fetchedAtMs !== null) {
+      const currentFetchedAt = DateTime.formatIso(DateTime.makeUnsafe(currentRates.fetchedAtMs));
+      if (
+        decoded.summary.pricing.fetchedAt !== currentFetchedAt ||
+        decoded.summary.pricing.knownModels !== currentRates.rates.size
+      ) {
+        return null;
+      }
+    }
+
+    const contributing = new Set(decoded.contributingSourceIndices);
+    const finishedAtMs = yield* Clock.currentTimeMillis;
+    const pricing: UsagePricing =
+      decoded.summary.pricing.status === "fresh"
+        ? { ...decoded.summary.pricing, status: "cached" }
+        : decoded.summary.pricing;
+    return {
+      ...decoded.summary,
+      pricing,
+      sources: decoded.summary.sources.map((source, index): UsageSource =>
+        contributing.has(index) ||
+        (source.fingerprint.provider === "cursor" &&
+          cursorCheck.refreshingDirs.has(source.fingerprint.resolvedHomePath))
+          ? { ...source, refreshing: true }
+          : source,
+      ),
+      scanDurationMs: Math.max(0, finishedAtMs - args.startedAtMs),
+    };
+  });
+
+  const recomputeHourlyProvisionalSummary = (args: {
+    readonly input: UsageSummaryInput;
+    readonly hourlyWindow: { readonly sinceTimeMs: number; readonly untilTimeMs: number };
+    readonly settings: ServerSettingsValue;
+    readonly rateSnapshot: RateSnapshot;
+    readonly savedPricing: UsagePricing;
+    readonly savedReadAt: string;
+    readonly savedSources: readonly UsageSource[];
+    readonly records: readonly HourlySubsetEntry[];
+    readonly refreshingCursorDirs: ReadonlySet<string>;
+    readonly startedAtMs: number;
+    readonly finishedAtMs: number;
+  }): UsageSummary | null => {
+    const priceOverrides = createOverrideRateTable(args.settings.usagePriceOverrides);
+    const modelAliases = resolveModelAliases(args.settings.usageModelAliases);
+    const aggregator = new UsageAggregator({
+      timeZone: args.input.timeZone,
+      sinceDay: args.input.sinceDay,
+      untilDay: args.input.untilDay,
+      resolution: "hour",
+      sinceTimeMs: args.hourlyWindow.sinceTimeMs,
+      untilTimeMs: args.hourlyWindow.untilTimeMs,
+      rates: args.rateSnapshot.rates,
+      priceOverrides,
+      modelAliases,
+      rateModel: (provider, model) => providerRateModels.get(provider)?.(model),
+    });
+    const countedBySource = args.savedSources.map(() => false);
+    const sessionIdsBySource = args.savedSources.map(() => new Set<string>());
+    for (const { sourceIndex, record } of args.records) {
+      const source = args.savedSources[sourceIndex];
+      if (source === undefined) return null;
+      if (aggregator.add(record, source.fingerprint.resolvedHomePath)) {
+        countedBySource[sourceIndex] = true;
+        if (record.sessionId.length > 0) {
+          sessionIdsBySource[sourceIndex]!.add(record.sessionId);
+        }
+      }
+    }
+    const aggregated = aggregator.finish();
+    if (aggregated.buckets.length === 0) return null;
+    const sources: UsageSource[] = args.savedSources.map((source, index): UsageSource => {
+      const isRefreshing =
+        countedBySource[index] === true ||
+        (source.fingerprint.provider === "cursor" &&
+          args.refreshingCursorDirs.has(source.fingerprint.resolvedHomePath));
+      return {
+        ...source,
+        distinctSessions: sessionIdsBySource[index]!.size,
+        ...(isRefreshing ? { refreshing: true } : {}),
+      };
+    });
+    // Never return a provisional hourly snapshot unless at least one source forces an exact follow-up.
+    if (!sources.some((source) => source.refreshing === true)) return null;
+    const pricing: UsagePricing =
+      args.savedPricing.status === "fresh"
+        ? { ...args.savedPricing, status: "cached" }
+        : args.savedPricing;
+    return {
+      contractVersion: USAGE_CONTRACT_VERSION,
+      readAt: args.savedReadAt,
+      timeZone: args.input.timeZone,
+      sinceDay: args.input.sinceDay,
+      untilDay: args.input.untilDay,
+      buckets: aggregated.buckets,
+      sources,
+      pricing,
+      scanDurationMs: Math.max(0, args.finishedAtMs - args.startedAtMs),
+    };
+  };
+
+  const tryReadPersistedSettledHourlySummary = Effect.fn(
+    "UsageService.tryReadPersistedSettledHourlySummary",
+  )(function* (args: {
+    readonly matchKey: string;
+    readonly input: UsageSummaryInput;
+    readonly hourlyWindow: { readonly sinceTimeMs: number; readonly untilTimeMs: number };
+    readonly windowStartMs: number;
+    readonly settings: ServerSettingsValue;
+    readonly retentionCutoffMs: number;
+    readonly startedAtMs: number;
+  }): Effect.fn.Return<UsageSummary | null> {
+    const raw = yield* fileSystem
+      .readFileString(settledHourlySummaryPath)
+      .pipe(Effect.catchCause(() => Effect.succeed(null)));
+    if (raw === null) return null;
+
+    const decoded = yield* decodePersistedSettledHourlySummary(raw).pipe(
+      Effect.catchCause(() => Effect.succeed(null)),
+    );
+    if (decoded === null) return null;
+
+    if (
+      decoded.hostId !== hostId ||
+      decoded.matchKey !== args.matchKey ||
+      ratesFetchedInProcess ||
+      !isCompatibleHourlyBounds({
+        savedSinceTimeMs: decoded.sinceTimeMs,
+        savedUntilTimeMs: decoded.untilTimeMs,
+        savedWindowStartMs: decoded.windowStartMs,
+        savedRetentionCutoffMs: decoded.retentionCutoffMs,
+        requestedSinceTimeMs: args.hourlyWindow.sinceTimeMs,
+        requestedUntilTimeMs: args.hourlyWindow.untilTimeMs,
+        windowStartMs: args.windowStartMs,
+        retentionCutoffMs: args.retentionCutoffMs,
+      })
+    ) {
+      return null;
+    }
+
+    const records = decodeValidatedPersistedHourlySummary(decoded);
+    if (records === null) return null;
+
+    const [scanCacheStat, ratesCacheStat] = yield* Effect.all([
+      readFileStatBinding(scanCachePath),
+      readFileStatBinding(ratesCachePath),
+    ]);
+    if (
+      !sameFileStatBinding(decoded.scanCache, scanCacheStat) ||
+      !sameFileStatBinding(decoded.ratesCache, ratesCacheStat)
+    ) {
+      return null;
+    }
+
+    if (decoded.ratesCache !== null) {
+      if (currentRates.fetchedAtMs === null) yield* loadSavedRates;
+      if (ratesFetchedInProcess || currentRates.fetchedAtMs === null) return null;
+      const currentFetchedAt = DateTime.formatIso(DateTime.makeUnsafe(currentRates.fetchedAtMs));
+      if (
+        decoded.pricing.fetchedAt !== currentFetchedAt ||
+        decoded.pricing.knownModels !== currentRates.rates.size
+      ) {
+        return null;
+      }
+    } else if (currentRates.fetchedAtMs !== null) {
+      return null;
+    }
+
+    const probed = yield* probeTranscriptDirs(args.settings).pipe(
+      Effect.provideContext(readerContext),
+    );
+    const uniqueProbedDirs =
+      new Set(probed.dirs.map((source) => source.dir)).size === probed.dirs.length;
+    if (
+      probed.pending.length > 0 ||
+      !uniqueProbedDirs ||
+      transcriptIdentityOf(probed) !== decoded.transcriptIdentity
+    ) {
+      return null;
+    }
+
+    const cursorCheck = yield* revalidateCursorSources(
+      decoded.cursorSourceIdentities,
+      args.windowStartMs,
+      args.settings,
+      args.retentionCutoffMs,
+    );
+    if (!cursorCheck.valid) return null;
+
+    if (scanCacheLoaded || settledStartupSnapshot !== null || ratesFetchedInProcess) return null;
+    const rateSnapshot = currentRates;
+    if (decoded.ratesCache !== null) {
+      if (rateSnapshot.fetchedAtMs === null) return null;
+      const currentFetchedAt = DateTime.formatIso(DateTime.makeUnsafe(rateSnapshot.fetchedAtMs));
+      if (
+        decoded.pricing.fetchedAt !== currentFetchedAt ||
+        decoded.pricing.knownModels !== rateSnapshot.rates.size
+      ) {
+        return null;
+      }
+    } else if (rateSnapshot.fetchedAtMs !== null) {
+      return null;
+    }
+
+    const finishedAtMs = yield* Clock.currentTimeMillis;
+    return recomputeHourlyProvisionalSummary({
+      input: args.input,
+      hourlyWindow: args.hourlyWindow,
+      settings: args.settings,
+      rateSnapshot,
+      savedPricing: decoded.pricing,
+      savedReadAt: decoded.readAt,
+      savedSources: decoded.sources,
+      records,
+      refreshingCursorDirs: cursorCheck.refreshingDirs,
+      startedAtMs: args.startedAtMs,
+      finishedAtMs,
+    });
+  });
+
   const scanSummary = Effect.fn("UsageService.scanSummary")(function* (
     input: UsageSummaryInput,
     settings: ServerSettingsValue,
@@ -1066,8 +2182,6 @@ export const make = Effect.gen(function* () {
     }
 
     const startedAtMs = yield* Clock.currentTimeMillis;
-    yield* ensureScanCacheLoaded;
-
     const windowStart = DateTime.make(`${input.sinceDay}T00:00:00Z`);
     if (Option.isNone(windowStart)) {
       return yield* new UsageReadError({
@@ -1086,9 +2200,57 @@ export const make = Effect.gen(function* () {
 
     const awaitRefresh = input.awaitRefresh === true;
     const isDaily = (input.resolution ?? "day") === "day";
-    // Multi-day windows follow up on refreshing sources; single-day provisional callers (e.g. botHttp) do not.
+    // Multi-day and rolling 24h windows follow up on refreshing sources; single-day callers (e.g. botHttp) do not.
     const isMultiDayDaily = isDaily && input.sinceDay < input.untilDay;
+    const isEligibleHourly = hourlyWindow !== null && input.modelFilter === undefined;
     const allowMultiDayProvisional = provisional && isMultiDayDaily;
+    const allowHourlyProvisional = provisional && isEligibleHourly;
+    const allowProvisionalRates = provisional && (isMultiDayDaily || hourlyWindow !== null);
+
+    // Answer matching startup provisional reads from the persisted snapshot before loading the full scan cache.
+    let matchKey: string | null = null;
+    if (
+      allowMultiDayProvisional &&
+      settledStartupSnapshot === null &&
+      !scanCacheLoaded &&
+      !ratesFetchedInProcess
+    ) {
+      matchKey = yield* dailySummaryKey(input, settings);
+      const persisted = yield* tryReadPersistedSettledDailySummary({
+        matchKey,
+        retainedSinceMs,
+        windowStartMs,
+        settings,
+        retentionCutoffMs,
+        startedAtMs,
+      });
+      if (persisted !== null) {
+        return { summary: persisted, fromMemory: true };
+      }
+    } else if (
+      allowHourlyProvisional &&
+      hourlyWindow !== null &&
+      settledStartupSnapshot === null &&
+      !scanCacheLoaded &&
+      !ratesFetchedInProcess
+    ) {
+      matchKey = yield* hourlySummaryKey(settings);
+      const persisted = yield* tryReadPersistedSettledHourlySummary({
+        matchKey,
+        input,
+        hourlyWindow,
+        windowStartMs,
+        settings,
+        retentionCutoffMs,
+        startedAtMs,
+      });
+      if (persisted !== null) {
+        return { summary: persisted, fromMemory: true };
+      }
+    }
+
+    yield* ensureScanCacheLoaded;
+
     const resolved = yield* resolveTranscriptDirs(settings, retentionCutoffMs, awaitRefresh).pipe(
       Effect.provideContext(readerContext),
     );
@@ -1100,13 +2262,13 @@ export const make = Effect.gen(function* () {
         (source) => (coveredSince.get(coverageKey(source)) ?? Infinity) <= windowStartMs,
       );
 
-    // Reuse the latest settled nonempty multi-day summary for matching provisional reads only.
-    let matchKey: string | null = null;
-    if (allowMultiDayProvisional && settledDailySummary !== null) {
-      matchKey = yield* dailySummaryKey(input, settings);
-      const candidate = settledDailySummary;
+    // Reuse the latest settled nonempty multi-day or rolling 24h snapshot for matching provisional reads only.
+    if (allowMultiDayProvisional && settledStartupSnapshot?.kind === "day") {
+      matchKey = matchKey ?? (yield* dailySummaryKey(input, settings));
+      const candidate = settledStartupSnapshot;
       if (
         candidate !== null &&
+        candidate.kind === "day" &&
         resolved.pending.length === 0 &&
         areDirsCovered() &&
         candidate.matchKey === matchKey &&
@@ -1123,7 +2285,7 @@ export const make = Effect.gen(function* () {
         );
         if (
           cursorCheck.valid &&
-          settledDailySummary === candidate &&
+          settledStartupSnapshot === candidate &&
           candidate.rateSnapshot === currentRates &&
           candidate.cacheVersion === cacheVersion
         ) {
@@ -1141,7 +2303,71 @@ export const make = Effect.gen(function* () {
           };
           return { summary, fromMemory: true };
         }
-        if (settledDailySummary === candidate) settledDailySummary = null;
+        if (settledStartupSnapshot === candidate) {
+          settledStartupSnapshot = null;
+          if (hasPossibleSettledSummaryOnDisk()) settledStartupSnapshotDirty = true;
+        }
+      }
+    } else if (
+      allowHourlyProvisional &&
+      hourlyWindow !== null &&
+      settledStartupSnapshot?.kind === "hour"
+    ) {
+      matchKey = matchKey ?? (yield* hourlySummaryKey(settings));
+      const candidate = settledStartupSnapshot;
+      if (
+        candidate !== null &&
+        candidate.kind === "hour" &&
+        resolved.pending.length === 0 &&
+        areDirsCovered() &&
+        candidate.matchKey === matchKey &&
+        candidate.rateSnapshot === currentRates &&
+        candidate.cacheVersion === cacheVersion &&
+        candidate.transcriptIdentity === transcriptIdentityOf(resolved) &&
+        isCompatibleHourlyBounds({
+          savedSinceTimeMs: candidate.sinceTimeMs,
+          savedUntilTimeMs: candidate.untilTimeMs,
+          savedWindowStartMs: candidate.windowStartMs,
+          savedRetentionCutoffMs: candidate.retentionCutoffMs,
+          requestedSinceTimeMs: hourlyWindow.sinceTimeMs,
+          requestedUntilTimeMs: hourlyWindow.untilTimeMs,
+          windowStartMs,
+          retentionCutoffMs,
+        })
+      ) {
+        const cursorCheck = yield* revalidateCursorSources(
+          candidate.cursorSourceIdentities,
+          windowStartMs,
+          settings,
+          retentionCutoffMs,
+        );
+        if (
+          cursorCheck.valid &&
+          settledStartupSnapshot === candidate &&
+          candidate.rateSnapshot === currentRates &&
+          candidate.cacheVersion === cacheVersion
+        ) {
+          const finishedAtMs = yield* Clock.currentTimeMillis;
+          const summary = recomputeHourlyProvisionalSummary({
+            input,
+            hourlyWindow,
+            settings,
+            rateSnapshot: candidate.rateSnapshot,
+            savedPricing: candidate.pricing,
+            savedReadAt: candidate.readAt,
+            savedSources: candidate.sources,
+            records: candidate.records,
+            refreshingCursorDirs: cursorCheck.refreshingDirs,
+            startedAtMs,
+            finishedAtMs,
+          });
+          if (summary !== null) {
+            return { summary, fromMemory: true };
+          }
+        } else if (!cursorCheck.valid && settledStartupSnapshot === candidate) {
+          settledStartupSnapshot = null;
+          if (hasPossibleSettledSummaryOnDisk()) settledStartupSnapshotDirty = true;
+        }
       }
     }
 
@@ -1160,14 +2386,14 @@ export const make = Effect.gen(function* () {
         collectDirs(resolved, windowStartMs, settings, retentionCutoffMs, awaitRefresh, fromMemory),
         fromMemory
           ? loadSavedRates.pipe(Effect.as(null))
-          : allowMultiDayProvisional
+          : allowProvisionalRates
             ? startRatesLoad(false)
             : ensureRates(false).pipe(Effect.as(null)),
       ],
       { concurrency: 2 },
     );
     let pendingRatesFetch: InflightRatesFetch | null = startedRatesFetch;
-    if (allowMultiDayProvisional && !fromMemory && pendingRatesFetch !== null) {
+    if (allowProvisionalRates && !fromMemory && pendingRatesFetch !== null) {
       ratesPending = !(yield* Deferred.isDone(pendingRatesFetch.loaded));
     }
 
@@ -1253,7 +2479,7 @@ export const make = Effect.gen(function* () {
           }
         }
       }
-      const unlistedFetch = yield* refreshForUnlistedModels(rateModels, !allowMultiDayProvisional);
+      const unlistedFetch = yield* refreshForUnlistedModels(rateModels, !allowProvisionalRates);
       if (unlistedFetch !== null) {
         pendingRatesFetch = unlistedFetch;
         ratesPending = true;
@@ -1321,6 +2547,10 @@ export const make = Effect.gen(function* () {
     }
     const crossFileSessions = sharedSessions(filesByDir.flat());
     const contributingSourceIndices = new Set<number>();
+    const captureHourlySubset = !fromMemory && isEligibleHourly;
+    const hourlyRecords: Array<{ readonly sourceIndex: number; record: UsageRecord }> = [];
+    const hourlyKeyed = captureHourlySubset ? new Map<string, number | null>() : null;
+    let hourlyCaptureInvalid = false;
 
     for (const [
       index,
@@ -1371,9 +2601,50 @@ export const make = Effect.gen(function* () {
             eventOccurrences.set(key, occurrence);
             usageRecord = { ...record, dedupeKey: key + ":" + occurrence };
           }
-          if (aggregator.add(usageRecord, dir)) {
+          const added = aggregator.add(usageRecord, dir);
+          if (added) {
             counted = true;
             if (record.sessionId.length > 0) sessionIds.add(record.sessionId);
+          }
+          if (captureHourlySubset && !hourlyCaptureInvalid && hourlyKeyed !== null) {
+            if (usageRecord.dedupeKey !== null) {
+              const heldIndex = hourlyKeyed.get(usageRecord.dedupeKey);
+              if (heldIndex !== undefined) {
+                if (heldIndex !== null) {
+                  const held = hourlyRecords[heldIndex]!;
+                  held.record =
+                    usageRecord.provider === "grok"
+                      ? smallestGrokCopy(held.record, usageRecord)
+                      : mergeUsageCopies(held.record, usageRecord);
+                }
+              } else if (added) {
+                if (
+                  usageRecord.provider !== provider ||
+                  usageRecord.model.trim().length === 0 ||
+                  hourlyRecords.length >= MAX_SETTLED_HOURLY_RECORDS
+                ) {
+                  hourlyCaptureInvalid = true;
+                } else {
+                  hourlyKeyed.set(usageRecord.dedupeKey, hourlyRecords.length);
+                  hourlyRecords.push({
+                    sourceIndex: index,
+                    record: { ...usageRecord, dedupeKey: null },
+                  });
+                }
+              } else {
+                hourlyKeyed.set(usageRecord.dedupeKey, null);
+              }
+            } else if (added) {
+              if (
+                usageRecord.provider !== provider ||
+                usageRecord.model.trim().length === 0 ||
+                hourlyRecords.length >= MAX_SETTLED_HOURLY_RECORDS
+              ) {
+                hourlyCaptureInvalid = true;
+              } else {
+                hourlyRecords.push({ sourceIndex: index, record: usageRecord });
+              }
+            }
           }
         }
       }
@@ -1479,39 +2750,74 @@ export const make = Effect.gen(function* () {
           source.fingerprint.provider !== "cursor" ||
           (source.status === "ok" && source.fingerprint.volumeId.length > 0),
       );
-      const eligible =
-        isMultiDayDaily &&
+      const commonEligible =
         settled &&
         cursorReusable &&
         summary.buckets.length > 0 &&
         contributingSourceIndices.size > 0 &&
         resolved.pending.length === 0 &&
         areDirsCovered();
-      const computedMatchKey = eligible
+      const eligibleDaily = isMultiDayDaily && commonEligible;
+      const eligibleHourly =
+        isEligibleHourly &&
+        hourlyWindow !== null &&
+        commonEligible &&
+        !hourlyCaptureInvalid &&
+        hourlyRecords.length > 0;
+      const computedMatchKey = eligibleDaily
         ? (matchKey ?? (yield* dailySummaryKey(input, settings)))
-        : null;
+        : eligibleHourly
+          ? (matchKey ?? (yield* hourlySummaryKey(settings)))
+          : null;
       if (scanSeq > latestCompletedScanSeq) {
         latestCompletedScanSeq = scanSeq;
         const cacheConsistent = cacheVersion === transcriptCacheVersion + ownCacheChanges;
         const ratesConsistent = finalRateSnapshot === currentRates;
-        if (eligible && computedMatchKey !== null && cacheConsistent && ratesConsistent) {
-          settledDailySummary = {
+        const cursorSourceIdentities = summary.sources
+          .filter((source) => source.fingerprint.provider === "cursor")
+          .map(
+            (source) => `${source.fingerprint.resolvedHomePath}\0${source.fingerprint.volumeId}`,
+          );
+        if (eligibleDaily && computedMatchKey !== null && cacheConsistent && ratesConsistent) {
+          settledStartupSnapshot = {
+            kind: "day",
             matchKey: computedMatchKey,
             retainedSinceMs,
             rateSnapshot: finalRateSnapshot,
             cacheVersion,
             transcriptIdentity: transcriptIdentityOf(resolved),
-            cursorSourceIdentities: summary.sources
-              .filter((source) => source.fingerprint.provider === "cursor")
-              .map(
-                (source) =>
-                  `${source.fingerprint.resolvedHomePath}\0${source.fingerprint.volumeId}`,
-              ),
+            cursorSourceIdentities,
             contributingSourceIndices,
             summary,
           };
-        } else if (isMultiDayDaily || !settled) {
-          settledDailySummary = null;
+          settledStartupSnapshotDirty = true;
+        } else if (
+          eligibleHourly &&
+          hourlyWindow !== null &&
+          computedMatchKey !== null &&
+          cacheConsistent &&
+          ratesConsistent
+        ) {
+          settledStartupSnapshot = {
+            kind: "hour",
+            matchKey: computedMatchKey,
+            sinceTimeMs: hourlyWindow.sinceTimeMs,
+            untilTimeMs: hourlyWindow.untilTimeMs,
+            windowStartMs,
+            retentionCutoffMs,
+            readAt: summary.readAt,
+            rateSnapshot: finalRateSnapshot,
+            cacheVersion,
+            transcriptIdentity: transcriptIdentityOf(resolved),
+            cursorSourceIdentities,
+            pricing: summary.pricing,
+            sources: summary.sources,
+            records: hourlyRecords,
+          };
+          settledStartupSnapshotDirty = true;
+        } else if (isMultiDayDaily || isEligibleHourly || !settled) {
+          settledStartupSnapshot = null;
+          if (hasPossibleSettledSummaryOnDisk()) settledStartupSnapshotDirty = true;
         }
       }
     }
