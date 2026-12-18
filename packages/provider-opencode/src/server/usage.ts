@@ -30,9 +30,43 @@ function text(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-// OpenCode provider IDs whose bare model IDs LiteLLM prices under its own prefix.
-const LITELLM_PREFIXES = new Map([["opencode-go", "opencode_go"]]);
+// OpenCode provider IDs whose bare model IDs LiteLLM prices under a provider prefix.
+const LITELLM_SINGLE_SEGMENT_PREFIXES = new Map([
+  ["opencode-go", "opencode_go"],
+  ["opencode_go", "opencode_go"],
+  ["anthropic", "anthropic"],
+  ["openai", "openai"],
+  ["google", "gemini"],
+  ["gemini", "gemini"],
+  ["xai", "xai"],
+  ["x-ai", "xai"],
+  ["deepseek", "deepseek"],
+  ["mistral", "mistral"],
+  ["groq", "groq"],
+]);
+const LITELLM_RESELLER_PREFIXES = new Map([
+  ["openrouter", "openrouter"],
+  ["deepinfra", "deepinfra"],
+  ["fireworks-ai", "fireworks_ai"],
+  ["togetherai", "together_ai"],
+]);
 const OPENCODE_GATEWAYS = new Set(["opencode", "opencode-go"]);
+
+function openCodeRateModel(providerId: string, model: string): string | undefined {
+  const normalizedProvider = providerId.trim().toLowerCase();
+  if (normalizedProvider.length === 0) return undefined;
+  const resellerPrefix = LITELLM_RESELLER_PREFIXES.get(normalizedProvider);
+  if (resellerPrefix !== undefined) {
+    return model.toLowerCase().startsWith(`${resellerPrefix}/`)
+      ? undefined
+      : `${resellerPrefix}/${model}`;
+  }
+  const singlePrefix = LITELLM_SINGLE_SEGMENT_PREFIXES.get(normalizedProvider);
+  if (singlePrefix !== undefined && !model.includes("/")) {
+    return `${singlePrefix}/${model}`;
+  }
+  return undefined;
+}
 
 function parseOpenCodeMessage(
   source: string,
@@ -68,17 +102,21 @@ function parseOpenCodeMessage(
   if (totalTokens(totals) === 0) return null;
   const id = fallback.id || text(message.id);
   const cost = message.cost;
-  const prefix = LITELLM_PREFIXES.get(providerId);
-  const free = OPENCODE_GATEWAYS.has(providerId) && model.endsWith("-free");
+  const normalizedProviderId = providerId.trim().toLowerCase();
+  const normalizedModel = model.trim().toLowerCase();
+  const rateModel = openCodeRateModel(providerId, model);
+  const free =
+    (OPENCODE_GATEWAYS.has(normalizedProviderId) && normalizedModel.endsWith("-free")) ||
+    (normalizedProviderId === "openrouter" && normalizedModel.endsWith(":free"));
   return {
     provider: "opencode",
     timestampMs,
     model,
-    ...(prefix !== undefined && !model.includes("/") ? { rateModel: `${prefix}/${model}` } : {}),
+    ...(rateModel === undefined ? {} : { rateModel }),
     sessionId: fallback.sessionId || text(message.sessionID),
     totals,
-    // OpenCode records zero for unknown rates and paid subscriptions alike, so only its own
-    // gateways' free models report zero; shared pricing estimates every other zero.
+    // OpenCode records zero for unknown rates and paid subscriptions alike, so only explicitly
+    // free gateway/reseller models report zero; shared pricing estimates every other zero.
     reportedCostUsd:
       typeof cost === "number" && Number.isFinite(cost) && (cost > 0 || (free && cost === 0))
         ? cost

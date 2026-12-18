@@ -1,7 +1,7 @@
 import type { ModelTotals } from "@egresscode/shared/usageMerge";
 import { describe, expect, it } from "vite-plus/test";
 
-import { cacheHitRate, costPerMillionTokens } from "./usageBreakdown";
+import { cacheHitRate, costPerMillionTokens, modelPricingState } from "./usageBreakdown";
 
 const model = (
   name: string,
@@ -46,5 +46,20 @@ describe("model rates", () => {
     expect(cacheHitRate(mixed)).toBe(0.25);
     expect(costPerMillionTokens(mixed)).toBe(2);
     expect(costPerMillionTokens({ ...mixed, unpricedRecords: 4 })).toBeNull();
+  });
+
+  it("classifies priced, free, mixed, and unpriced model states", () => {
+    expect(modelPricingState(model("priced", 1_000, 1.25))).toBe("priced");
+    expect(modelPricingState(model("free", 1_000, 0))).toBe("free");
+    expect(
+      modelPricingState(
+        model("mixed", 1_000, 1.25, { records: 2, unpricedRecords: 1, unpricedTokens: 500 }),
+      ),
+    ).toBe("mixed");
+    expect(
+      modelPricingState(
+        model("unpriced", 1_000, 0, { records: 2, unpricedRecords: 2, unpricedTokens: 1_000 }),
+      ),
+    ).toBe("unpriced");
   });
 });

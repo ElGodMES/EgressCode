@@ -49,14 +49,19 @@ import type {
 } from "@egresscode/provider-core/server/usage";
 import {
   canonicalModelFilter,
-  mergeUsageCopies,
   resolveModelAliases,
+  resolveRecordPricingTarget,
   UsageAggregator,
 } from "./usageAggregation.ts";
+import {
+  findSharedSessions,
+  resolveDuplicateUsageCopy,
+  withCrossFileDedupeKey,
+} from "./usageDedupe.ts";
 import type { ThreadPricing } from "./threadUsage.ts";
 import {
   createOverrideRateTable,
-  isUnlistedModel,
+  isUnlistedUsageRecord,
   parseRateTable,
   type RateTable,
 } from "./usagePricing.ts";
@@ -278,26 +283,6 @@ function isValidPersistedSettledDailySummary(value: PersistedSettledDailySummary
     pricing: summary.pricing,
     ratesCache,
   });
-}
-
-function smallestGrokCopy(held: UsageRecord, copy: UsageRecord): UsageRecord {
-  const a = held.totals;
-  const b = copy.totals;
-  const reportedCostUsd =
-    held.reportedCostUsd === null || copy.reportedCostUsd === null
-      ? (held.reportedCostUsd ?? copy.reportedCostUsd)
-      : Math.min(held.reportedCostUsd, copy.reportedCostUsd);
-  return {
-    ...held,
-    totals: {
-      uncachedInputTokens: Math.min(a.uncachedInputTokens, b.uncachedInputTokens),
-      cachedInputTokens: Math.min(a.cachedInputTokens, b.cachedInputTokens),
-      cacheCreationTokens: Math.min(a.cacheCreationTokens, b.cacheCreationTokens),
-      outputTokens: Math.min(a.outputTokens, b.outputTokens),
-      reasoningTokens: Math.min(a.reasoningTokens, b.reasoningTokens),
-    },
-    reportedCostUsd,
-  };
 }
 
 function encodeHourlySubsetRecords(entries: readonly HourlySubsetEntry[]): {
@@ -544,25 +529,6 @@ const sharedSessionProviders: ReadonlySet<UsageProviderKind> = new Set(
   ),
 );
 
-// Only shared sessions need cross-file dedupe; per-file occurrence counts make other keys unique.
-function sharedSessions(
-  files: readonly { readonly records: readonly UsageRecord[] }[],
-): ReadonlySet<string> {
-  const firstFile = new Map<string, number>();
-  const shared = new Set<string>();
-  for (const [index, file] of files.entries()) {
-    let previous = "";
-    for (const { provider, sessionId } of file.records) {
-      if (!sharedSessionProviders.has(provider) || sessionId === previous || sessionId.length === 0)
-        continue;
-      previous = sessionId;
-      const first = firstFile.get(sessionId);
-      if (first === undefined) firstFile.set(sessionId, index);
-      else if (first !== index) shared.add(sessionId);
-    }
-  }
-  return shared;
-}
 const decodeCachedSources = Schema.decodeUnknownOption(
   Schema.Struct({
     sources: Schema.Record(Schema.String, CachedSource),
@@ -916,12 +882,15 @@ export const make = Effect.gen(function* () {
   // a fresh table, with loadRates keeping RATES_REFRESH_FLOOR_MS between attempts.
   const checkedUnlistedModels = new Set<string>();
   const refreshForUnlistedModels = Effect.fn("UsageService.refreshForUnlistedModels")(function* (
-    models: ReadonlySet<string>,
+    candidates: ReadonlyMap<string, Pick<UsageRecord, "model" | "rateModel">>,
     wait: boolean,
   ) {
-    const unlisted = [...models].filter(
-      (model) => !checkedUnlistedModels.has(model) && isUnlistedModel(currentRates.rates, model),
-    );
+    const unlisted: string[] = [];
+    for (const [key, candidate] of candidates) {
+      if (!checkedUnlistedModels.has(key) && isUnlistedUsageRecord(currentRates.rates, candidate)) {
+        unlisted.push(key);
+      }
+    }
     if (unlisted.length === 0) return null;
     const fetch = yield* startRatesLoad(true);
     if (fetch !== null) {
@@ -939,7 +908,7 @@ export const make = Effect.gen(function* () {
     ) {
       return null;
     }
-    for (const model of unlisted) checkedUnlistedModels.add(model);
+    for (const key of unlisted) checkedUnlistedModels.add(key);
     return null;
   });
 
@@ -2466,20 +2435,29 @@ export const make = Effect.gen(function* () {
 
     // A saved answer prices with saved rates and the full scan after it refetches.
     if (!fromMemory && !ratesPending) {
-      // The models priced below, as UsageAggregator resolves them: an alias replaces rateModel.
-      const rateModels = new Set<string>();
+      // Align unlisted-model refresh checks with the exact rate candidates UsageAggregator prices.
+      const rateCandidates = new Map<string, Pick<UsageRecord, "model" | "rateModel">>();
+      const pricingTargetOptions = {
+        rates: currentRates.rates,
+        modelAliases,
+        rateModel: (provider: UsageRecord["provider"], model: string) =>
+          providerRateModels.get(provider)?.(model),
+      };
       for (const files of filesByDir) {
         for (const file of files) {
           for (const record of file.records) {
             if (record.estimatedCategoryCostUsd !== undefined) continue;
-            const alias = modelAliases.get(record.model);
-            const model = alias ?? record.model;
-            if (priceOverrides.has(model.trim())) continue;
-            rateModels.add(alias === undefined ? (record.rateModel ?? model) : model);
+            const target = resolveRecordPricingTarget(record, pricingTargetOptions);
+            if (priceOverrides.has(target.model.trim())) continue;
+            const candidateKey =
+              target.rateModel === undefined
+                ? target.model
+                : `${target.rateModel}\u0000${target.model}`;
+            if (!rateCandidates.has(candidateKey)) rateCandidates.set(candidateKey, target);
           }
         }
       }
-      const unlistedFetch = yield* refreshForUnlistedModels(rateModels, !allowProvisionalRates);
+      const unlistedFetch = yield* refreshForUnlistedModels(rateCandidates, !allowProvisionalRates);
       if (unlistedFetch !== null) {
         pendingRatesFetch = unlistedFetch;
         ratesPending = true;
@@ -2545,7 +2523,7 @@ export const make = Effect.gen(function* () {
         markCacheChanged(recordCacheChange);
       }
     }
-    const crossFileSessions = sharedSessions(filesByDir.flat());
+    const crossFileSessions = findSharedSessions(filesByDir.flat(), sharedSessionProviders);
     const contributingSourceIndices = new Set<number>();
     const captureHourlySubset = !fromMemory && isEligibleHourly;
     const hourlyRecords: Array<{ readonly sourceIndex: number; record: UsageRecord }> = [];
@@ -2584,23 +2562,13 @@ export const make = Effect.gen(function* () {
         const eventOccurrences = new Map<string, number>();
         for (const rawRecord of file.records) {
           const record = correctedRecord(rawRecord);
-          let usageRecord = record;
-          if (
-            sharedSessionProviders.has(record.provider) &&
-            crossFileSessions.has(record.sessionId)
-          ) {
-            // Dedupe moved copies but retain repeated equal events within a file, including second-precision timestamps.
-            const key = encodeUsageRecordKey([
-              record.provider,
-              record.sessionId,
-              record.timestampMs,
-              record.model,
-              record.totals,
-            ]);
-            const occurrence = (eventOccurrences.get(key) ?? 0) + 1;
-            eventOccurrences.set(key, occurrence);
-            usageRecord = { ...record, dedupeKey: key + ":" + occurrence };
-          }
+          const usageRecord = withCrossFileDedupeKey(
+            record,
+            crossFileSessions,
+            sharedSessionProviders,
+            eventOccurrences,
+            encodeUsageRecordKey,
+          );
           const added = aggregator.add(usageRecord, dir);
           if (added) {
             counted = true;
@@ -2612,10 +2580,7 @@ export const make = Effect.gen(function* () {
               if (heldIndex !== undefined) {
                 if (heldIndex !== null) {
                   const held = hourlyRecords[heldIndex]!;
-                  held.record =
-                    usageRecord.provider === "grok"
-                      ? smallestGrokCopy(held.record, usageRecord)
-                      : mergeUsageCopies(held.record, usageRecord);
+                  held.record = resolveDuplicateUsageCopy(held.record, usageRecord);
                 }
               } else if (added) {
                 if (

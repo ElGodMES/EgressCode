@@ -644,6 +644,22 @@ describe("readOpenCodeUsage", () => {
         path.join(legacy, "msg-free.json"),
         JSON.stringify({ ...base, providerID: "opencode", modelID: "deepseek-v4.1-flash-free" }),
       );
+      yield* fileSystem.writeFileString(
+        path.join(legacy, "msg-openrouter.json"),
+        JSON.stringify({
+          ...base,
+          providerID: "openrouter",
+          modelID: "anthropic/claude-sonnet-4-5",
+        }),
+      );
+      yield* fileSystem.writeFileString(
+        path.join(legacy, "msg-openrouter-free.json"),
+        JSON.stringify({
+          ...base,
+          providerID: "openrouter",
+          modelID: "qwen/qwen3-coder:free",
+        }),
+      );
       const result = yield* readOpenCodeUsage(dir, 0);
       assert.deepStrictEqual(
         result.files
@@ -652,12 +668,22 @@ describe("readOpenCodeUsage", () => {
           .sort((a, b) => a.model.localeCompare(b.model)),
         [
           {
+            model: "anthropic/claude-sonnet-4-5",
+            rateModel: "openrouter/anthropic/claude-sonnet-4-5",
+            reportedCostUsd: null,
+          },
+          {
             model: "deepseek-v4.1-flash",
             rateModel: "opencode_go/deepseek-v4.1-flash",
             reportedCostUsd: null,
           },
           { model: "deepseek-v4.1-flash-free", rateModel: undefined, reportedCostUsd: 0 },
           { model: "glm-5.3", rateModel: "opencode_go/glm-5.3", reportedCostUsd: null },
+          {
+            model: "qwen/qwen3-coder:free",
+            rateModel: "openrouter/qwen/qwen3-coder:free",
+            reportedCostUsd: 0,
+          },
         ],
       );
     }).pipe(Effect.provide(NodeServices.layer)),

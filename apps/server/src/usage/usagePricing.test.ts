@@ -2,7 +2,14 @@ import { describe, expect, it } from "@effect/vitest";
 
 import { cursorRateModel } from "@egresscode/provider-cursor/server/accountUsage";
 import type { UsageSpeed } from "@egresscode/provider-core/server/usage";
-import { createOverrideRateTable, lookupRate, parseRateTable, priceUsage } from "./usagePricing.ts";
+import {
+  createOverrideRateTable,
+  isUnlistedUsageRecord,
+  lookupRate,
+  parseRateTable,
+  priceUsage,
+  resolveUsageRate,
+} from "./usagePricing.ts";
 
 const rate = (input: number, cacheRead?: number) => ({
   input_cost_per_token: input,
@@ -121,7 +128,12 @@ describe("usage pricing", () => {
       expect(priceUsage(table, record(model, 99), overrides)).toEqual({
         costUsd: 99,
         costSource: "providerReported",
-        categoryCostUsd: null,
+        categoryCostUsd: {
+          input: 24.75,
+          cacheRead: 24.75,
+          cacheWrite: 24.75,
+          output: 24.75,
+        },
         speedPremiumUsd: 0,
         cacheSavingsUsd: 0,
       });
@@ -180,13 +192,18 @@ describe("usage pricing", () => {
     });
     expect(priceUsage(table, record("unknown-model", 29.4, "fast"))).toMatchObject({
       costUsd: 29.4,
-      categoryCostUsd: null,
+      categoryCostUsd: {
+        input: expect.closeTo(7.35),
+        cacheRead: expect.closeTo(7.35),
+        cacheWrite: expect.closeTo(7.35),
+        output: expect.closeTo(7.35),
+      },
       speedPremiumUsd: 0,
       cacheSavingsUsd: 0,
     });
   });
 
-  it("preserves unscaled list-rate cache savings when reported cost has zero list total", () => {
+  it("preserves unscaled list-rate cache savings and token-weights reported cost when list total is zero", () => {
     const table = parseRateTable({ "example-model": rate(2e-6, 0) });
 
     expect(
@@ -205,9 +222,35 @@ describe("usage pricing", () => {
     ).toEqual({
       costUsd: 5,
       costSource: "providerReported",
-      categoryCostUsd: null,
+      categoryCostUsd: {
+        input: 0,
+        cacheRead: 5,
+        cacheWrite: 0,
+        output: 0,
+      },
       speedPremiumUsd: 0,
       cacheSavingsUsd: 2,
+    });
+
+    expect(
+      priceUsage(table, {
+        model: "unknown-model",
+        reportedCostUsd: 5,
+        speed: "standard",
+        totals: {
+          uncachedInputTokens: 0,
+          cachedInputTokens: 0,
+          cacheCreationTokens: 0,
+          outputTokens: 0,
+          reasoningTokens: 0,
+        },
+      }),
+    ).toEqual({
+      costUsd: 5,
+      costSource: "providerReported",
+      categoryCostUsd: null,
+      speedPremiumUsd: 0,
+      cacheSavingsUsd: 0,
     });
   });
 
@@ -352,13 +395,374 @@ describe("usage pricing", () => {
     }
   });
 
-  it("prices a bracketed context-tier variant at the base model's rate", () => {
+  it("prices a bracketed context-tier variant at the base model's rate and keeps mismatched prefixes unpriced", () => {
     const table = parseRateTable({ "claude-fable-5-1": rate(1e-5, 2.5e-7) });
 
     expect(lookupRate(table, "claude-fable-5-1[1m]")).toEqual(
       lookupRate(table, "claude-fable-5-1"),
     );
-    expect(lookupRate(table, "anthropic/Claude-Fable-5-1[1m]")).toBeNull();
+    expect(lookupRate(table, "anthropic/Claude-Fable-5-1[1m]")).toEqual(
+      lookupRate(table, "claude-fable-5-1"),
+    );
+    expect(lookupRate(table, "reseller/Claude-Fable-5-1[1m]")).toBeNull();
+    expect(lookupRate(table, "openai/Claude-Fable-5-1[1m]")).toBeNull();
+  });
+
+  it("supports safe provider prefix aliases and bare/first-party fallbacks without leaking resellers", () => {
+    const parsed = parseRateTable({
+      "claude-sonnet-4-5": rate(3e-6, 3e-7),
+      "opencode_go/glm-5.3": rate(1e-6, 1e-7),
+      "xai/grok-4": rate(2e-6, 2e-7),
+      "gemini/gemini-2.5-pro": rate(1.25e-6, 1.25e-7),
+      "deepinfra/anthropic/claude-sonnet-4-5": rate(4e-6, 4e-6),
+    });
+
+    expect(lookupRate(parsed, "anthropic/claude-sonnet-4-5")).toEqual(
+      lookupRate(parsed, "claude-sonnet-4-5"),
+    );
+    expect(lookupRate(parsed, "deepinfra/anthropic/claude-sonnet-4-5")?.inputCostPerToken).toBe(
+      4e-6,
+    );
+    expect(lookupRate(parsed, "openrouter/anthropic/claude-sonnet-4-5")).toBeNull();
+    expect(lookupRate(parsed, "opencode-go/glm-5.3")).toEqual(
+      lookupRate(parsed, "opencode_go/glm-5.3"),
+    );
+    expect(lookupRate(parsed, "x-ai/grok-4")).toEqual(lookupRate(parsed, "xai/grok-4"));
+    expect(lookupRate(parsed, "google/gemini-2.5-pro")).toEqual(
+      lookupRate(parsed, "gemini/gemini-2.5-pro"),
+    );
+    expect(lookupRate(parsed, "grok-bot-default")).toBeNull();
+    expect(lookupRate(parsed, "devin-default")).toBeNull();
+
+    const prefixedOnly = new Map([["openai/gpt-5.4", lookupRate(parsed, "claude-sonnet-4-5")!]]);
+    expect(lookupRate(prefixedOnly, "gpt-5.4")).toEqual(prefixedOnly.get("openai/gpt-5.4"));
+  });
+
+  it("aligns resolveUsageRate and isUnlistedUsageRecord across rateModel and model fallbacks", () => {
+    const table = parseRateTable({ "claude-sonnet-4-5": rate(3e-6, 3e-7) });
+
+    expect(
+      resolveUsageRate(table, {
+        model: "claude-sonnet-4-5",
+        rateModel: "reseller/claude-sonnet-4-5",
+      }),
+    ).toEqual(lookupRate(table, "claude-sonnet-4-5"));
+    expect(
+      isUnlistedUsageRecord(table, {
+        model: "claude-sonnet-4-5",
+        rateModel: "reseller/claude-sonnet-4-5",
+      }),
+    ).toBe(false);
+    expect(isUnlistedUsageRecord(table, { model: "claude-sonnet-4-5" })).toBe(false);
+    expect(isUnlistedUsageRecord(table, { model: "swe-2-high" })).toBe(true);
+    expect(isUnlistedUsageRecord(table, { model: "swe-2-high", rateModel: "swe-2" })).toBe(true);
+    expect(isUnlistedUsageRecord(table, { model: "<synthetic>" })).toBe(false);
+  });
+
+  it("restricts qualified bare fallbacks by alias provenance and blocks reseller leaks on lookup and record paths", () => {
+    const resellerOnly = parseRateTable({
+      "openrouter/anthropic/claude-sonnet-4-5": rate(1e-5, 1e-6),
+    });
+
+    expect(
+      lookupRate(resellerOnly, "openrouter/anthropic/claude-sonnet-4-5")?.inputCostPerToken,
+    ).toBe(1e-5);
+    expect(lookupRate(resellerOnly, "claude-sonnet-4-5")?.inputCostPerToken).toBe(1e-5);
+    expect(lookupRate(resellerOnly, "anthropic/claude-sonnet-4-5")).toBeNull();
+    expect(lookupRate(resellerOnly, "anthropic/claude-sonnet-4-5[1m]")).toBeNull();
+    expect(lookupRate(resellerOnly, "anthropic.claude-sonnet-4-5")).toBeNull();
+
+    expect(resolveUsageRate(resellerOnly, { model: "anthropic/claude-sonnet-4-5" })).toBeNull();
+    expect(isUnlistedUsageRecord(resellerOnly, { model: "anthropic/claude-sonnet-4-5" })).toBe(
+      true,
+    );
+    expect(priceUsage(resellerOnly, record("anthropic/claude-sonnet-4-5"))).toMatchObject({
+      costUsd: 0,
+      costSource: "unpriced",
+    });
+
+    expect(
+      resolveUsageRate(resellerOnly, {
+        model: "claude-sonnet-4-5",
+        rateModel: "anthropic/claude-sonnet-4-5",
+      }),
+    ).toBeNull();
+    expect(
+      isUnlistedUsageRecord(resellerOnly, {
+        model: "claude-sonnet-4-5",
+        rateModel: "anthropic/claude-sonnet-4-5",
+      }),
+    ).toBe(true);
+    expect(
+      priceUsage(resellerOnly, {
+        ...record("claude-sonnet-4-5"),
+        rateModel: "anthropic/claude-sonnet-4-5",
+      }),
+    ).toMatchObject({
+      costUsd: 0,
+      costSource: "unpriced",
+    });
+    expect(
+      resolveUsageRate(resellerOnly, {
+        model: "claude-sonnet-4-5",
+        rateModel: "reseller/claude-sonnet-4-5",
+      }),
+    ).toBeNull();
+    expect(
+      resolveUsageRate(resellerOnly, {
+        model: "anthropic/claude-sonnet-4-5",
+        rateModel: "claude-sonnet-4-5",
+      }),
+    ).toBeNull();
+    expect(
+      isUnlistedUsageRecord(resellerOnly, {
+        model: "anthropic/claude-sonnet-4-5",
+        rateModel: "claude-sonnet-4-5",
+      }),
+    ).toBe(true);
+    expect(
+      priceUsage(resellerOnly, {
+        ...record("anthropic/claude-sonnet-4-5"),
+        rateModel: "claude-sonnet-4-5",
+      }),
+    ).toMatchObject({
+      costUsd: 0,
+      costSource: "unpriced",
+    });
+    expect(
+      resolveUsageRate(resellerOnly, {
+        model: "reseller/claude-sonnet-4-5",
+        rateModel: "claude-sonnet-4-5",
+      }),
+    ).toBeNull();
+    expect(
+      resolveUsageRate(resellerOnly, {
+        model: "openrouter/anthropic/claude-sonnet-4-5",
+        rateModel: "claude-sonnet-4-5",
+      })?.inputCostPerToken,
+    ).toBe(1e-5);
+    expect(resolveUsageRate(resellerOnly, { model: "claude-sonnet-4-5" })?.inputCostPerToken).toBe(
+      1e-5,
+    );
+    expect(
+      resolveUsageRate(resellerOnly, {
+        model: "anthropic/claude-sonnet-4-5",
+        rateModel: "openrouter/anthropic/claude-sonnet-4-5",
+      })?.inputCostPerToken,
+    ).toBe(1e-5);
+
+    const overrides = createOverrideRateTable({
+      "anthropic/claude-sonnet-4-5": {
+        inputCostPerMillionTokens: 2,
+        outputCostPerMillionTokens: 8,
+      },
+    });
+    expect(
+      priceUsage(resellerOnly, record("anthropic/claude-sonnet-4-5"), overrides),
+    ).toMatchObject({
+      costUsd: 14,
+      costSource: "modelPriced",
+    });
+
+    const mismatchedMaker = parseRateTable({
+      "openai/claude-sonnet-4-5": rate(9e-6, 9e-7),
+    });
+    expect(lookupRate(mismatchedMaker, "anthropic/claude-sonnet-4-5")).toBeNull();
+    expect(
+      resolveUsageRate(mismatchedMaker, {
+        model: "claude-sonnet-4-5",
+        rateModel: "anthropic/claude-sonnet-4-5",
+      }),
+    ).toBeNull();
+    expect(
+      resolveUsageRate(mismatchedMaker, {
+        model: "anthropic/claude-sonnet-4-5",
+        rateModel: "claude-sonnet-4-5",
+      }),
+    ).toBeNull();
+
+    const firstPartyOnly = parseRateTable({
+      "anthropic/claude-sonnet-4-5": rate(3e-6, 3e-7),
+    });
+    expect(lookupRate(firstPartyOnly, "anthropic/claude-sonnet-4-5")?.inputCostPerToken).toBe(3e-6);
+    expect(
+      resolveUsageRate(firstPartyOnly, {
+        model: "claude-sonnet-4-5",
+        rateModel: "anthropic/claude-sonnet-4-5",
+      })?.inputCostPerToken,
+    ).toBe(3e-6);
+    expect(
+      resolveUsageRate(firstPartyOnly, {
+        model: "anthropic/claude-sonnet-4-5",
+        rateModel: "claude-sonnet-4-5",
+      })?.inputCostPerToken,
+    ).toBe(3e-6);
+    expect(
+      resolveUsageRate(firstPartyOnly, {
+        model: "claude-sonnet-4-5",
+        rateModel: "reseller/claude-sonnet-4-5",
+      })?.inputCostPerToken,
+    ).toBe(3e-6);
+    expect(
+      resolveUsageRate(firstPartyOnly, {
+        model: "reseller/claude-sonnet-4-5",
+        rateModel: "claude-sonnet-4-5",
+      })?.inputCostPerToken,
+    ).toBe(3e-6);
+    expect(lookupRate(firstPartyOnly, "openrouter/anthropic/claude-sonnet-4-5")).toBeNull();
+    expect(
+      resolveUsageRate(firstPartyOnly, {
+        model: "claude-sonnet-4-5",
+        rateModel: "openai/claude-sonnet-4-5",
+      }),
+    ).toBeNull();
+    expect(
+      resolveUsageRate(firstPartyOnly, {
+        model: "openai/claude-sonnet-4-5",
+        rateModel: "claude-sonnet-4-5",
+      }),
+    ).toBeNull();
+
+    const explicitBare = parseRateTable({
+      "claude-sonnet-4-5": rate(4e-6, 4e-7),
+    });
+    expect(
+      resolveUsageRate(explicitBare, {
+        model: "anthropic/claude-sonnet-4-5",
+        rateModel: "claude-sonnet-4-5",
+      })?.inputCostPerToken,
+    ).toBe(4e-6);
+    expect(
+      resolveUsageRate(explicitBare, {
+        model: "reseller/claude-sonnet-4-5",
+        rateModel: "claude-sonnet-4-5",
+      })?.inputCostPerToken,
+    ).toBe(4e-6);
+    expect(
+      resolveUsageRate(explicitBare, {
+        model: "openai/claude-sonnet-4-5",
+        rateModel: "claude-sonnet-4-5",
+      }),
+    ).toBeNull();
+    expect(
+      resolveUsageRate(explicitBare, {
+        model: "claude-sonnet-4-5",
+        rateModel: "openai/claude-sonnet-4-5",
+      }),
+    ).toBeNull();
+
+    const explicitUnknownMaker = parseRateTable({
+      "actual-model": rate(1, 0.25),
+    });
+    expect(
+      resolveUsageRate(explicitUnknownMaker, {
+        model: "anthropic/actual-model",
+        rateModel: "actual-model",
+      })?.inputCostPerToken,
+    ).toBe(1);
+    expect(
+      resolveUsageRate(explicitUnknownMaker, {
+        model: "actual-model",
+        rateModel: "anthropic/actual-model",
+      })?.inputCostPerToken,
+    ).toBe(1);
+    expect(
+      resolveUsageRate(explicitUnknownMaker, {
+        model: "openai/actual-model",
+        rateModel: "actual-model",
+      })?.inputCostPerToken,
+    ).toBe(1);
+
+    const resellerUnknownMaker = parseRateTable({
+      "openrouter/anthropic/actual-model": rate(1e-5, 1e-6),
+    });
+    expect(
+      resolveUsageRate(resellerUnknownMaker, {
+        model: "anthropic/actual-model",
+        rateModel: "actual-model",
+      }),
+    ).toBeNull();
+    expect(
+      resolveUsageRate(resellerUnknownMaker, {
+        model: "actual-model",
+        rateModel: "anthropic/actual-model",
+      }),
+    ).toBeNull();
+    expect(
+      resolveUsageRate(resellerUnknownMaker, {
+        model: "reseller/actual-model",
+        rateModel: "actual-model",
+      }),
+    ).toBeNull();
+
+    const firstPartyUnknownMaker = parseRateTable({
+      "openai/actual-model": rate(9e-6, 9e-7),
+    });
+    expect(
+      resolveUsageRate(firstPartyUnknownMaker, {
+        model: "anthropic/actual-model",
+        rateModel: "actual-model",
+      }),
+    ).toBeNull();
+    expect(
+      resolveUsageRate(firstPartyUnknownMaker, {
+        model: "actual-model",
+        rateModel: "anthropic/actual-model",
+      }),
+    ).toBeNull();
+
+    const bedrockOnly = parseRateTable({
+      "anthropic.claude-mythos-5-2": rate(8e-6, 2e-7),
+    });
+    expect(lookupRate(bedrockOnly, "claude-mythos-5-2")?.inputCostPerToken).toBe(8e-6);
+    expect(lookupRate(bedrockOnly, "anthropic/claude-mythos-5-2")).toBeNull();
+    expect(
+      resolveUsageRate(bedrockOnly, {
+        model: "claude-mythos-5-2",
+        rateModel: "anthropic/claude-mythos-5-2",
+      }),
+    ).toBeNull();
+    expect(
+      resolveUsageRate(bedrockOnly, {
+        model: "anthropic/claude-mythos-5-2",
+        rateModel: "claude-mythos-5-2",
+      }),
+    ).toBeNull();
+    expect(
+      resolveUsageRate(bedrockOnly, {
+        model: "anthropic.claude-mythos-5-2",
+        rateModel: "claude-mythos-5-2",
+      })?.inputCostPerToken,
+    ).toBe(8e-6);
+  });
+
+  it("conserves token-weighted provider-reported costs across billable channels", () => {
+    const table = parseRateTable({});
+    const priced = priceUsage(table, {
+      model: "swe-2-high",
+      reportedCostUsd: 1.5,
+      speed: "standard",
+      totals: {
+        uncachedInputTokens: 100,
+        cachedInputTokens: 300,
+        cacheCreationTokens: 100,
+        outputTokens: 500,
+        reasoningTokens: 250,
+      },
+    });
+    expect(priced.costSource).toBe("providerReported");
+    expect(priced.categoryCostUsd).toEqual({
+      input: expect.closeTo(0.15, 12),
+      cacheRead: expect.closeTo(0.45, 12),
+      cacheWrite: expect.closeTo(0.15, 12),
+      output: expect.closeTo(0.75, 12),
+    });
+    const sum =
+      priced.categoryCostUsd!.input +
+      priced.categoryCostUsd!.cacheRead +
+      priced.categoryCostUsd!.cacheWrite +
+      priced.categoryCostUsd!.output;
+    expect(sum).toBeCloseTo(1.5, 12);
   });
 
   it("adds a bare alias when every qualified entry has the same rate", () => {

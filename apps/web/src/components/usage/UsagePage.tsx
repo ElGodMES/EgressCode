@@ -24,7 +24,6 @@ import {
 
 import {
   isCompatibleUsageContractVersion,
-  isModelCostUnknown,
   type DailyTotals,
   type HourlyTotals,
   type MergedUsage,
@@ -57,6 +56,7 @@ import {
   formatUsageContractMismatch,
   usageSourceMessages,
 } from "@egresscode/shared/usageFormatCopy";
+import { Badge } from "../ui/badge";
 import { Button, InlineButton } from "../ui/button";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import {
@@ -87,6 +87,7 @@ import { SpeedPremium, UsageModelDialog } from "./UsageModelDialog";
 import { UsageShareBar } from "./UsageShareBar";
 import {
   costTypeSegments,
+  modelPricingState,
   modelShare,
   sortModelsByTokens,
   speedCostSegments,
@@ -951,6 +952,13 @@ function UsageOverview({
                   const value = metric === "tokens" ? model.totalTokens : model.costUsd;
                   const hasBar = value > 0 && breakdownPeak > 0;
                   const share = modelShare(model, metric === "tokens" ? "tokens" : "cost");
+                  const pricingState = modelPricingState(model);
+                  const unpricedNotice =
+                    pricingState === "unpriced" || pricingState === "mixed"
+                      ? gt("{tokens} tokens have no known price", {
+                          tokens: formatTokens(model.unpricedTokens),
+                        })
+                      : null;
                   const rowFigures = figureClass(loadingProviders.has(model.provider));
                   return (
                     <tr
@@ -983,9 +991,28 @@ function UsageOverview({
                         ) : null}
                       </td>
                       <td className={cn("py-2.5 pl-6 text-foreground", rowFigures)}>
-                        {isModelCostUnknown(model) ? (
-                          <span className="text-muted-foreground">
+                        {pricingState === "unpriced" ? (
+                          <Badge
+                            variant="warning"
+                            size="sm"
+                            aria-label={unpricedNotice ?? undefined}
+                            title={unpricedNotice ?? undefined}
+                          >
+                            <CircleAlertIcon aria-hidden />
                             <T>Unpriced</T>
+                          </Badge>
+                        ) : pricingState === "mixed" ? (
+                          <span className="inline-flex items-center justify-end gap-1.5">
+                            <span>{formatUsd(model.costUsd, locale)}</span>
+                            <Badge
+                              variant="warning"
+                              size="sm"
+                              aria-label={unpricedNotice ?? undefined}
+                              title={unpricedNotice ?? undefined}
+                            >
+                              <CircleAlertIcon aria-hidden />
+                              <T>Unpriced</T>
+                            </Badge>
                           </span>
                         ) : (
                           formatUsd(model.costUsd, locale)

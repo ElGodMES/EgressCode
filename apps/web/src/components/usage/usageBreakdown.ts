@@ -16,6 +16,14 @@ export function sortModelsByTokens(models: readonly ModelTotals[]) {
   );
 }
 
+export type ModelPricingState = "priced" | "free" | "mixed" | "unpriced";
+
+export function modelPricingState(model: ModelTotals): ModelPricingState {
+  if (isModelCostUnknown(model)) return "unpriced";
+  if (model.unpricedRecords > 0 || model.unpricedTokens > 0) return "mixed";
+  return model.costUsd === 0 ? "free" : "priced";
+}
+
 /** Unknown cost yields null cost share; unpriced models still have token shares. */
 export function modelShare(model: ModelTotals, metric: "cost" | "tokens"): number | null {
   if (metric === "tokens") return model.tokenShare;

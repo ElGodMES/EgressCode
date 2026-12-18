@@ -861,53 +861,72 @@ function ModelsSection(props: {
   return (
     <SettingsSection title={gt("By model")}>
       <View className="flex-row flex-wrap">
-        {ordered.map((model, index) => (
-          <View
-            key={`${model.provider}:${model.model}`}
-            className={cn(
-              "flex-row items-center gap-3 p-4",
-              index >= props.columns && "border-t border-border-subtle",
-              index % props.columns === 1 && "border-l border-border-subtle",
-            )}
-            style={{ width: `${100 / props.columns}%` }}
-          >
+        {ordered.map((model, index) => {
+          const costUnknown = isModelCostUnknown(model);
+          const hasUnpriced = costUnknown || model.unpricedRecords > 0 || model.unpricedTokens > 0;
+          const unpricedBadgeLabel = gt("Unpriced", { $context: "model with no known price" });
+          return (
             <View
-              className="size-2.5 shrink-0 rounded-full"
-              style={{ backgroundColor: colors[model.provider] }}
-            />
-            <View className="min-w-0 flex-1 gap-0.5">
-              <Text className="text-base text-foreground" numberOfLines={1}>
-                {model.model}
-              </Text>
-              <Text className="text-sm text-foreground-muted">
+              key={`${model.provider}:${model.model}`}
+              className={cn(
+                "flex-row items-center gap-3 p-4",
+                index >= props.columns && "border-t border-border-subtle",
+                index % props.columns === 1 && "border-l border-border-subtle",
+              )}
+              style={{ width: `${100 / props.columns}%` }}
+            >
+              <View
+                className="size-2.5 shrink-0 rounded-full"
+                style={{ backgroundColor: colors[model.provider] }}
+              />
+              <View className="min-w-0 flex-1 gap-0.5">
+                <View className="flex-row items-center gap-1.5">
+                  <Text className="shrink text-base text-foreground" numberOfLines={1}>
+                    {model.model}
+                  </Text>
+                  {hasUnpriced ? (
+                    <View
+                      accessible
+                      accessibilityRole="text"
+                      accessibilityLabel={unpricedBadgeLabel}
+                      className="rounded-full bg-amber-500/15 px-1.5 py-0.5"
+                    >
+                      <Text className="text-[11px] font-ec-medium text-adaptive-amber-600-400">
+                        {unpricedBadgeLabel}
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
+                <Text className="text-sm text-foreground-muted">
+                  {metric === "tokens"
+                    ? costUnknown
+                      ? gt("{share} of tokens · no known rates", {
+                          share: formatPercent(model.tokenShare),
+                        })
+                      : gt("{share} of tokens · {cost}", {
+                          share: formatPercent(model.tokenShare),
+                          cost: formatUsd(model.costUsd),
+                        })
+                    : costUnknown
+                      ? gt("no known rates · {tokens} tokens", {
+                          tokens: formatTokens(model.totalTokens),
+                        })
+                      : gt("{share} of cost · {tokens} tokens", {
+                          share: formatPercent(model.costShare),
+                          tokens: formatTokens(model.totalTokens),
+                        })}
+                </Text>
+              </View>
+              <Text className="text-base tabular-nums text-foreground">
                 {metric === "tokens"
-                  ? isModelCostUnknown(model)
-                    ? gt("{share} of tokens · no known rates", {
-                        share: formatPercent(model.tokenShare),
-                      })
-                    : gt("{share} of tokens · {cost}", {
-                        share: formatPercent(model.tokenShare),
-                        cost: formatUsd(model.costUsd),
-                      })
-                  : isModelCostUnknown(model)
-                    ? gt("no known rates · {tokens} tokens", {
-                        tokens: formatTokens(model.totalTokens),
-                      })
-                    : gt("{share} of cost · {tokens} tokens", {
-                        share: formatPercent(model.costShare),
-                        tokens: formatTokens(model.totalTokens),
-                      })}
+                  ? formatTokens(model.totalTokens)
+                  : costUnknown
+                    ? unpricedBadgeLabel
+                    : formatUsd(model.costUsd)}
               </Text>
             </View>
-            <Text className="text-base tabular-nums text-foreground">
-              {metric === "tokens"
-                ? formatTokens(model.totalTokens)
-                : isModelCostUnknown(model)
-                  ? gt("Unpriced", { $context: "model with no known price" })
-                  : formatUsd(model.costUsd)}
-            </Text>
-          </View>
-        ))}
+          );
+        })}
       </View>
     </SettingsSection>
   );

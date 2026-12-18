@@ -1,9 +1,11 @@
+import { CircleAlertIcon } from "lucide-react";
 import { T, useGT, useLocale, Var } from "gt-react";
 import { formatPercent, formatTokens, formatUsd } from "@egresscode/shared/usageFormat";
 import { isModelCostUnknown, type ModelTotals } from "@egresscode/shared/usageMerge";
 
 import { mergeAnsweredUsage, type EnvironmentUsageStatus } from "../../state/usage";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
+import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import {
   Dialog,
@@ -20,6 +22,7 @@ import {
   cacheHitRate,
   costPerMillionTokens,
   costTypeSegments,
+  modelPricingState,
   speedCostSegments,
   tokenTypeSegments,
 } from "./usageBreakdown";
@@ -58,6 +61,13 @@ export function UsageModelDialog({
   const providers = [model.provider];
   const presentation = PROVIDER_PRESENTATION[model.provider];
   const costUnknown = isModelCostUnknown(model);
+  const pricingState = modelPricingState(model);
+  const hasUnpriced = pricingState === "unpriced" || pricingState === "mixed";
+  const unpricedNotice = hasUnpriced
+    ? gt("{tokens} tokens have no known price", {
+        tokens: formatTokens(model.unpricedTokens),
+      })
+    : null;
   const hitRate = cacheHitRate(model);
   const perMillion = costPerMillionTokens(model);
   const stats = [
@@ -86,6 +96,18 @@ export function UsageModelDialog({
               iconClassName="size-5"
             />
             <DialogTitle>{model.model}</DialogTitle>
+            {unpricedNotice !== null ? (
+              <Badge
+                variant="warning"
+                size="sm"
+                role="status"
+                aria-label={unpricedNotice}
+                title={unpricedNotice}
+              >
+                <CircleAlertIcon aria-hidden />
+                <T>Unpriced</T>
+              </Badge>
+            ) : null}
           </div>
           <DialogDescription>
             {presentation.label}

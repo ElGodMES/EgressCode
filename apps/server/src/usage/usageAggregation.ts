@@ -10,7 +10,10 @@ import type {
 } from "@egresscode/contracts";
 
 import { EMPTY_TOTALS, type UsageRecord } from "@egresscode/provider-core/server/usage";
+import { mergeUsageCopies, resolveDuplicateUsageCopy } from "./usageDedupe.ts";
 import { lookupRate, priceUsage, type RateTable } from "./usagePricing.ts";
+
+export { mergeUsageCopies };
 
 // en-CA gives ISO-ordered parts in the requested zone; Date getters are host-local.
 function makeDayFormatter(timeZone: string): (timestampMs: number) => string {
@@ -142,75 +145,21 @@ export interface AggregateResult {
   readonly outOfWindow: number;
 }
 
-/**
- * Partial copies share a billed message's key: keep each token channel's maximum and the larger
- * reported cost, and the first copy's time, model, session and speed so it stays in its bucket.
- */
-export function mergeUsageCopies(held: UsageRecord, copy: UsageRecord): UsageRecord {
-  const a = held.totals;
-  const b = copy.totals;
-  const reportedCostUsd =
-    held.reportedCostUsd === null || copy.reportedCostUsd === null
-      ? (held.reportedCostUsd ?? copy.reportedCostUsd)
-      : Math.max(held.reportedCostUsd, copy.reportedCostUsd);
-  if (
-    b.uncachedInputTokens <= a.uncachedInputTokens &&
-    b.cachedInputTokens <= a.cachedInputTokens &&
-    b.cacheCreationTokens <= a.cacheCreationTokens &&
-    b.outputTokens <= a.outputTokens &&
-    b.reasoningTokens <= a.reasoningTokens &&
-    (copy.cacheCreation1hTokens ?? 0) <= (held.cacheCreation1hTokens ?? 0) &&
-    reportedCostUsd === held.reportedCostUsd
-  ) {
-    return held;
+export function resolveRecordPricingTarget(
+  record: Pick<UsageRecord, "provider" | "model" | "rateModel">,
+  options: Pick<AggregateOptions, "rates" | "modelAliases" | "rateModel">,
+): Pick<UsageRecord, "model" | "rateModel"> {
+  const alias = options.modelAliases?.get(record.model);
+  if (alias === undefined) {
+    return record.rateModel === undefined
+      ? { model: record.model }
+      : { model: record.model, rateModel: record.rateModel };
   }
-  const cacheCreation1hTokens = Math.max(
-    held.cacheCreation1hTokens ?? 0,
-    copy.cacheCreation1hTokens ?? 0,
-  );
-  const estimatedCategoryCostUsd = copy.estimatedCategoryCostUsd ?? held.estimatedCategoryCostUsd;
-  const estimatedCacheSavingsUsd =
-    held.estimatedCacheSavingsUsd === undefined || copy.estimatedCacheSavingsUsd === undefined
-      ? (held.estimatedCacheSavingsUsd ?? copy.estimatedCacheSavingsUsd)
-      : Math.max(held.estimatedCacheSavingsUsd, copy.estimatedCacheSavingsUsd);
-  return {
-    ...held,
-    ...(cacheCreation1hTokens > 0 ? { cacheCreation1hTokens } : {}),
-    ...(estimatedCategoryCostUsd !== undefined ? { estimatedCategoryCostUsd } : {}),
-    ...(estimatedCacheSavingsUsd !== undefined ? { estimatedCacheSavingsUsd } : {}),
-    totals: {
-      uncachedInputTokens: Math.max(a.uncachedInputTokens, b.uncachedInputTokens),
-      cachedInputTokens: Math.max(a.cachedInputTokens, b.cachedInputTokens),
-      cacheCreationTokens: Math.max(a.cacheCreationTokens, b.cacheCreationTokens),
-      outputTokens: Math.max(a.outputTokens, b.outputTokens),
-      reasoningTokens: Math.max(a.reasoningTokens, b.reasoningTokens),
-    },
-    reportedCostUsd,
-  };
-}
-
-/**
- * Grok reports each turn once, complete, so real copies are equal. A larger one is a deleted
- * transcript's pre-v17 maximum over turns that shared a prompt id, whichever source it came from.
- */
-function smallestGrokCopy(held: UsageRecord, copy: UsageRecord): UsageRecord {
-  const a = held.totals;
-  const b = copy.totals;
-  const reportedCostUsd =
-    held.reportedCostUsd === null || copy.reportedCostUsd === null
-      ? (held.reportedCostUsd ?? copy.reportedCostUsd)
-      : Math.min(held.reportedCostUsd, copy.reportedCostUsd);
-  return {
-    ...held,
-    totals: {
-      uncachedInputTokens: Math.min(a.uncachedInputTokens, b.uncachedInputTokens),
-      cachedInputTokens: Math.min(a.cachedInputTokens, b.cachedInputTokens),
-      cacheCreationTokens: Math.min(a.cacheCreationTokens, b.cacheCreationTokens),
-      outputTokens: Math.min(a.outputTokens, b.outputTokens),
-      reasoningTokens: Math.min(a.reasoningTokens, b.reasoningTokens),
-    },
-    reportedCostUsd,
-  };
+  const rateModel =
+    lookupRate(options.rates, alias) === null
+      ? options.rateModel?.(record.provider, alias)
+      : undefined;
+  return rateModel === undefined ? { model: alias } : { model: alias, rateModel };
 }
 
 interface Contribution {
@@ -261,10 +210,7 @@ export class UsageAggregator {
       if (held !== undefined) {
         this.#duplicatesDropped += 1;
         if (held.bucket !== null) {
-          held.record =
-            record.provider === "grok"
-              ? smallestGrokCopy(held.record, record)
-              : mergeUsageCopies(held.record, record);
+          held.record = resolveDuplicateUsageCopy(held.record, record);
         }
         return false;
       }
@@ -347,14 +293,12 @@ export class UsageAggregator {
 
   // Aliases use the target's rate. Only an unpriced target goes through the provider's own rate naming.
   #mapModel(record: UsageRecord): UsageRecord {
-    const model = this.#options.modelAliases?.get(record.model);
-    if (model === undefined) return record;
+    if (this.#options.modelAliases?.has(record.model) !== true) return record;
+    const target = resolveRecordPricingTarget(record, this.#options);
     const { rateModel: _rateModel, ...rest } = record;
-    const rateModel =
-      lookupRate(this.#options.rates, model) === null
-        ? this.#options.rateModel?.(record.provider, model)
-        : undefined;
-    return rateModel === undefined ? { ...rest, model } : { ...rest, model, rateModel };
+    return target.rateModel === undefined
+      ? { ...rest, model: target.model }
+      : { ...rest, model: target.model, rateModel: target.rateModel };
   }
 
   // Time-ordered records usually reuse the previous bucket; avoid rebuilding its key.

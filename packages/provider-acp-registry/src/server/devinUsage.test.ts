@@ -782,6 +782,47 @@ describe("devinOrchestrationUsageRecord", () => {
       devinOrchestrationUsageRecord(
         "session-egress",
         makeTurn({
+          model: "swe-2-high",
+          turnTokenUsage: {
+            usageScope: "main_agent",
+            usageStatus: "complete",
+            hasSubagents: false,
+            inputTokens: 200,
+            outputTokens: 40,
+            cost: { amount: 0, currency: "USD" },
+          },
+        }),
+      ),
+    ).toMatchObject({
+      model: "swe-2-high",
+      rateModel: "swe-2",
+      reportedCostUsd: 0,
+    });
+
+    expect(
+      devinOrchestrationUsageRecord(
+        "session-egress",
+        makeTurn({
+          model: "swe-2-high",
+          turnTokenUsage: {
+            usageScope: "main_agent",
+            usageStatus: "complete",
+            hasSubagents: false,
+            inputTokens: 200,
+            outputTokens: 40,
+          },
+        }),
+      ),
+    ).toMatchObject({
+      model: "swe-2-high",
+      rateModel: "swe-2",
+      reportedCostUsd: null,
+    });
+
+    expect(
+      devinOrchestrationUsageRecord(
+        "session-egress",
+        makeTurn({
           model: undefined,
           turnTokenUsage: {
             usageScope: "main_agent",

@@ -163,6 +163,9 @@ const FIRST_PARTY_PROVIDERS = new Set([
   "xai",
 ]);
 
+// Tracks bare keys synthesized by parseRateTable and which single-segment first-party prefixes produced them.
+const synthesizedBareSources = new WeakMap<RateTable, ReadonlyMap<string, ReadonlySet<string>>>();
+
 /** Drops models missing input or output rates to avoid understating cost. */
 export function parseRateTable(document: unknown): RateTable {
   const table = new Map<string, ModelRate>();
@@ -182,21 +185,49 @@ export function parseRateTable(document: unknown): RateTable {
     });
   }
 
-  const aliasCandidates = new Map<string, { rate: ModelRate | null; firstParty: boolean }>();
+  const aliasCandidates = new Map<
+    string,
+    { rate: ModelRate | null; firstParty: boolean; firstPartyProviders: Set<string> }
+  >();
   for (const [key, rate] of table) {
     const slash = key.indexOf("/");
     const alias = slash === -1 ? bedrockBaseModelName(key) : bareModelName(key);
     if (alias.length === 0 || alias === key || table.has(alias)) continue;
-    const firstParty = slash !== -1 && FIRST_PARTY_PROVIDERS.has(key.slice(0, slash));
+    const prefix = slash === -1 ? null : key.slice(0, slash);
+    const firstPartyProvider =
+      prefix !== null && !key.slice(slash + 1).includes("/") && FIRST_PARTY_PROVIDERS.has(prefix)
+        ? prefix
+        : null;
+    const firstParty = firstPartyProvider !== null;
     const held = aliasCandidates.get(alias);
     if (held === undefined || (firstParty && !held.firstParty)) {
-      aliasCandidates.set(alias, { rate, firstParty });
+      aliasCandidates.set(alias, {
+        rate,
+        firstParty,
+        firstPartyProviders:
+          firstPartyProvider === null ? new Set() : new Set([firstPartyProvider]),
+      });
     } else if (held.rate !== null && firstParty === held.firstParty) {
-      aliasCandidates.set(alias, { rate: mergeAliasRate(held.rate, rate), firstParty });
+      const merged = mergeAliasRate(held.rate, rate);
+      if (merged !== null && firstPartyProvider !== null) {
+        held.firstPartyProviders.add(firstPartyProvider);
+      }
+      aliasCandidates.set(alias, {
+        rate: merged,
+        firstParty,
+        firstPartyProviders: held.firstPartyProviders,
+      });
     }
   }
-  for (const [alias, { rate }] of aliasCandidates) {
-    if (rate !== null) table.set(alias, rate);
+  const synthesizedAliases = new Map<string, ReadonlySet<string>>();
+  for (const [alias, { rate, firstPartyProviders }] of aliasCandidates) {
+    if (rate !== null) {
+      table.set(alias, rate);
+      synthesizedAliases.set(alias, firstPartyProviders);
+    }
+  }
+  if (synthesizedAliases.size > 0) {
+    synthesizedBareSources.set(table, synthesizedAliases);
   }
 
   return table;
@@ -312,19 +343,102 @@ export function lookupRate(table: RateTable, model: string): ModelRate | null {
   return rate;
 }
 
-/** A priceable model the table has no rate for; a newer table may list it. */
-export function isUnlistedModel(table: RateTable, model: string): boolean {
+const PROVIDER_PREFIX_ALIASES = new Map<string, string>([
+  ["google", "gemini"],
+  ["opencode-go", "opencode_go"],
+  ["vertex-ai", "vertex_ai"],
+  ["x-ai", "xai"],
+]);
+
+function firstPartyProviderForModel(bareName: string): string | null {
+  if (bareName.startsWith("claude-")) return "anthropic";
+  if (
+    bareName.startsWith("gpt-") ||
+    bareName.startsWith("chatgpt-") ||
+    /^o[134](?:-|$)/.test(bareName)
+  ) {
+    return "openai";
+  }
+  if (bareName.startsWith("gemini-")) return "gemini";
+  if (bareName.startsWith("grok-")) return "xai";
+  if (bareName.startsWith("deepseek-")) return "deepseek";
+  if (
+    bareName.startsWith("mistral-") ||
+    bareName.startsWith("codestral-") ||
+    bareName.startsWith("ministral-") ||
+    bareName.startsWith("pixtral-")
+  ) {
+    return "mistral";
+  }
+  if (bareName.startsWith("llama-")) return "meta";
+  return null;
+}
+
+function isPriceableModel(model: string): boolean {
   const bareName = bareModelName(stripVariantSuffix(normalizeRateKey(model)));
-  return (
-    bareName.length > 0 && !UNPRICEABLE_MODELS.has(bareName) && lookupRate(table, model) === null
-  );
+  return bareName.length > 0 && !UNPRICEABLE_MODELS.has(bareName);
+}
+
+function bareFallbackRate(
+  table: RateTable,
+  bareName: string,
+  allowedFirstParty: string | null,
+): ModelRate | null {
+  const rate = table.get(bareName);
+  if (rate !== undefined) {
+    const synthesizedFrom = synthesizedBareSources.get(table)?.get(bareName);
+    if (
+      synthesizedFrom === undefined ||
+      (allowedFirstParty !== null && synthesizedFrom.has(allowedFirstParty))
+    ) {
+      return rate;
+    }
+    return null;
+  }
+  return allowedFirstParty !== null
+    ? (table.get(`${allowedFirstParty}/${bareName}`) ?? null)
+    : null;
 }
 
 function resolveRate(table: RateTable, model: string): ModelRate | null {
   const key = stripVariantSuffix(normalizeRateKey(model));
   const bareName = bareModelName(key);
   if (bareName.length === 0 || UNPRICEABLE_MODELS.has(bareName)) return null;
-  return table.get(key) ?? null;
+  const exact = table.get(key);
+  if (exact !== undefined) return exact;
+
+  const slash = key.indexOf("/");
+  if (slash !== -1) {
+    const prefix = key.slice(0, slash);
+    const rest = key.slice(slash + 1);
+    const aliasedPrefix = PROVIDER_PREFIX_ALIASES.get(prefix);
+    if (aliasedPrefix !== undefined) {
+      const aliased = table.get(`${aliasedPrefix}/${rest}`);
+      if (aliased !== undefined) return aliased;
+    }
+    // Only strip a single-segment first-party prefix when it owns the model family
+    // and the bare entry is explicit or synthesized from that same first party.
+    if (!rest.includes("/")) {
+      const canonicalPrefix = aliasedPrefix ?? prefix;
+      if (
+        FIRST_PARTY_PROVIDERS.has(canonicalPrefix) &&
+        firstPartyProviderForModel(bareName) === canonicalPrefix
+      ) {
+        return bareFallbackRate(table, bareName, canonicalPrefix);
+      }
+    }
+    return null;
+  }
+
+  const bedrockBase = bedrockBaseModelName(key);
+  if (bedrockBase !== key) {
+    return bareFallbackRate(table, bedrockBase, firstPartyProviderForModel(bedrockBase));
+  }
+  const maker = firstPartyProviderForModel(key);
+  if (maker !== null) {
+    return table.get(`${maker}/${key}`) ?? null;
+  }
+  return null;
 }
 
 export type PricedRecord = Pick<
@@ -339,9 +453,55 @@ export type PricedRecord = Pick<
   | "estimatedCacheSavingsUsd"
 > & { readonly aggregate?: boolean };
 
-function recordRate(table: RateTable, record: PricedRecord): ModelRate | null {
-  const rate = record.rateModel === undefined ? null : lookupRate(table, record.rateModel);
-  return rate ?? lookupRate(table, record.model);
+function qualifiedRatePrefix(model: string): string | null {
+  const key = stripVariantSuffix(normalizeRateKey(model));
+  const slash = key.indexOf("/");
+  if (slash === -1) return key.startsWith("anthropic.") ? "anthropic." : null;
+  const prefix = key.slice(0, slash);
+  const rest = key.slice(slash + 1);
+  if (rest.includes("/")) return prefix;
+  return PROVIDER_PREFIX_ALIASES.get(prefix) ?? prefix;
+}
+
+function lookupRateWithQualifiedPeer(
+  table: RateTable,
+  candidate: string,
+  peerPrefix: string | null,
+): ModelRate | null {
+  if (peerPrefix === null) return lookupRate(table, candidate);
+  const candidateKey = stripVariantSuffix(normalizeRateKey(candidate));
+  if (candidateKey.includes("/") || candidateKey.startsWith("anthropic.")) {
+    return lookupRate(table, candidate);
+  }
+  if (candidateKey.length === 0 || UNPRICEABLE_MODELS.has(candidateKey)) return null;
+  const maker = firstPartyProviderForModel(candidateKey);
+  if (maker !== null && FIRST_PARTY_PROVIDERS.has(peerPrefix) && maker !== peerPrefix) return null;
+  return bareFallbackRate(table, candidateKey, maker);
+}
+
+export function resolveUsageRate(
+  table: RateTable,
+  record: Pick<PricedRecord, "model" | "rateModel">,
+): ModelRate | null {
+  if (record.rateModel === undefined) return lookupRate(table, record.model);
+  const rate = lookupRateWithQualifiedPeer(
+    table,
+    record.rateModel,
+    qualifiedRatePrefix(record.model),
+  );
+  if (rate !== null) return rate;
+  return lookupRateWithQualifiedPeer(table, record.model, qualifiedRatePrefix(record.rateModel));
+}
+
+/** True when pricing finds no rate even though at least one candidate model is priceable. */
+export function isUnlistedUsageRecord(
+  table: RateTable,
+  record: Pick<PricedRecord, "model" | "rateModel">,
+): boolean {
+  const priceable =
+    (record.rateModel !== undefined && isPriceableModel(record.rateModel)) ||
+    isPriceableModel(record.model);
+  return priceable && resolveUsageRate(table, record) === null;
 }
 
 export interface PricedUsage {
@@ -383,6 +543,24 @@ function sumCategories(cost: UsageCategoryCost): number {
   return cost.input + cost.cacheRead + cost.cacheWrite + cost.output;
 }
 
+function tokenWeightedCategoryCost(
+  totals: PricedRecord["totals"],
+  costUsd: number,
+): UsageCategoryCost | null {
+  const billableTokens =
+    totals.uncachedInputTokens +
+    totals.cachedInputTokens +
+    totals.cacheCreationTokens +
+    totals.outputTokens;
+  if (billableTokens <= 0) return null;
+  return {
+    input: (costUsd * totals.uncachedInputTokens) / billableTokens,
+    cacheRead: (costUsd * totals.cachedInputTokens) / billableTokens,
+    cacheWrite: (costUsd * totals.cacheCreationTokens) / billableTokens,
+    output: (costUsd * totals.outputTokens) / billableTokens,
+  };
+}
+
 /** Reasoning tokens are already included in outputTokens; do not charge twice. */
 export function priceUsage(
   table: RateTable,
@@ -416,11 +594,16 @@ export function priceUsage(
       };
     }
   }
-  const rate = override ?? recordRate(table, record);
+  const rate = override ?? resolveUsageRate(table, record);
   if (rate === null) {
-    return reported === null
-      ? unsplitUsage(0, "unpriced")
-      : unsplitUsage(reported, "providerReported");
+    if (reported === null) return unsplitUsage(0, "unpriced");
+    return {
+      costUsd: reported,
+      costSource: "providerReported",
+      categoryCostUsd: tokenWeightedCategoryCost(totals, reported),
+      speedPremiumUsd: 0,
+      cacheSavingsUsd: 0,
+    };
   }
 
   const rates = ratesAt(rate, record.speed, record);
@@ -429,7 +612,13 @@ export function priceUsage(
   const listCost = costByCategory(record, rates);
   const listCostUsd = sumCategories(listCost);
   if (reported !== null && listCostUsd <= 0) {
-    return unsplitUsage(reported, "providerReported", cacheSavingsUsd);
+    return {
+      costUsd: reported,
+      costSource: "providerReported",
+      categoryCostUsd: tokenWeightedCategoryCost(totals, reported),
+      speedPremiumUsd: 0,
+      cacheSavingsUsd,
+    };
   }
   const premiumUsd =
     record.speed === "standard"
