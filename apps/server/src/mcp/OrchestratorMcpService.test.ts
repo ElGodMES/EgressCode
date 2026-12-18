@@ -67,6 +67,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
@@ -35594,4 +35595,760 @@ describe("OrchestratorMcpService managed worktree receipt recovery and RW lock",
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  describe("Phase 4 hardening: typed error handling, interrupts, redaction, telemetry, effortHint, and rosterDrift", () => {
+    it.effect("redacts secrets and private credentials from sanitized MCP error summaries", () =>
+      Effect.sync(() => {
+        const raw = [
+          "Upstream failed with Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secretpayload",
+          "openai=sk-proj1234567890abcdef",
+          "ghp_1234567890abcdef123456",
+          "api_key=super-secret-value password='my-password' secret=topsecret",
+          '{"api_key":"json-api-secret-42","password":"json-password-42","token":"json-token-42"}',
+          "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END PRIVATE KEY-----",
+        ].join("\n");
+        const sanitized = OrchestratorMcpService.sanitizeMcpText(raw, 400);
+        assert.notInclude(sanitized, "secretpayload");
+        assert.notInclude(sanitized, "sk-proj1234567890abcdef");
+        assert.notInclude(sanitized, "ghp_1234567890abcdef123456");
+        assert.notInclude(sanitized, "super-secret-value");
+        assert.notInclude(sanitized, "my-password");
+        assert.notInclude(sanitized, "topsecret");
+        assert.notInclude(sanitized, "json-api-secret-42");
+        assert.notInclude(sanitized, "json-password-42");
+        assert.notInclude(sanitized, "json-token-42");
+        assert.notInclude(sanitized, "MIIEvQIBADAN");
+        assert.include(sanitized, "[redacted]");
+        assert.include(sanitized, "[redacted-private-key]");
+        assert.notInclude(sanitized, "\n");
+      }),
+    );
+
+    it.effect(
+      "recoverOptionalMcpOperation preserves interrupts, treats expected absence quietly, and emits actionable sanitized payloads on unexpected failures",
+      () =>
+        Effect.gen(function* () {
+          // Pure interrupt must propagate untouched.
+          const degradedEvents: Array<OrchestratorMcpService.StructuredMcpOperationError> = [];
+          const interruptExit = yield* Effect.exit(
+            Effect.interrupt.pipe(
+              OrchestratorMcpService.recoverOptionalMcpOperation({
+                operation: "test.interrupt",
+                category: "thread_read",
+                remediation: "Retry after cancellation completes.",
+                onDegraded: (payload) => degradedEvents.push(payload),
+              }),
+            ),
+          );
+          assert.isTrue(Exit.isFailure(interruptExit));
+          if (Exit.isFailure(interruptExit)) {
+            assert.isTrue(Cause.hasInterrupts(interruptExit.cause));
+          }
+          assert.equal(degradedEvents.length, 0);
+
+          // Composite fail + interrupt cause must also preserve interruption.
+          const compositeExit = yield* Effect.exit(
+            Effect.failCause(
+              Cause.combine(
+                Cause.fail({ _tag: "SimulatedFailure", message: "boom" }),
+                Cause.interrupt(),
+              ),
+            ).pipe(
+              OrchestratorMcpService.recoverOptionalMcpOperation({
+                operation: "test.composite_interrupt",
+                category: "thread_read",
+                remediation: "Retry after cancellation completes.",
+                onDegraded: (payload) => degradedEvents.push(payload),
+              }),
+            ),
+          );
+          assert.isTrue(Exit.isFailure(compositeExit));
+          if (Exit.isFailure(compositeExit)) {
+            assert.isTrue(Cause.hasInterrupts(compositeExit.cause));
+            assert.isTrue(Cause.hasFails(compositeExit.cause));
+          }
+          assert.equal(degradedEvents.length, 0);
+
+          // Expected optional absence annotates span as absent without emitting a degraded error.
+          const absentResult = yield* Effect.withSpan("test.absent")(
+            Effect.gen(function* () {
+              const value = yield* Effect.fail({
+                _tag: "ThreadManagementThreadNotFoundError",
+                message: "not found",
+              }).pipe(
+                OrchestratorMcpService.recoverOptionalMcpOperation({
+                  operation: "test.optional_thread",
+                  category: "thread_read",
+                  remediation: "Verify thread id.",
+                  onDegraded: (payload) => degradedEvents.push(payload),
+                }),
+              );
+              const span = yield* Effect.currentSpan;
+              return { value, status: span.attributes.get("mcp.operation.status") };
+            }),
+          );
+          assert.isUndefined(absentResult.value);
+          assert.equal(absentResult.status, "absent");
+          assert.equal(degradedEvents.length, 0);
+
+          // Unexpected failure emits only allowlisted diagnostics (no arbitrary message/name/tag,
+          // no JSON-quoted credentials, and no filesystem paths) while preserving actionable fields.
+          const loggedWarnings: Array<unknown> = [];
+          const captureLogger = Logger.layer(
+            [
+              Logger.make(({ logLevel, message }) => {
+                if (logLevel === "Warn") loggedWarnings.push(message);
+              }),
+            ],
+            { mergeWithExisting: false },
+          );
+          const degradedResult = yield* Effect.withSpan("test.degraded")(
+            Effect.gen(function* () {
+              const value = yield* Effect.fail({
+                _tag: '{"token":"arbitrary-tag-secret"} /Users/alice/.env',
+                name: "SensitiveName C:\\Users\\bob\\.ssh\\id_rsa",
+                message:
+                  'DB error {"api_key":"sk-json-secret-99","password":"json-password-99"} reading /Users/alice/.ssh/id_rsa and C:\\Users\\bob\\.env',
+              }).pipe(
+                OrchestratorMcpService.recoverOptionalMcpOperation({
+                  operation: "test.settings_read",
+                  category: "settings_read",
+                  remediation: "Inspect settings store health and retry.",
+                  onDegraded: (payload) => degradedEvents.push(payload),
+                }),
+              );
+              const span = yield* Effect.currentSpan;
+              return {
+                value,
+                status: span.attributes.get("mcp.operation.status"),
+                errorTag: span.attributes.get("mcp.operation.error_tag"),
+              };
+            }),
+          ).pipe(Effect.provide(captureLogger));
+          assert.isUndefined(degradedResult.value);
+          assert.equal(degradedResult.status, "degraded_error");
+          assert.equal(degradedResult.errorTag, "UnknownError");
+          assert.equal(degradedEvents.length, 1);
+          const payload = degradedEvents[0]!;
+          assert.equal(payload.operation, "test.settings_read");
+          assert.equal(payload.category, "settings_read");
+          assert.equal(payload.remediation, "Inspect settings store health and retry.");
+          assert.equal(payload.errorTag, "UnknownError");
+          assert.equal(payload.summary, "UnknownError during test.settings_read (settings_read)");
+          const serializedLog = JSON.stringify({ payload, loggedWarnings });
+          assert.notInclude(serializedLog, "arbitrary-tag-secret");
+          assert.notInclude(serializedLog, "SensitiveName");
+          assert.notInclude(serializedLog, "sk-json-secret-99");
+          assert.notInclude(serializedLog, "json-password-99");
+          assert.notInclude(serializedLog, "/Users/alice");
+          assert.notInclude(serializedLog, "C:\\\\Users\\\\bob");
+
+          // Known allowlisted error tags classify cleanly while still omitting sensitive message/paths.
+          const allowlistedError = new Error(
+            'Failed reading /Users/alice/.env with {"secret":"top-secret-json"}',
+          );
+          allowlistedError.name = "CustomSensitiveErrorName /Users/alice/.ssh/id_rsa";
+          yield* Effect.fail({
+            _tag: "PermissionDenied",
+            message: 'EACCES /Users/alice/.ssh/id_rsa {"password":"secret"}',
+          }).pipe(
+            OrchestratorMcpService.recoverOptionalMcpOperation({
+              operation: "test.allowlisted_tag",
+              category: "settings_read",
+              remediation: "Check file permissions and retry.",
+              onDegraded: (entry) => degradedEvents.push(entry),
+            }),
+            Effect.provide(captureLogger),
+          );
+          yield* Effect.fail(allowlistedError).pipe(
+            OrchestratorMcpService.recoverOptionalMcpOperation({
+              operation: "test.custom_error_name",
+              category: "settings_read",
+              remediation: "Inspect operation health and retry.",
+              onDegraded: (entry) => degradedEvents.push(entry),
+            }),
+            Effect.provide(captureLogger),
+          );
+          assert.equal(degradedEvents[1]!.errorTag, "PermissionDenied");
+          assert.equal(
+            degradedEvents[1]!.summary,
+            "PermissionDenied during test.allowlisted_tag (settings_read)",
+          );
+          assert.equal(degradedEvents[2]!.errorTag, "Error");
+          assert.equal(
+            degradedEvents[2]!.summary,
+            "Error during test.custom_error_name (settings_read)",
+          );
+          const allSerializedLogs = JSON.stringify({ degradedEvents, loggedWarnings });
+          assert.notInclude(allSerializedLogs, "CustomSensitiveErrorName");
+          assert.notInclude(allSerializedLogs, "top-secret-json");
+          assert.notInclude(allSerializedLogs, "/Users/alice");
+        }),
+    );
+
+    it.effect(
+      "routes effortHint only when no explicit effort is supplied and honors advertised descriptors",
+      () =>
+        Effect.sync(() => {
+          const baseSelection: ModelSelection = {
+            instanceId: ProviderInstanceId.make("codex-default"),
+            model: "gpt-5.4",
+          };
+          const reasoningDescriptors = [
+            {
+              id: TrimmedNonEmptyString.make("thought_level"),
+              label: TrimmedNonEmptyString.make("Thinking"),
+              type: "select" as const,
+              role: "reasoning" as const,
+              options: [
+                {
+                  id: TrimmedNonEmptyString.make("low"),
+                  label: TrimmedNonEmptyString.make("Low"),
+                },
+                {
+                  id: TrimmedNonEmptyString.make("medium"),
+                  label: TrimmedNonEmptyString.make("Medium"),
+                },
+                {
+                  id: TrimmedNonEmptyString.make("high"),
+                  label: TrimmedNonEmptyString.make("High"),
+                },
+              ],
+            },
+          ];
+
+          const applied = OrchestratorMcpService.applyDelegationEffortHint({
+            modelSelection: baseSelection,
+            optionDescriptors: reasoningDescriptors,
+            hint: "low",
+            source: "tier_routine",
+          });
+          assert.isTrue(applied.applied);
+          assert.equal(applied.reason, "applied");
+          assert.equal(applied.optionId, "thought_level");
+          assert.equal(applied.appliedValue, "low");
+          assert.deepEqual(applied.modelSelection.options, [{ id: "thought_level", value: "low" }]);
+
+          // Explicit effort on target.options wins over effortHint.
+          const explicitWins = OrchestratorMcpService.applyDelegationEffortHint({
+            modelSelection: {
+              ...baseSelection,
+              options: [{ id: "thought_level", value: "high" }],
+            },
+            optionDescriptors: reasoningDescriptors,
+            explicitTargetOptions: [{ id: "thought_level", value: "high" }],
+            hint: "low",
+            source: "tier_routine",
+          });
+          assert.isFalse(explicitWins.applied);
+          assert.equal(explicitWins.reason, "explicit_effort_supplied");
+          assert.deepEqual(explicitWins.modelSelection.options, [
+            { id: "thought_level", value: "high" },
+          ]);
+
+          // Explicit empty options array suppresses hint injection.
+          const explicitClear = OrchestratorMcpService.applyDelegationEffortHint({
+            modelSelection: baseSelection,
+            optionDescriptors: reasoningDescriptors,
+            explicitTargetOptions: [],
+            hint: "low",
+            source: "internal_hint",
+          });
+          assert.isFalse(explicitClear.applied);
+          assert.equal(explicitClear.reason, "explicit_effort_supplied");
+
+          // Pinned team slot selection is never mutated.
+          const pinned = OrchestratorMcpService.applyDelegationEffortHint({
+            modelSelection: baseSelection,
+            optionDescriptors: reasoningDescriptors,
+            pinnedSelection: true,
+            hint: "low",
+            source: "tier_routine",
+          });
+          assert.isFalse(pinned.applied);
+          assert.equal(pinned.reason, "pinned_team_selection");
+
+          // Custom relaxed usage saver derives low effort hint while default efficiency-first stays neutral.
+          const defaultSaverHint = OrchestratorMcpService.deriveDelegationEffortHint({
+            usageSaver: { mode: "efficiency-first", preserveVerificationQuality: true },
+          });
+          assert.isUndefined(defaultSaverHint.hint);
+          assert.equal(defaultSaverHint.source, "none");
+
+          const customSaverHint = OrchestratorMcpService.deriveDelegationEffortHint({
+            usageSaver: { mode: "custom", preserveVerificationQuality: false },
+          });
+          assert.equal(customSaverHint.hint, "low");
+          assert.equal(customSaverHint.source, "usage_saver");
+        }),
+    );
+
+    it.effect(
+      "detects rosterDrift across provider, model, availability, and resume changes without silently substituting providers",
+      () =>
+        Effect.gen(function* () {
+          const codexId = ProviderInstanceId.make("codex-default");
+          const claudeId = ProviderInstanceId.make("claude-default");
+          const report = OrchestratorMcpService.detectDelegationRosterDrift({
+            roleId: "implementation",
+            teammateId: "coder",
+            threadRoleSelection: { instanceId: codexId, model: "gpt-5.4" },
+            liveRoleSelection: { instanceId: claudeId, model: "claude-sonnet-4" },
+            priorResumeSelection: { instanceId: codexId, model: "gpt-5.3" },
+            resolvedSelection: { instanceId: claudeId, model: "claude-sonnet-4" },
+            providers: [
+              {
+                instanceId: codexId,
+                enabled: false,
+                installed: true,
+                status: "disabled",
+                models: [],
+              },
+              {
+                instanceId: claudeId,
+                enabled: true,
+                installed: true,
+                status: "ready",
+                models: [
+                  {
+                    slug: "claude-sonnet-4",
+                    name: "Claude Sonnet 4",
+                    isCustom: false,
+                    capabilities: null,
+                  },
+                ],
+              },
+            ],
+          });
+          assert.isTrue(report.detected);
+          assert.isFalse(report.substitutedProvider);
+          assert.includeMembers(
+            [...report.kinds],
+            [
+              "assignment_provider_changed",
+              "provider_unavailable",
+              "target_diverges_from_roster",
+              "resume_target_diverged",
+            ],
+          );
+          const spanAttrs = yield* Effect.withSpan("test.roster_drift")(
+            Effect.gen(function* () {
+              yield* OrchestratorMcpService.reportDelegationRosterDrift(report);
+              const span = yield* Effect.currentSpan;
+              return {
+                detected: span.attributes.get("delegation.roster_drift.detected"),
+                substituted: span.attributes.get("delegation.roster_drift.substituted_provider"),
+                kinds: span.attributes.get("delegation.roster_drift.kinds"),
+              };
+            }),
+          );
+          assert.equal(spanAttrs.detected, true);
+          assert.equal(spanAttrs.substituted, false);
+          assert.include(String(spanAttrs.kinds), "assignment_provider_changed");
+        }),
+    );
+
+    it.effect(
+      "summarizes preinjection outcomes including Turn-1 truncation downgrade and caps telemetry",
+      () =>
+        Effect.sync(() => {
+          const outcome = OrchestratorMcpService.summarizeDelegatedPreinjectionOutcome({
+            skipped: false,
+            selection: {
+              text: "<preinjected_workspace_context>full text</preinjected_workspace_context>",
+              selectedSimMemory: [],
+              contextPreinjectionStatus: "complete",
+              inlineMaxBytes: 1024,
+              caps: {
+                inlineMaxBytes: 1024,
+                agentsMaxBytes: 512,
+                skillsMaxBytes: 256,
+                lessonsMaxBytes: 256,
+                skillExcerptMaxBytes: 128,
+              },
+              bytes: 72,
+            },
+            boundedText: "<preinjected_workspace_context>short</preinjected_workspace_context>",
+            fallbackInlineMaxBytes: 2048,
+          });
+          assert.equal(outcome.status, "partial");
+          assert.isTrue(outcome.truncatedByTurn1Budget);
+          assert.equal(outcome.inlineMaxBytes, 1024);
+          assert.equal(outcome.bytes, 68);
+          const attrs = OrchestratorMcpService.buildDelegationPreinjectionSpanAttributes(outcome);
+          assert.equal(attrs["delegation.context_preinjection.status"], "partial");
+          assert.equal(attrs["delegation.context_preinjection.agents_max_bytes"], 512);
+          assert.equal(attrs["delegation.context_preinjection.skills_max_bytes"], 256);
+          assert.equal(attrs["delegation.context_preinjection.lessons_max_bytes"], 256);
+        }),
+    );
+
+    it.effect(
+      "delegateTask wires effortHint routing, explicit effort precedence, inlineMaxBytes preinjection caps, rosterDrift non-substitution, and interrupt propagation end to end",
+      () =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const fs = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+              prefix: "ec-mcp-hardening-ws-",
+            });
+            yield* fs.writeFileString(
+              path.join(workspaceRoot, "AGENTS.md"),
+              [
+                "# Workspace Rules",
+                "",
+                "## Commands",
+                "Run scoped tests before finishing.",
+                "",
+                "## Extended Reference",
+                "Detailed documentation block. ".repeat(120),
+              ].join("\n"),
+            );
+            const configLayer = Layer.succeedContext(
+              yield* Layer.build(
+                ServerConfig.layerTest(process.cwd(), { prefix: "ec-mcp-hardening-state-" }),
+              ),
+            );
+            const telemetryLayer = Layer.succeedContext(
+              yield* Layer.build(ExecutionTelemetryMonitor.ExecutionTelemetryMonitorLive),
+            );
+
+            const codexInstanceId = ProviderInstanceId.make("codex");
+            const alternateInstanceId = ProviderInstanceId.make("codex-alt");
+            const projectId = ProjectId.make("project:hardening-e2e");
+            const parentThreadId = ThreadId.make("thread:hardening-parent");
+            const scope = {
+              environmentId: EnvironmentId.make("environment:hardening-e2e"),
+              requestNamespace: "provider-session:hardening-e2e",
+              thread: {
+                threadId: parentThreadId,
+                providerSessionId: "provider-session:hardening-e2e",
+                providerInstanceId: codexInstanceId,
+              },
+              client: undefined,
+              capabilities: new Set(["orchestration"] as const),
+              issuedAt: 1,
+            };
+
+            const effortDescriptors = [
+              {
+                id: TrimmedNonEmptyString.make("reasoningEffort"),
+                label: TrimmedNonEmptyString.make("Reasoning effort"),
+                type: "select" as const,
+                role: "reasoning" as const,
+                options: [
+                  {
+                    id: TrimmedNonEmptyString.make("low"),
+                    label: TrimmedNonEmptyString.make("Low"),
+                  },
+                  {
+                    id: TrimmedNonEmptyString.make("medium"),
+                    label: TrimmedNonEmptyString.make("Medium"),
+                  },
+                  {
+                    id: TrimmedNonEmptyString.make("high"),
+                    label: TrimmedNonEmptyString.make("High"),
+                  },
+                ],
+              },
+            ];
+            const baseProvider = readyCodexProvider();
+            const testModelSlug = baseProvider.models[0]?.slug ?? "gpt-5.4";
+            const providerWithEffort: ServerProvider = {
+              ...baseProvider,
+              instanceId: codexInstanceId,
+              models: [
+                ...baseProvider.models.map((model) => ({
+                  ...model,
+                  capabilities: {
+                    optionDescriptors: effortDescriptors,
+                  },
+                })),
+                ...(baseProvider.models.some((model) => model.slug === "gpt-5.4")
+                  ? []
+                  : [
+                      {
+                        slug: "gpt-5.4",
+                        name: "GPT-5.4",
+                        isCustom: false,
+                        capabilities: {
+                          optionDescriptors: effortDescriptors,
+                        },
+                      },
+                    ]),
+              ],
+            };
+            void testModelSlug;
+            const alternateProvider: ServerProvider = {
+              ...providerWithEffort,
+              instanceId: alternateInstanceId,
+            };
+
+            const dispatchedSelectionsRef = yield* Ref.make<ReadonlyArray<ModelSelection>>([]);
+            const tasksRef = yield* Ref.make<
+              ReadonlyArray<{
+                readonly id: NodeId;
+                readonly childThreadId: ThreadId;
+                readonly prompt: string;
+                readonly title: string | null;
+                readonly modelSelection: ModelSelection;
+              }>
+            >([]);
+            const projectLookupBlock = yield* Deferred.make<void>();
+            const blockProjectLookupRef = yield* Ref.make(false);
+            let nextOrdinal = 0;
+
+            const makeShell = (threadId: ThreadId): OrchestrationV2ThreadShell => ({
+              ...liveThreadShell(threadId),
+              projectId,
+              modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+              worktreePath: workspaceRoot,
+              ...(threadId === parentThreadId
+                ? {
+                    // Thread captured codex while live settings drifted to codex-alt.
+                    agentRoleAssignments: {
+                      coder: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                    },
+                  }
+                : {
+                    lineage: {
+                      rootThreadId: parentThreadId,
+                      parentThreadId,
+                      relationshipToParent: "subagent" as const,
+                    },
+                  }),
+            });
+
+            const threadManagementLayer = Layer.mock(
+              ThreadManagementService.ThreadManagementService,
+              {
+                hasReceipt: () => Effect.succeed(false),
+                assertProviderInstanceEnabled: () => Effect.void,
+                isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+                listAppOwnedChildThreadIds: () => Effect.succeed([]),
+                getThreadShell: (threadId) => Effect.succeed(makeShell(threadId)),
+                getThreadRecords: (threadId) =>
+                  Effect.gen(function* () {
+                    const all = yield* Ref.get(tasksRef);
+                    if (threadId === parentThreadId) {
+                      return {
+                        ...idleThreadProjection(makeShell(parentThreadId)),
+                        runs: [
+                          {
+                            id: RunId.make("run:hardening-parent"),
+                            ordinal: 1,
+                            status: "running",
+                            rootNodeId: NodeId.make("node:hardening-parent-root"),
+                            providerInstanceId: codexInstanceId,
+                            modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                          },
+                        ],
+                        subagents: all.map((entry) => ({
+                          id: entry.id,
+                          threadId: parentThreadId,
+                          origin: "app_owned",
+                          childThreadId: entry.childThreadId,
+                          providerInstanceId: entry.modelSelection.instanceId,
+                          driver: "codex",
+                          model: entry.modelSelection.model,
+                          modelSelection: entry.modelSelection,
+                          prompt: entry.prompt,
+                          title: entry.title,
+                          status: "running",
+                          result: null,
+                        })),
+                      } as unknown as OrchestrationV2ThreadProjection;
+                    }
+                    const match = all.find((entry) => entry.childThreadId === threadId);
+                    return {
+                      ...idleThreadProjection(makeShell(threadId)),
+                      runs: [
+                        {
+                          id: RunId.make(`run:${threadId}`),
+                          ordinal: 1,
+                          status: "running",
+                          delegatedTaskId: match?.id,
+                          providerInstanceId: match?.modelSelection.instanceId ?? codexInstanceId,
+                          modelSelection: match?.modelSelection ?? {
+                            instanceId: codexInstanceId,
+                            model: "gpt-5.4",
+                          },
+                        },
+                      ],
+                    } as unknown as OrchestrationV2ThreadProjection;
+                  }),
+                dispatch: (command) =>
+                  Effect.gen(function* () {
+                    if (command.type === "delegated_task.request") {
+                      nextOrdinal += 1;
+                      const id = NodeId.make(`node:hardening-task-${nextOrdinal}`);
+                      const childThreadId = ThreadId.make(`thread:hardening-child-${nextOrdinal}`);
+                      yield* Ref.update(dispatchedSelectionsRef, (items) => [
+                        ...items,
+                        command.modelSelection,
+                      ]);
+                      yield* Ref.update(tasksRef, (items) => [
+                        ...items,
+                        {
+                          id,
+                          childThreadId,
+                          prompt: command.task,
+                          title: command.title ?? null,
+                          modelSelection: command.modelSelection,
+                        },
+                      ]);
+                      return {
+                        sequence: nextOrdinal,
+                        storedEvents: [
+                          {
+                            event: {
+                              type: "subagent.updated",
+                              payload: {
+                                id,
+                                threadId: parentThreadId,
+                                origin: "app_owned",
+                                childThreadId,
+                                providerInstanceId: command.modelSelection.instanceId,
+                                driver: "codex",
+                                model: command.modelSelection.model,
+                                modelSelection: command.modelSelection,
+                                prompt: command.task,
+                                title: command.title ?? null,
+                                status: "running",
+                                result: null,
+                              },
+                            },
+                          },
+                        ],
+                      } as never;
+                    }
+                    return { sequence: 99, storedEvents: [] } as never;
+                  }),
+              },
+            );
+
+            const adapterLayer = Layer.succeed(
+              ProviderAdapterRegistry.ProviderAdapterRegistryV2,
+              ProviderAdapterRegistry.ProviderAdapterRegistryV2.of({
+                list: () => Effect.succeed([codexInstanceId, alternateInstanceId]),
+                get: (instanceId) =>
+                  Effect.succeed({
+                    instanceId,
+                    driver: ProviderDriverKind.make("codex"),
+                    capabilities: CodexProviderCapabilitiesV2,
+                  } as never),
+              }),
+            );
+
+            const dependencies = Layer.mergeAll(
+              NodeServices.layer,
+              NodeCrypto.layer,
+              configLayer,
+              telemetryLayer,
+              threadManagementLayer,
+              ServerSettings.layerTest({
+                agentRoleAssignments: {
+                  coder: { instanceId: alternateInstanceId, model: "gpt-5.4" },
+                },
+              }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([providerWithEffort, alternateProvider]),
+                refreshInstance: () => Effect.succeed([providerWithEffort, alternateProvider]),
+              }),
+              adapterLayer,
+              Layer.mock(ProjectService.ProjectService)({
+                getById: () =>
+                  Effect.gen(function* () {
+                    if (yield* Ref.get(blockProjectLookupRef)) {
+                      yield* Deferred.await(projectLookupBlock);
+                    }
+                    return Option.some({
+                      id: projectId,
+                      title: "Hardening E2E Project",
+                      workspaceRoot,
+                    } as Project);
+                  }),
+              }),
+              Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+              Layer.mock(GitVcsDriver.GitVcsDriver)({
+                resolveCommit: () =>
+                  Effect.succeed({ commitSha: "2222222222222222222222222222222222222222" }),
+                execute: () => Effect.succeed({ exitCode: 0, stdout: "", stderr: "" } as never),
+              }),
+              Layer.mock(SecretRequests.SecretRequests)({}),
+              Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+              Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+            );
+
+            yield* Effect.gen(function* () {
+              const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+              const monitor = yield* ExecutionTelemetryMonitor.ExecutionTelemetryMonitor;
+
+              // 1. tier: routine routes reasoningEffort=low, tight inlineMaxBytes bounds preinjection,
+              //    and rosterDrift keeps codex-default without silent provider substitution.
+              yield* service.delegateTask(
+                scope,
+                {
+                  role: "implementation",
+                  tier: "routine",
+                  task: "Check workspace commands",
+                  mode: "async",
+                  clientRequestId: "hardening-routine-1",
+                },
+                "live",
+                { inlineMaxBytes: 512 },
+              );
+              const firstSelection = (yield* Ref.get(dispatchedSelectionsRef))[0]!;
+              assert.equal(firstSelection.instanceId, codexInstanceId);
+              assert.deepEqual(firstSelection.options, [{ id: "reasoningEffort", value: "low" }]);
+              const firstTelemetry = yield* monitor.getSnapshot(parentThreadId);
+              assert.isAbove(firstTelemetry.contextInjectionBytes, 0);
+              assert.isAtMost(firstTelemetry.contextInjectionBytes, 1024);
+
+              // 2. Explicit effort option on target wins over tier: routine and internal effortHint.
+              yield* service.delegateTask(
+                scope,
+                {
+                  role: "implementation",
+                  tier: "routine",
+                  target: {
+                    providerInstanceId: codexInstanceId,
+                    model: "gpt-5.4",
+                    options: [{ id: "reasoningEffort", value: "high" }],
+                  },
+                  task: "Explicit effort task",
+                  mode: "async",
+                  clientRequestId: "hardening-explicit-2",
+                },
+                "live",
+                { effortHint: "low" },
+              );
+              const secondSelection = (yield* Ref.get(dispatchedSelectionsRef))[1]!;
+              assert.deepEqual(secondSelection.options, [{ id: "reasoningEffort", value: "high" }]);
+
+              // 3. Interrupt propagation: interrupting while project lookup is blocked propagates cleanly.
+              yield* Ref.set(blockProjectLookupRef, true);
+              const fiber = yield* Effect.forkChild(
+                service.delegateTask(scope, {
+                  role: "implementation",
+                  task: "Interruptible task",
+                  mode: "async",
+                  clientRequestId: "hardening-interrupt-3",
+                }),
+              );
+              yield* Fiber.interrupt(fiber);
+              const exit = yield* Fiber.await(fiber);
+              yield* Ref.set(blockProjectLookupRef, false);
+              assert.isTrue(Exit.isFailure(exit));
+              if (Exit.isFailure(exit)) {
+                assert.isTrue(Cause.hasInterrupts(exit.cause));
+              }
+            }).pipe(
+              Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+            );
+          }),
+        ).pipe(Effect.provide(NodeServices.layer)),
+    );
+  });
 });

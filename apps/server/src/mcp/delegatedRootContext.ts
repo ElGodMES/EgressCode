@@ -20,6 +20,7 @@ import {
   normalizeProjectPathForComparison,
   normalizeProjectPathForDispatch,
 } from "@egresscode/shared/path";
+import * as Cause from "effect/Cause";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -80,35 +81,105 @@ export const DELEGATED_ROOT_SKILL_EXCERPT_MAX_BYTES = 2_048;
 export const DELEGATED_ROOT_LESSONS_MAX_BYTES = 3_072;
 export const DELEGATED_ROOT_LESSONS_MAX_ENTRIES = 15;
 export const DELEGATED_ROOT_CONTEXT_MAX_BYTES = 10_240;
+const DELEGATED_ROOT_DEFAULT_INLINE_MAX_BYTES = DELEGATED_ROOT_CONTEXT_MAX_BYTES;
+export const DELEGATED_TEAM_STATE_DEFAULT_INLINE_MAX_BYTES = 16_384;
+export const DELEGATED_ROOT_SKILL_DESCRIPTION_MAX_BYTES = 320;
+const DELEGATED_ROOT_SCRATCHPAD_QUERY_MAX_BYTES = 500;
 export const DELEGATED_ROOT_TRUNCATION_MARKER =
   "[...truncated; read remaining lines via ec_ws_read if needed]";
+
+export type ContextPreinjectionStatus = "complete" | "partial" | "missing" | "failed";
+
+export interface DelegatedRootContextCaps {
+  readonly inlineMaxBytes: number;
+  readonly agentsMaxBytes: number;
+  readonly skillsMaxBytes: number;
+  readonly skillExcerptMaxBytes: number;
+  readonly lessonsMaxBytes: number;
+  readonly teamStateMaxBytes?: number | undefined;
+}
+
+export interface MarkdownOmittedSection {
+  readonly title: string;
+  readonly startLine: number;
+  readonly endLine: number;
+}
+
+export interface MarkdownHeadingSliceOptions {
+  readonly marker?: string | undefined;
+  readonly label?: string | undefined;
+  readonly sourcePath?: string | undefined;
+  readonly lineOffset?: number | undefined;
+  readonly outlineReserveBytes?: number | undefined;
+  readonly tocPosition?: "header" | "footer" | undefined;
+}
+
+export interface MarkdownHeadingSliceResult {
+  readonly text: string;
+  readonly truncated: boolean;
+  readonly omittedSections: ReadonlyArray<MarkdownOmittedSection>;
+}
 
 const SKILLS_SECTION_MAX_BYTES = 3_072;
 const SKILL_EXCERPT_MIN_SCORE = 30;
 const DEFAULT_MAX_CACHED_ROOTS = 16;
-const SKILL_DESCRIPTION_MAX_CHARS = 320;
 const SINGLE_LESSON_MAX_BYTES = 1_536;
 // Keep room for the source pointer without displacing the operational guidance.
 const AGENTS_OUTLINE_RESERVE_BYTES = 256;
+const SKILL_OUTLINE_RESERVE_BYTES = 192;
 const OPERATIONAL_HEADING_RE =
   /\b(?:command|quick ref|script|build|test|verif|check|lint|rule|safety|guardrail|hurt yourself|convention|invariant|surface|architect|how it works|where code lives|monorepo|repo|package|layout|map|structure|setup|workflow|eval)/i;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
+const catchNonInterruptCause =
+  <B, R2 = never>(fallback: (cause: Cause.Cause<unknown>) => Effect.Effect<B, never, R2>) =>
+  <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A | B, never, R | R2> =>
+    effect.pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterrupts(cause)
+          ? Effect.failCause(cause as Cause.Cause<never>)
+          : fallback(cause),
+      ),
+    );
+
 export function utf8ByteLength(text: string): number {
   return textEncoder.encode(text).byteLength;
 }
 
 function sliceUtf8Cleanly(text: string, maxBytes: number): string {
-  if (maxBytes <= 0 || text.length === 0) return "";
+  if (text.length === 0) return "";
+  if (maxBytes === Infinity) return text;
+  const limit = Math.floor(maxBytes);
+  if (!Number.isFinite(limit) || limit <= 0) return "";
   const bytes = textEncoder.encode(text);
-  if (bytes.byteLength <= maxBytes) return text;
-  let end = maxBytes;
+  if (bytes.byteLength <= limit) return text;
+  let end = limit;
   while (end > 0 && (bytes[end]! & 0b1100_0000) === 0b1000_0000) {
     end -= 1;
   }
   return textDecoder.decode(bytes.subarray(0, end));
+}
+
+function sliceUtf8WithEllipsis(
+  text: string,
+  maxBytes: number,
+  ellipsis = "...",
+): { readonly text: string; readonly truncated: boolean } {
+  if (maxBytes === Infinity || utf8ByteLength(text) <= maxBytes) {
+    return { text, truncated: false };
+  }
+  const limit = Math.floor(maxBytes);
+  if (!Number.isFinite(limit) || limit <= 0) {
+    return { text: "", truncated: text.length > 0 };
+  }
+  const ellipsisBytes = utf8ByteLength(ellipsis);
+  if (limit <= ellipsisBytes) {
+    return { text: sliceUtf8Cleanly(ellipsis, limit), truncated: true };
+  }
+  const head = sliceUtf8Cleanly(text, limit - ellipsisBytes).trimEnd();
+  return { text: `${head}${ellipsis}`, truncated: true };
 }
 
 function truncateUtf8OnLineBoundary(
@@ -117,12 +188,16 @@ function truncateUtf8OnLineBoundary(
   marker = DELEGATED_ROOT_TRUNCATION_MARKER,
 ): { readonly text: string; readonly truncated: boolean } {
   const normalized = raw.replace(/\r\n/g, "\n").trimEnd();
-  if (utf8ByteLength(normalized) <= maxBytes) {
+  if (maxBytes === Infinity || utf8ByteLength(normalized) <= maxBytes) {
     return { text: normalized, truncated: false };
   }
+  const limit = Math.floor(maxBytes);
+  if (!Number.isFinite(limit) || limit <= 0) {
+    return { text: "", truncated: normalized.length > 0 };
+  }
   const markerBytes = utf8ByteLength(marker);
-  if (maxBytes <= markerBytes) {
-    return { text: sliceUtf8Cleanly(marker, maxBytes), truncated: true };
+  if (limit <= markerBytes) {
+    return { text: sliceUtf8Cleanly(marker, limit), truncated: true };
   }
 
   const lines = normalized.split("\n");
@@ -131,7 +206,7 @@ function truncateUtf8OnLineBoundary(
   for (const line of lines) {
     const lineBytes = utf8ByteLength(line);
     const nextUsed = kept.length === 0 ? lineBytes : usedBytes + 1 + lineBytes;
-    if (nextUsed + 1 + markerBytes > maxBytes) {
+    if (nextUsed + 1 + markerBytes > limit) {
       break;
     }
     kept.push(line);
@@ -139,7 +214,7 @@ function truncateUtf8OnLineBoundary(
   }
 
   if (kept.length === 0) {
-    const headBudget = Math.max(0, maxBytes - 1 - markerBytes);
+    const headBudget = Math.max(0, limit - 1 - markerBytes);
     const head = sliceUtf8Cleanly(lines[0] ?? "", headBudget).trimEnd();
     return {
       text: head.length > 0 ? `${head}\n${marker}` : marker,
@@ -181,47 +256,51 @@ interface CachedSkillDoc {
   readonly stamp: FileStamp;
   readonly name: string;
   readonly description: string;
+  readonly descriptionTruncated: boolean;
   readonly body: string;
+  readonly bodyDocument: MarkdownDocument;
   readonly domainTerms: ReadonlySet<string>;
 }
 
 interface CachedRootSnapshot<A = ReadonlyArray<LessonEntry> | null> {
   readonly agentsStamp: FileStamp | null;
-  readonly agents: AgentsDocument | null;
+  readonly agents: MarkdownDocument | null;
   readonly lessonsStamp: FileStamp | null;
   readonly lessons: A;
   readonly skills: ReadonlyArray<CachedSkillDoc>;
+  readonly readFailed?: boolean | undefined;
 }
 
-interface AgentsHeading {
+interface MarkdownHeading {
   readonly start: number;
   readonly title: string;
 }
 
-interface AgentsRange extends AgentsHeading {
+interface MarkdownRange extends MarkdownHeading {
   readonly end: number;
 }
 
-interface AgentsSection extends AgentsRange {
+interface MarkdownSection extends MarkdownRange {
   readonly tier: 0 | 1 | 2;
-  readonly subsections: ReadonlyArray<AgentsHeading>;
+  readonly subsections: ReadonlyArray<MarkdownHeading>;
 }
 
-interface AgentsDocument {
+interface MarkdownDocument {
   readonly text: string;
   readonly lines: ReadonlyArray<string>;
-  readonly sections: ReadonlyArray<AgentsSection>;
+  readonly sections: ReadonlyArray<MarkdownSection>;
   readonly byteOffsets: ReadonlyArray<number>;
   readonly openFenceEnds: ReadonlySet<number>;
+  readonly lineOffset: number;
 }
 
-function parseAgentsDocument(raw: string): AgentsDocument {
+function parseMarkdownDocument(raw: string, lineOffset = 0): MarkdownDocument {
   const text = raw.replace(/\r\n/g, "\n");
   const lines = text.replace(/\n$/, "").split("\n");
   const byteOffsets = [0];
   const openFenceEnds = new Set<number>();
-  const sections: Array<AgentsSection> = [];
-  let current: { start: number; title: string; tier: 0 | 1 | 2; subsections: AgentsHeading[] } = {
+  const sections: Array<MarkdownSection> = [];
+  let current: { start: number; title: string; tier: 0 | 1 | 2; subsections: MarkdownHeading[] } = {
     start: 0,
     title: "Preamble",
     tier: 0,
@@ -266,50 +345,137 @@ function parseAgentsDocument(raw: string): AgentsDocument {
     };
   }
   if (hasSections) sections.push({ ...current, end: lines.length });
-  return { text, lines, sections, byteOffsets, openFenceEnds };
+  return { text, lines, sections, byteOffsets, openFenceEnds, lineOffset };
 }
 
-function renderOmittedAgentsOutline(omitted: ReadonlyArray<AgentsRange>, maxBytes: number): string {
-  const header = `${DELEGATED_ROOT_TRUNCATION_MARKER}\n\n#### Omitted AGENTS.md sections`;
-  const entries = omitted.map(({ title, start, end }) => `\n- ${title} (L${start + 1}-${end})`);
+function renderOmittedMarkdownOutline(
+  omitted: ReadonlyArray<MarkdownRange>,
+  maxBytes: number,
+  options: {
+    readonly marker: string;
+    readonly label: string;
+    readonly sourcePath: string;
+    readonly lineOffset: number;
+  },
+): string {
+  const limit = Math.floor(maxBytes);
+  if (!Number.isFinite(limit) || limit <= 0) return "";
+  const markerBytes = utf8ByteLength(options.marker);
+  if (limit <= markerBytes) return sliceUtf8Cleanly(options.marker, limit);
+
+  const header = `${options.marker}\n\n#### Omitted ${options.label} sections`;
+  const entries = omitted.map(
+    ({ title, start, end }) =>
+      `\n- ${title} (L${start + options.lineOffset + 1}-${end + options.lineOffset})`,
+  );
   const full = header + entries.join("");
-  if (utf8ByteLength(full) <= maxBytes) return full;
-  const overflow = "\n- Read AGENTS.md for additional omitted headings.";
+  if (utf8ByteLength(full) <= limit) return full;
+  const overflow = `\n- Read ${options.sourcePath} for additional omitted headings.`;
   let outline = header;
   for (const entry of entries) {
-    if (utf8ByteLength(outline + entry + overflow) > maxBytes) break;
+    if (utf8ByteLength(outline + entry + overflow) > limit) break;
     outline += entry;
   }
-  return utf8ByteLength(outline + overflow) <= maxBytes
-    ? outline + overflow
-    : DELEGATED_ROOT_TRUNCATION_MARKER;
+  return utf8ByteLength(outline + overflow) <= limit ? outline + overflow : options.marker;
 }
 
-function renderAgentsDocument(document: AgentsDocument, maxBytes: number): string {
-  if (utf8ByteLength(document.text) <= maxBytes) return document.text;
+function renderMarkdownDocument(
+  document: MarkdownDocument,
+  maxBytes: number,
+  options?: {
+    readonly marker?: string | undefined;
+    readonly label?: string | undefined;
+    readonly sourcePath?: string | undefined;
+    readonly outlineReserveBytes?: number | undefined;
+    readonly tocPosition?: "header" | "footer" | undefined;
+  },
+): MarkdownHeadingSliceResult {
+  const marker = options?.marker ?? DELEGATED_ROOT_TRUNCATION_MARKER;
+  const label = options?.label ?? "AGENTS.md";
+  const sourcePath = options?.sourcePath ?? label;
+  const outlineReserveBytes = options?.outlineReserveBytes ?? AGENTS_OUTLINE_RESERVE_BYTES;
+  const tocPosition = options?.tocPosition ?? "footer";
+  const limit = maxBytes === Infinity ? Infinity : Math.floor(maxBytes);
+
+  if (limit === Infinity || utf8ByteLength(document.text) <= limit) {
+    return { text: document.text, truncated: false, omittedSections: [] };
+  }
+  if (!Number.isFinite(limit) || limit <= 0) {
+    return {
+      text: "",
+      truncated: document.text.length > 0,
+      omittedSections: document.sections.map(({ title, start, end }) => ({
+        title,
+        startLine: start + document.lineOffset + 1,
+        endLine: end + document.lineOffset,
+      })),
+    };
+  }
   if (document.sections.length === 0) {
-    return truncateUtf8OnLineBoundary(document.text, maxBytes).text;
+    const truncated = truncateUtf8OnLineBoundary(document.text, limit, marker);
+    return { text: truncated.text, truncated: truncated.truncated, omittedSections: [] };
+  }
+  const markerBytes = utf8ByteLength(marker);
+  if (limit <= markerBytes) {
+    return {
+      text: sliceUtf8Cleanly(marker, limit),
+      truncated: true,
+      omittedSections: document.sections.map(({ title, start, end }) => ({
+        title,
+        startLine: start + document.lineOffset + 1,
+        endLine: end + document.lineOffset,
+      })),
+    };
   }
 
+  const outlineOptions = {
+    marker,
+    label,
+    sourcePath,
+    lineOffset: document.lineOffset,
+  };
+  const cappedOutlineReserve = Math.min(outlineReserveBytes, Math.floor(limit / 2));
   const outlineBudget = Math.min(
-    AGENTS_OUTLINE_RESERVE_BYTES,
-    utf8ByteLength(renderOmittedAgentsOutline(document.sections, AGENTS_OUTLINE_RESERVE_BYTES)),
+    cappedOutlineReserve,
+    utf8ByteLength(
+      renderOmittedMarkdownOutline(document.sections, cappedOutlineReserve, outlineOptions),
+    ),
   );
-  let remaining = Math.max(0, maxBytes - outlineBudget - 2);
-  const selected: Array<AgentsRange> = [];
-  const omitted: Array<AgentsRange> = [];
-  const oversizedOperational: Array<AgentsRange> = [];
+  let remaining = Math.max(0, limit - outlineBudget - 2);
+  const selected: Array<MarkdownRange> = [];
+  const omitted: Array<MarkdownRange> = [];
+  const oversizedOperational: Array<MarkdownRange> = [];
   const rangeBytes = (start: number, end: number) =>
     document.byteOffsets[end]! - document.byteOffsets[start]!;
-  const select = (range: AgentsRange) => {
+  const select = (range: MarkdownRange) => {
     const bytes = rangeBytes(range.start, range.end);
     if (bytes > remaining || document.openFenceEnds.has(range.end)) return false;
     selected.push(range);
     remaining -= bytes;
     return true;
   };
+  const selectPartialFrom = (candidates: ReadonlyArray<MarkdownRange>) => {
+    for (const range of candidates) {
+      let end = range.start;
+      for (let cursor = range.start + 1; cursor <= range.end; cursor += 1) {
+        if (rangeBytes(range.start, cursor) > remaining) break;
+        if (!document.openFenceEnds.has(cursor)) end = cursor;
+      }
+      if (end === range.start || !select({ ...range, end })) continue;
+      const omittedIndex = omitted.indexOf(range);
+      if (omittedIndex !== -1) {
+        if (end < range.end) {
+          omitted[omittedIndex] = { ...range, start: end };
+        } else {
+          omitted.splice(omittedIndex, 1);
+        }
+      }
+      return true;
+    }
+    return false;
+  };
 
-  const selectSection = (section: AgentsSection) => {
+  const selectSection = (section: MarkdownSection) => {
     if (select(section)) return true;
     if (section.subsections.length === 0) {
       if (section.tier < 2) oversizedOperational.push(section);
@@ -340,19 +506,16 @@ function renderAgentsDocument(document: AgentsDocument, maxBytes: number): strin
     if (selectSection(section) && section.tier === 1) keptOperational = true;
   }
   if (!keptOperational) {
-    for (const range of oversizedOperational) {
-      let end = range.start;
-      for (let cursor = range.start + 1; cursor <= range.end; cursor += 1) {
-        if (rangeBytes(range.start, cursor) > remaining) break;
-        if (!document.openFenceEnds.has(cursor)) end = cursor;
-      }
-      if (end === range.start || !select({ ...range, end })) continue;
-      omitted[omitted.indexOf(range)] = { ...range, start: end };
-      break;
-    }
+    selectPartialFrom(oversizedOperational);
   }
   for (const section of document.sections) {
     if (section.tier === 2) selectSection(section);
+  }
+  const hasNonEmptySelected = selected.some(({ start, end }) =>
+    document.lines.slice(start, end).some((line) => line.trim().length > 0),
+  );
+  if (!hasNonEmptySelected && remaining > 0 && omitted.length > 0) {
+    selectPartialFrom([...omitted]);
   }
 
   const body = selected
@@ -360,9 +523,61 @@ function renderAgentsDocument(document: AgentsDocument, maxBytes: number): strin
     .map(({ start, end }) => document.lines.slice(start, end).join("\n"))
     .join("\n")
     .trimEnd();
-  const prefix = body.length > 0 ? `${body}\n\n` : "";
-  omitted.sort((left, right) => left.start - right.start);
-  return prefix + renderOmittedAgentsOutline(omitted, maxBytes - utf8ByteLength(prefix));
+  const normalizedOmitted = omitted
+    .filter(({ start, end }) => start < end)
+    .sort((left, right) => left.start - right.start);
+  const omittedSections = normalizedOmitted.map(({ title, start, end }) => ({
+    title,
+    startLine: start + document.lineOffset + 1,
+    endLine: end + document.lineOffset,
+  }));
+
+  if (normalizedOmitted.length === 0) {
+    const safeBody =
+      utf8ByteLength(body) <= limit ? body : truncateUtf8OnLineBoundary(body, limit, marker).text;
+    return { text: safeBody, truncated: safeBody !== document.text, omittedSections: [] };
+  }
+
+  let rendered: string;
+  if (tocPosition === "header") {
+    const tocBudget =
+      body.length > 0 ? Math.max(markerBytes, limit - utf8ByteLength(body) - 2) : limit;
+    const outline = renderOmittedMarkdownOutline(normalizedOmitted, tocBudget, outlineOptions);
+    if (body.length === 0) {
+      rendered = outline;
+    } else {
+      const bodyBudget = limit - utf8ByteLength(outline) - 2;
+      const fittedBody =
+        bodyBudget <= 0
+          ? ""
+          : utf8ByteLength(body) <= bodyBudget
+            ? body
+            : truncateUtf8OnLineBoundary(body, bodyBudget, marker).text;
+      rendered = fittedBody.length > 0 ? `${outline}\n\n${fittedBody}` : outline;
+    }
+  } else {
+    const prefix = body.length > 0 ? `${body}\n\n` : "";
+    const outline = renderOmittedMarkdownOutline(
+      normalizedOmitted,
+      limit - utf8ByteLength(prefix),
+      outlineOptions,
+    );
+    rendered = outline.length > 0 ? prefix + outline : body;
+  }
+
+  if (utf8ByteLength(rendered) > limit) {
+    rendered = truncateUtf8OnLineBoundary(rendered, limit, marker).text;
+  }
+  return { text: rendered, truncated: true, omittedSections };
+}
+
+export function sliceMarkdownByHeadings(
+  raw: string,
+  maxBytes: number,
+  options?: MarkdownHeadingSliceOptions,
+): MarkdownHeadingSliceResult {
+  const document = parseMarkdownDocument(raw, options?.lineOffset ?? 0);
+  return renderMarkdownDocument(document, maxBytes, options);
 }
 
 interface TextSignals {
@@ -904,30 +1119,29 @@ function parseSkillDocument(
 ): {
   readonly name: string;
   readonly description: string;
+  readonly descriptionTruncated: boolean;
   readonly body: string;
+  readonly bodyDocument: MarkdownDocument;
   readonly domainTerms: ReadonlySet<string>;
 } {
   const normalized = raw.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+  const allLines = normalized.split("\n");
   let name = dirName;
   let description = "";
-  let body = normalized.trim();
+  let bodyStartIndex = 0;
 
   if (normalized.startsWith("---\n") || normalized === "---") {
-    const lines = normalized.split("\n");
     let endIndex = -1;
-    for (let i = 1; i < lines.length; i += 1) {
-      const trimmed = lines[i]!.trim();
+    for (let i = 1; i < allLines.length; i += 1) {
+      const trimmed = allLines[i]!.trim();
       if (trimmed === "---" || trimmed === "...") {
         endIndex = i;
         break;
       }
     }
     if (endIndex !== -1) {
-      const frontmatterLines = lines.slice(1, endIndex);
-      body = lines
-        .slice(endIndex + 1)
-        .join("\n")
-        .trim();
+      const frontmatterLines = allLines.slice(1, endIndex);
+      bodyStartIndex = endIndex + 1;
       const fields = new Map<string, string>();
       for (let i = 0; i < frontmatterLines.length; i += 1) {
         const kv = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(frontmatterLines[i]!);
@@ -954,6 +1168,11 @@ function parseSkillDocument(
     }
   }
 
+  while (bodyStartIndex < allLines.length && allLines[bodyStartIndex]!.trim().length === 0) {
+    bodyStartIndex += 1;
+  }
+  const body = allLines.slice(bodyStartIndex).join("\n").trimEnd();
+
   if (description.length === 0) {
     const firstProse = body
       .split("\n")
@@ -962,16 +1181,15 @@ function parseSkillDocument(
     description = firstProse ?? "Workspace skill";
   }
 
-  const compactDescription =
-    description.length > SKILL_DESCRIPTION_MAX_CHARS
-      ? `${description.slice(0, SKILL_DESCRIPTION_MAX_CHARS - 3).trimEnd()}...`
-      : description;
+  const compact = sliceUtf8WithEllipsis(description, DELEGATED_ROOT_SKILL_DESCRIPTION_MAX_BYTES);
 
   return {
     name,
-    description: compactDescription,
+    description: compact.text,
+    descriptionTruncated: compact.truncated,
     body,
-    domainTerms: extractSkillDomainTerms(name, compactDescription),
+    bodyDocument: parseMarkdownDocument(body, bodyStartIndex),
+    domainTerms: extractSkillDomainTerms(name, compact.text),
   };
 }
 
@@ -1157,7 +1375,10 @@ function formatLessonBullet(lesson: Pick<ParsedRootLesson, "id" | "text">): stri
   const full = `${prefix}${lesson.text}`;
   if (utf8ByteLength(full) <= SINGLE_LESSON_MAX_BYTES) return full;
   const suffix = "...";
-  const bodyBudget = Math.max(32, SINGLE_LESSON_MAX_BYTES - utf8ByteLength(prefix) - suffix.length);
+  const bodyBudget = SINGLE_LESSON_MAX_BYTES - utf8ByteLength(prefix) - utf8ByteLength(suffix);
+  if (bodyBudget < 0) {
+    return sliceUtf8WithEllipsis(full, SINGLE_LESSON_MAX_BYTES, suffix).text;
+  }
   return `${prefix}${sliceUtf8Cleanly(lesson.text, bodyBudget).trimEnd()}${suffix}`;
 }
 
@@ -1207,6 +1428,7 @@ type SimMemorySpan = SimMemoryInjectedRef & {
 interface LessonSectionSelection extends SimMemoryContextSelection {
   readonly spans: ReadonlyArray<SimMemorySpan>;
   readonly truncatedBullet: boolean;
+  readonly truncated: boolean;
 }
 
 export interface PreinjectedLessons {
@@ -1443,7 +1665,7 @@ const writePendingPreinjectedLessonSeed = Effect.fn(
       }),
     );
   },
-  Effect.catchCause(() => Effect.undefined),
+  catchNonInterruptCause(() => Effect.undefined),
 );
 
 export const persistPendingPreinjectedLessonSeedHandle = Effect.fn(
@@ -1495,46 +1717,49 @@ export const readPendingPreinjectedLessonSeed = Effect.fn(
       }),
     );
   },
-  Effect.catchCause(() => Effect.undefined),
+  catchNonInterruptCause(() => Effect.undefined),
 );
 
 const consumePendingPreinjectedLessonSeedGeneration = Effect.fn(
   "DelegatedRootContext.consumePendingPreinjectedLessonSeedGeneration",
-)(function* (
-  stateDir: string,
-  threadId: string,
-  runId: string,
-  generation: string | undefined,
-  expected?: PreinjectedLessons,
-) {
-  const key = pendingPreinjectedLessonSeedKey(stateDir, threadId, runId);
-  yield* withPendingPreinjectedLessonSeedLock(
-    key,
-    Effect.gen(function* () {
-      if (expected !== undefined) consumePendingPreinjectedLessonSeedAtKey(key, expected);
-      if (generation === undefined) return;
-      const location = yield* locatePendingPreinjectedLessonSeed(stateDir, threadId, runId);
-      if (location === undefined) return;
-      const decoded = yield* decodePendingPreinjectedLessonSeed(
-        yield* location.fs.readFileString(location.file),
-      );
-      if (
-        decoded.threadId !== threadId ||
-        decoded.runId !== runId ||
-        decoded.generation !== generation
-      )
-        return;
-      yield* location.fs.remove(location.file, { force: true });
-      const cached = pendingPreinjectedLessonSeeds.get(key);
-      if (
-        cached !== undefined &&
-        pendingPreinjectedLessonSeedGenerations.get(cached)?.get(key) === generation
-      ) {
-        consumePendingPreinjectedLessonSeedAtKey(key, cached);
-      }
-    }),
-  );
-}, Effect.ignoreCause());
+)(
+  function* (
+    stateDir: string,
+    threadId: string,
+    runId: string,
+    generation: string | undefined,
+    expected?: PreinjectedLessons,
+  ) {
+    const key = pendingPreinjectedLessonSeedKey(stateDir, threadId, runId);
+    yield* withPendingPreinjectedLessonSeedLock(
+      key,
+      Effect.gen(function* () {
+        if (expected !== undefined) consumePendingPreinjectedLessonSeedAtKey(key, expected);
+        if (generation === undefined) return;
+        const location = yield* locatePendingPreinjectedLessonSeed(stateDir, threadId, runId);
+        if (location === undefined) return;
+        const decoded = yield* decodePendingPreinjectedLessonSeed(
+          yield* location.fs.readFileString(location.file),
+        );
+        if (
+          decoded.threadId !== threadId ||
+          decoded.runId !== runId ||
+          decoded.generation !== generation
+        )
+          return;
+        yield* location.fs.remove(location.file, { force: true });
+        const cached = pendingPreinjectedLessonSeeds.get(key);
+        if (
+          cached !== undefined &&
+          pendingPreinjectedLessonSeedGenerations.get(cached)?.get(key) === generation
+        ) {
+          consumePendingPreinjectedLessonSeedAtKey(key, cached);
+        }
+      }),
+    );
+  },
+  catchNonInterruptCause(() => Effect.void),
+);
 
 export const rekeyPendingPreinjectedLessonSeed = Effect.fn(
   "DelegatedRootContext.rekeyPendingPreinjectedLessonSeed",
@@ -1613,7 +1838,7 @@ export const rekeyPendingPreinjectedLessonSeed = Effect.fn(
     }
     return transfer.seed !== undefined || transfer.ownsSource;
   },
-  Effect.catchCause(() => Effect.succeed(false)),
+  catchNonInterruptCause(() => Effect.succeed(false)),
 );
 
 export const consumePersistedPendingPreinjectedLessonSeed = Effect.fn(
@@ -1636,11 +1861,18 @@ export interface PreinjectedRootContextSelection {
   readonly text: string | undefined;
   readonly selectedSimMemory: ReadonlyArray<SimMemoryInjectedRef>;
   readonly selectedSimMemorySpans?: ReadonlyArray<SimMemorySpan>;
+  readonly contextPreinjectionStatus?: ContextPreinjectionStatus | undefined;
+  readonly inlineMaxBytes?: number | undefined;
+  readonly caps?: DelegatedRootContextCaps | undefined;
+  readonly bytes?: number | undefined;
 }
 
 const emptyRootContext: PreinjectedRootContextSelection = {
   text: undefined,
   selectedSimMemory: [],
+  contextPreinjectionStatus: "missing",
+  inlineMaxBytes: DELEGATED_ROOT_DEFAULT_INLINE_MAX_BYTES,
+  bytes: 0,
 };
 
 function simRef({ recordId, revision }: SimMemorySpan): SimMemoryInjectedRef {
@@ -1771,7 +2003,13 @@ function selectSimMemoryContextWithSpans(
   const maxEntries = Math.max(1, input.maxEntries ?? DELEGATED_ROOT_LESSONS_MAX_ENTRIES);
   const eligible = input.lessons.filter((lesson) => isEligibleLessonForRole(lesson, input.role));
   if (eligible.length === 0 || input.maxBytes <= 0) {
-    return { text: "", selected: [], spans: [], truncatedBullet: false };
+    return {
+      text: "",
+      selected: [],
+      spans: [],
+      truncatedBullet: false,
+      truncated: eligible.length > 0 && input.maxBytes <= 0,
+    };
   }
 
   const scored = eligible.map((lesson) => {
@@ -1868,12 +2106,14 @@ function selectSimMemoryContextWithSpans(
     );
   }
   const header = headerFor(keptLines.length);
+  const lessonsTruncated = keptLines.length < ranked.length || truncatedBullet;
   if (keptLines.length === 0) {
     return {
       text: utf8ByteLength(header) <= input.maxBytes ? header : "",
       selected,
       spans: [],
       truncatedBullet: false,
+      truncated: lessonsTruncated,
     };
   }
   let offset = header.length + 1;
@@ -1885,16 +2125,23 @@ function selectSimMemoryContextWithSpans(
     }
     offset += line.length + 1;
   }
-  return { text: `${header}\n${keptLines.join("\n")}`, selected, spans, truncatedBullet };
+  return {
+    text: `${header}\n${keptLines.join("\n")}`,
+    selected,
+    spans,
+    truncatedBullet,
+    truncated: lessonsTruncated,
+  };
 }
 
 function buildSkillsSection(
   skills: ReadonlyArray<CachedSkillDoc>,
   task: string,
   maxBytes: number,
-): string | null {
+): { readonly text: string | null; readonly truncated: boolean } {
   const header = "### Skills (.agents/skills)";
-  if (skills.length === 0 || maxBytes <= utf8ByteLength(header)) return null;
+  if (skills.length === 0) return { text: null, truncated: false };
+  if (maxBytes <= utf8ByteLength(header)) return { text: null, truncated: true };
   const taskStems = extractTaskWordStems(task);
   const ranked = skills
     .map((skill) => ({
@@ -1907,13 +2154,23 @@ function buildSkillsSection(
   const indexBudget = Math.min(maxBytes, 1_024);
   let currentBlock = header;
   let shown = 0;
-  for (const { skill } of ranked) {
+  let truncated = false;
+  for (const [index, { skill }] of ranked.entries()) {
     const line = `\n- ${skill.name} (${skill.relativePath}): ${skill.description}`;
-    if (utf8ByteLength(currentBlock + line) > indexBudget) break;
+    const remainingAfter = skills.length - (index + 1);
+    const omittedLine = remainingAfter > 0 ? `\n[+${remainingAfter} skills omitted]` : "";
+    if (utf8ByteLength(currentBlock + line + omittedLine) > indexBudget) break;
     currentBlock += line;
     shown++;
+    if (skill.descriptionTruncated) truncated = true;
   }
-  if (shown < skills.length) currentBlock += `\n[+${skills.length - shown} skills omitted]`;
+  if (shown < skills.length) {
+    truncated = true;
+    const omittedLine = `\n[+${skills.length - shown} skills omitted]`;
+    if (utf8ByteLength(currentBlock + omittedLine) <= maxBytes) {
+      currentBlock += omittedLine;
+    }
+  }
 
   for (const { skill, score } of ranked) {
     if (score < SKILL_EXCERPT_MIN_SCORE) break;
@@ -1922,15 +2179,27 @@ function buildSkillsSection(
     const remainingBudget =
       maxBytes - utf8ByteLength(currentBlock) - utf8ByteLength(excerptHeading);
     const excerptCap = Math.min(DELEGATED_ROOT_SKILL_EXCERPT_MAX_BYTES, remainingBudget);
-    if (excerptCap < 96) break;
+    if (excerptCap < 96) {
+      truncated = true;
+      break;
+    }
     const marker = `[...truncated; read ${skill.relativePath} via ec_ws_read if needed]`;
-    const truncatedBody = truncateUtf8OnLineBoundary(skill.body, excerptCap, marker).text;
-    const nextCandidate = `${currentBlock}${excerptHeading}${truncatedBody}`;
-    if (utf8ByteLength(nextCandidate) > maxBytes) break;
+    const renderedExcerpt = renderMarkdownDocument(skill.bodyDocument, excerptCap, {
+      marker,
+      label: "SKILL.md",
+      sourcePath: skill.relativePath,
+      outlineReserveBytes: Math.min(SKILL_OUTLINE_RESERVE_BYTES, Math.floor(excerptCap * 0.35)),
+    });
+    const nextCandidate = `${currentBlock}${excerptHeading}${renderedExcerpt.text}`;
+    if (utf8ByteLength(nextCandidate) > maxBytes) {
+      truncated = true;
+      break;
+    }
+    if (renderedExcerpt.truncated) truncated = true;
     currentBlock = nextCandidate;
   }
 
-  return currentBlock;
+  return { text: currentBlock, truncated };
 }
 
 function escapeXmlAttribute(value: string): string {
@@ -1949,14 +2218,16 @@ function unescapeXmlAttribute(value: string): string {
     .replaceAll("&amp;", "&");
 }
 
-const loadProjectLessonSnapshot = Effect.fn("DelegatedRootContext.loadProjectLessonSnapshot")(
+const loadProjectLessonSnapshotResult = Effect.fn("DelegatedRootContext.loadProjectLessonSnapshot")(
   function* (
     root: string,
     projectId: NonNullable<OrchestrationV2Run["lessonRootBinding"]>["projectId"],
   ) {
     const config = yield* Effect.serviceOption(ServerConfig.ServerConfig);
     const store = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
-    if (Option.isNone(config) || Option.isNone(store)) return undefined;
+    if (Option.isNone(config) || Option.isNone(store)) {
+      return { snapshot: undefined, failed: false } as const;
+    }
     const canonicalRoot = yield* (yield* FileSystem.FileSystem).realPath(root);
     const overlayPath = yield* resolveRegisteredProjectLessonPath(
       root,
@@ -1970,14 +2241,30 @@ const loadProjectLessonSnapshot = Effect.fn("DelegatedRootContext.loadProjectLes
       authorizedProjectId: projectId,
     });
     return {
-      ...lessons,
-      lessonCanonicalRoot: canonicalRoot,
-      lessonSignature: `${lessons.seed.contentHash}:${lessons.overlay.contentHash}`,
-      isRegisteredProjectRoot: overlayPath !== undefined,
-    };
+      snapshot: {
+        ...lessons,
+        lessonCanonicalRoot: canonicalRoot,
+        lessonSignature: `${lessons.seed.contentHash}:${lessons.overlay.contentHash}`,
+        isRegisteredProjectRoot: overlayPath !== undefined,
+      },
+      failed: false,
+    } as const;
   },
-  Effect.catchCause(() => Effect.undefined),
+  catchNonInterruptCause((cause) => {
+    const squashed = Cause.squash(cause);
+    const isNotFound =
+      Predicate.isObject(squashed) &&
+      "reason" in squashed &&
+      Predicate.isObject(squashed.reason) &&
+      (squashed.reason as { readonly _tag?: unknown })._tag === "NotFound";
+    return Effect.succeed({ snapshot: undefined, failed: !isNotFound } as const);
+  }),
 );
+
+const loadProjectLessonSnapshot = (
+  root: string,
+  projectId: NonNullable<OrchestrationV2Run["lessonRootBinding"]>["projectId"],
+) => loadProjectLessonSnapshotResult(root, projectId).pipe(Effect.map((result) => result.snapshot));
 
 function snapshotMatchesLiveSimEntries(
   before: Effect.Success<ReturnType<typeof loadProjectLessonSnapshot>>,
@@ -2108,7 +2395,7 @@ export const reconstructPreinjectedLessonsFromPrompt = Effect.fn(
 
     return undefined;
   },
-  Effect.catchCause(() => Effect.undefined),
+  catchNonInterruptCause(() => Effect.undefined),
 );
 
 export const ORCHESTRATOR_PREINJECTED_TOOL_NAMES = [
@@ -2368,6 +2655,37 @@ export function buildOrchestratorToolSignaturesSection(): string {
   return buildRoleToolSignaturesSection("orchestrator");
 }
 
+function resolveWorkspaceInlineMaxBytes(
+  maxBytes: number | undefined,
+  inlineMaxBytes: number | undefined,
+): number {
+  let effective = DELEGATED_ROOT_DEFAULT_INLINE_MAX_BYTES;
+  if (maxBytes !== undefined) {
+    effective = Math.min(effective, Math.max(0, Math.floor(maxBytes)));
+  }
+  if (inlineMaxBytes !== undefined) {
+    effective = Math.min(effective, Math.max(0, Math.floor(inlineMaxBytes)));
+  }
+  return Number.isFinite(effective) ? effective : 0;
+}
+
+function buildContextPreinjectionSpanAttributes(
+  selection: PreinjectedRootContextSelection,
+  hasTeamState: boolean,
+): Record<string, string | number | boolean> {
+  return {
+    contextPreinjectionStatus:
+      selection.contextPreinjectionStatus ??
+      (selection.text === undefined ? "missing" : "complete"),
+    contextPreinjectionBytes:
+      selection.bytes ?? (selection.text === undefined ? 0 : utf8ByteLength(selection.text)),
+    contextPreinjectionInlineMaxBytes:
+      selection.inlineMaxBytes ?? DELEGATED_ROOT_DEFAULT_INLINE_MAX_BYTES,
+    contextPreinjectionSimMemoryCount: selection.selectedSimMemory.length,
+    contextPreinjectionHasTeamState: hasTeamState,
+  };
+}
+
 function renderPreinjectedContext(
   root: string,
   snapshot: CachedRootSnapshot<ReadonlyArray<ParsedRootLesson>> & {
@@ -2383,22 +2701,50 @@ function renderPreinjectedContext(
     delegatedRole: roleHint,
     solo,
     maxBytes,
+    inlineMaxBytes,
   }: DelegatedRootContextLoadInput,
 ): PreinjectedRootContextSelection {
+  const readFailed = snapshot.readFailed === true;
   const openTag = `<preinjected_workspace_context root="${escapeXmlAttribute(root)}">\n`;
   const closeTag = "\n</preinjected_workspace_context>";
   const wrapperBytes = utf8ByteLength(openTag) + utf8ByteLength(closeTag);
-  const effectiveMaxBytes =
-    maxBytes === undefined
-      ? DELEGATED_ROOT_CONTEXT_MAX_BYTES
-      : Math.min(DELEGATED_ROOT_CONTEXT_MAX_BYTES, Math.max(0, Math.floor(maxBytes)));
+  const effectiveMaxBytes = resolveWorkspaceInlineMaxBytes(maxBytes, inlineMaxBytes);
   const innerBudget = effectiveMaxBytes - wrapperBytes;
+  const hasAgents = snapshot.agents !== null && snapshot.agents.text.trim().length > 0;
+  const signatureLane =
+    solo === true
+      ? resolveRoleToolSignatureLane(role, { solo: true })
+      : resolveRoleToolSignatureLane(role ?? roleHint);
+  const candidateSignatures =
+    signatureLane === undefined ? null : buildRoleToolSignaturesSection(signatureLane);
+  const hasAnySource =
+    hasAgents ||
+    snapshot.skills.length > 0 ||
+    snapshot.lessons.length > 0 ||
+    candidateSignatures !== null;
+  const baseCaps: DelegatedRootContextCaps = {
+    inlineMaxBytes: effectiveMaxBytes,
+    agentsMaxBytes: Math.min(DELEGATED_ROOT_AGENTS_MAX_BYTES, Math.max(0, innerBudget)),
+    skillsMaxBytes: Math.min(SKILLS_SECTION_MAX_BYTES, Math.max(0, innerBudget)),
+    skillExcerptMaxBytes: Math.min(
+      DELEGATED_ROOT_SKILL_EXCERPT_MAX_BYTES,
+      Math.max(0, innerBudget),
+    ),
+    lessonsMaxBytes: Math.min(DELEGATED_ROOT_LESSONS_MAX_BYTES, Math.max(0, innerBudget)),
+  };
   if (
     innerBudget <= 0 ||
     (effectiveMaxBytes < DELEGATED_ROOT_CONTEXT_MAX_BYTES &&
       innerBudget <= utf8ByteLength(DELEGATED_ROOT_TRUNCATION_MARKER))
   ) {
-    return emptyRootContext;
+    return {
+      text: undefined,
+      selectedSimMemory: [],
+      contextPreinjectionStatus: readFailed ? "failed" : hasAnySource ? "partial" : "missing",
+      inlineMaxBytes: effectiveMaxBytes,
+      caps: baseCaps,
+      bytes: 0,
+    };
   }
 
   const taskSignals = extractTextSignals(task);
@@ -2430,7 +2776,6 @@ function renderPreinjectedContext(
   let skillsMaxBytes = SKILLS_SECTION_MAX_BYTES;
   let lessonsMaxBytes = DELEGATED_ROOT_LESSONS_MAX_BYTES;
   if (effectiveMaxBytes < DELEGATED_ROOT_CONTEXT_MAX_BYTES) {
-    const hasAgents = snapshot.agents !== null && snapshot.agents.text.trim().length > 0;
     const minAgentsReserve = utf8ByteLength(DELEGATED_ROOT_TRUNCATION_MARKER) + 32;
     const agentsReserve = hasAgents
       ? Math.min(utf8ByteLength(snapshot.agents!.text) + 16, Math.floor(innerBudget * 0.5))
@@ -2447,7 +2792,8 @@ function renderPreinjectedContext(
       lessonsMaxBytes = Math.min(DELEGATED_ROOT_LESSONS_MAX_BYTES, tailBudget);
     }
   }
-  const skillsSection = buildSkillsSection(snapshot.skills, task, skillsMaxBytes);
+  const skillsResult = buildSkillsSection(snapshot.skills, task, skillsMaxBytes);
+  const skillsSection = skillsResult.text;
   if (effectiveMaxBytes < DELEGATED_ROOT_CONTEXT_MAX_BYTES && skillsSection !== null) {
     lessonsMaxBytes = Math.min(
       lessonsMaxBytes,
@@ -2469,18 +2815,11 @@ function renderPreinjectedContext(
         taskPaths,
       }),
   });
-  const signatureLane =
-    solo === true
-      ? resolveRoleToolSignatureLane(role, { solo: true })
-      : resolveRoleToolSignatureLane(role ?? roleHint);
-  const candidateSignatures =
-    signatureLane === undefined ? null : buildRoleToolSignaturesSection(signatureLane);
   const baseTailSections = [skillsSection, lessons.text].filter(
     (section): section is string => section !== null && section.length > 0,
   );
   const baseTailText = baseTailSections.join("\n\n");
   const baseTailBytes = baseTailText.length > 0 ? utf8ByteLength(baseTailText) : 0;
-  const hasAgents = snapshot.agents !== null && snapshot.agents.text.trim().length > 0;
   const agentsHeaderBytes = utf8ByteLength("### AGENTS.md\n");
   const minAgentsSectionBytes = hasAgents
     ? Math.min(
@@ -2489,6 +2828,7 @@ function renderPreinjectedContext(
       )
     : 0;
   let toolSignaturesSection: string | null = null;
+  let toolSignaturesOmitted = false;
   if (candidateSignatures !== null) {
     const sigBytes = utf8ByteLength(candidateSignatures);
     const sigJoiner = baseTailBytes > 0 ? 2 : 0;
@@ -2499,6 +2839,8 @@ function renderPreinjectedContext(
     const reservedForAgents = agentsFitsWithoutSignatures ? minAgentsSectionBytes + 2 : 0;
     if (neededWithSignatures + reservedForAgents <= innerBudget) {
       toolSignaturesSection = candidateSignatures;
+    } else {
+      toolSignaturesOmitted = true;
     }
   }
 
@@ -2509,30 +2851,67 @@ function renderPreinjectedContext(
   const tailBytes = tailText.length > 0 ? utf8ByteLength(tailText) : 0;
 
   let agentsSection: string | null = null;
-  if (snapshot.agents !== null && snapshot.agents.text.trim().length > 0) {
+  let agentsTruncated = false;
+  let resolvedAgentsMaxBytes = Math.min(DELEGATED_ROOT_AGENTS_MAX_BYTES, Math.max(0, innerBudget));
+  if (hasAgents) {
     const agentsHeader = "### AGENTS.md\n";
     const joinerBytes = tailBytes > 0 ? 2 : 0;
     const availableForAgentsBody = Math.min(
       DELEGATED_ROOT_AGENTS_MAX_BYTES,
       innerBudget - tailBytes - joinerBytes - utf8ByteLength(agentsHeader),
     );
+    resolvedAgentsMaxBytes = Math.max(0, availableForAgentsBody);
     if (availableForAgentsBody > utf8ByteLength(DELEGATED_ROOT_TRUNCATION_MARKER)) {
-      agentsSection = agentsHeader + renderAgentsDocument(snapshot.agents, availableForAgentsBody);
+      const renderedAgents = renderMarkdownDocument(snapshot.agents!, availableForAgentsBody, {
+        marker: DELEGATED_ROOT_TRUNCATION_MARKER,
+        label: "AGENTS.md",
+        sourcePath: "AGENTS.md",
+        outlineReserveBytes: AGENTS_OUTLINE_RESERVE_BYTES,
+      });
+      agentsSection = agentsHeader + renderedAgents.text;
+      agentsTruncated = renderedAgents.truncated;
+    } else {
+      agentsTruncated = true;
     }
   }
+
+  const resolvedCaps: DelegatedRootContextCaps = {
+    inlineMaxBytes: effectiveMaxBytes,
+    agentsMaxBytes: resolvedAgentsMaxBytes,
+    skillsMaxBytes,
+    skillExcerptMaxBytes: Math.min(DELEGATED_ROOT_SKILL_EXCERPT_MAX_BYTES, skillsMaxBytes),
+    lessonsMaxBytes,
+  };
 
   const allSections = [agentsSection, ...tailSections].filter(
     (section): section is string => section !== null && section.length > 0,
   );
-  if (allSections.length === 0) return emptyRootContext;
+  if (allSections.length === 0) {
+    return {
+      text: undefined,
+      selectedSimMemory: [],
+      contextPreinjectionStatus: readFailed
+        ? "failed"
+        : hasAnySource ||
+            agentsTruncated ||
+            skillsResult.truncated ||
+            lessons.truncated ||
+            toolSignaturesOmitted
+          ? "partial"
+          : "missing",
+      inlineMaxBytes: effectiveMaxBytes,
+      caps: resolvedCaps,
+      bytes: 0,
+    };
+  }
 
   const originalInner = allSections.join("\n\n").replace(/\r\n/g, "\n");
   const prefix = [agentsSection, skillsSection].filter(Boolean).join("\n\n").replace(/\r\n/g, "\n");
   const lessonOffset = prefix.length === 0 ? 0 : prefix.length + 2;
-  const inner =
-    utf8ByteLength(originalInner) > innerBudget
-      ? truncateUtf8OnLineBoundary(originalInner, innerBudget).text
-      : originalInner;
+  const outerTruncated = utf8ByteLength(originalInner) > innerBudget;
+  const inner = outerTruncated
+    ? truncateUtf8OnLineBoundary(originalInner, innerBudget).text
+    : originalInner;
   const text = `${openTag}${inner}${closeTag}`;
   const offset = openTag.length + lessonOffset;
   const spans = lessons.spans.map((span) => ({
@@ -2543,10 +2922,22 @@ function renderPreinjectedContext(
   const original = `${openTag}${originalInner}${closeTag}`;
   const selectedSimMemorySpans = filterSimMemorySpans(original, text, spans);
   const lessonBlock = lessons.text;
+  const truncated =
+    agentsTruncated ||
+    skillsResult.truncated ||
+    lessons.truncated ||
+    toolSignaturesOmitted ||
+    outerTruncated;
+  const contextPreinjectionStatus: ContextPreinjectionStatus =
+    readFailed || truncated ? "partial" : "complete";
   return {
     text,
     selectedSimMemory: selectedSimMemorySpans.map(simRef),
     selectedSimMemorySpans,
+    contextPreinjectionStatus,
+    inlineMaxBytes: effectiveMaxBytes,
+    caps: resolvedCaps,
+    bytes: utf8ByteLength(text),
     ...(snapshot.lessonSignature !== undefined &&
     lessons.selected.length > 0 &&
     inner.includes(lessonBlock)
@@ -2576,11 +2967,36 @@ const readFileStamp = (fileSystem: FileSystem.FileSystem, targetPath: string) =>
     ),
   );
 
-const statRegularFile = (fileSystem: FileSystem.FileSystem, targetPath: string) =>
-  readFileStamp(fileSystem, targetPath).pipe(Effect.catchCause(() => Effect.succeed(null)));
+interface OptionalFileReadResult<A> {
+  readonly value: A | null;
+  readonly failed: boolean;
+}
 
-const readOptionalFileString = (fileSystem: FileSystem.FileSystem, targetPath: string) =>
-  fileSystem.readFileString(targetPath).pipe(Effect.catchCause(() => Effect.succeed(null)));
+const statRegularFileResult = (
+  fileSystem: FileSystem.FileSystem,
+  targetPath: string,
+): Effect.Effect<OptionalFileReadResult<FileStamp>, never> =>
+  readFileStamp(fileSystem, targetPath).pipe(
+    Effect.map((stamp): OptionalFileReadResult<FileStamp> => ({ value: stamp, failed: false })),
+    Effect.catchIf(
+      (error) => error.reason._tag === "NotFound",
+      () => Effect.succeed({ value: null, failed: false }),
+    ),
+    catchNonInterruptCause(() => Effect.succeed({ value: null, failed: true })),
+  );
+
+const readOptionalFileStringResult = (
+  fileSystem: FileSystem.FileSystem,
+  targetPath: string,
+): Effect.Effect<OptionalFileReadResult<string>, never> =>
+  fileSystem.readFileString(targetPath).pipe(
+    Effect.map((content): OptionalFileReadResult<string> => ({ value: content, failed: false })),
+    Effect.catchIf(
+      (error) => error.reason._tag === "NotFound",
+      () => Effect.succeed({ value: null, failed: false }),
+    ),
+    catchNonInterruptCause(() => Effect.succeed({ value: null, failed: true })),
+  );
 
 interface DelegatedRootContextLoadInput {
   readonly lessonRootBinding?: NonNullable<OrchestrationV2Run["lessonRootBinding"]> | undefined;
@@ -2594,6 +3010,7 @@ interface DelegatedRootContextLoadInput {
   readonly domain?: SimMemoryDomain | undefined;
   readonly solo?: boolean | undefined;
   readonly maxBytes?: number | undefined;
+  readonly inlineMaxBytes?: number | undefined;
 }
 
 export interface DelegatedRootContextLoader {
@@ -2659,7 +3076,7 @@ const readTeamAdaptiveDecision = Effect.fn("DelegatedRootContext.readTeamAdaptiv
         Effect.provideService(ServerConfig.ServerConfig, configOption.value),
         Effect.provideService(ThreadManagementService.ThreadManagementService, threadsOption.value),
         Effect.map((page) => page.adaptiveDecision),
-        Effect.catchCause(() => {
+        catchNonInterruptCause(() => {
           storeReadFailed = true;
           return Effect.undefined;
         }),
@@ -2676,7 +3093,7 @@ const readTeamAdaptiveDecision = Effect.fn("DelegatedRootContext.readTeamAdaptiv
           (error) => error.reason._tag === "NotFound",
           () => Effect.succeed(null),
         ),
-        Effect.catchCause(() => {
+        catchNonInterruptCause(() => {
           indexReadFailed = true;
           return Effect.succeed(null);
         }),
@@ -2698,10 +3115,13 @@ function formatChecklistItemLine(
   independentReviewer: boolean,
   active: boolean,
   maxBytes = Infinity,
-): string {
+): { readonly text: string; readonly truncated: boolean } {
   const ownerPart = !independentReviewer && item.owner ? ` (${item.owner})` : "";
   const summary = `- [${item.status}] ${item.id}${ownerPart} ${item.text}`;
-  if (!active) return summary;
+  if (!active) {
+    if (utf8ByteLength(summary) <= maxBytes) return { text: summary, truncated: false };
+    return truncateUtf8OnLineBoundary(summary, maxBytes, "[...more item details via ec_checklist]");
+  }
   const details: Array<string> = [];
   if (item.verifyCmd !== undefined && item.verifyCmd.trim().length > 0) {
     details.push(`verifyCmd=${item.verifyCmd.trim()}`);
@@ -2731,7 +3151,7 @@ function formatChecklistItemLine(
   const suffix = detailText ? separator + detailText : "";
   const allFilesLine = prefix + files.join(", ") + close;
   const full = allFilesLine + suffix;
-  if (utf8ByteLength(full) <= maxBytes) return full;
+  if (utf8ByteLength(full) <= maxBytes) return { text: full, truncated: false };
 
   const marker = "; [...more item details via ec_checklist]";
   const prefixBudget = maxBytes - utf8ByteLength(marker);
@@ -2753,23 +3173,24 @@ function formatChecklistItemLine(
     line = prefix + kept.join(", ") + close;
   }
   if (utf8ByteLength(line) > prefixBudget) {
-    return truncateUtf8OnLineBoundary(summary, maxBytes, marker.trimStart()).text;
+    return {
+      text: truncateUtf8OnLineBoundary(summary, maxBytes, marker.trimStart()).text,
+      truncated: true,
+    };
   }
-  if (detailText && utf8ByteLength(line + suffix) <= maxBytes) return line + suffix;
-  let remaining = maxBytes - utf8ByteLength(line + marker);
-  for (const character of suffix) {
-    remaining -= utf8ByteLength(character);
-    if (remaining < 0) break;
-    line += character;
+  if (detailText && utf8ByteLength(line + suffix) <= maxBytes) {
+    return { text: line + suffix, truncated: true };
   }
-  return line.trimEnd() + marker;
+  const remaining = Math.max(0, maxBytes - utf8ByteLength(line + marker));
+  const suffixHead = sliceUtf8Cleanly(suffix, remaining);
+  return { text: (line + suffixHead).trimEnd() + marker, truncated: true };
 }
 
 function formatAssignedChecklistSection(
   item: OrchestrationV2ThreadScratchpadItem,
   maxBytes: number,
-): string {
-  if (maxBytes <= 0) return "";
+): { readonly text: string; readonly truncated: boolean } {
+  if (maxBytes <= 0) return { text: "", truncated: true };
   const marker = "[...more item details via ec_checklist]";
   const headerLines = [
     "Assigned checklist item (sole assigned scope):",
@@ -2779,8 +3200,10 @@ function formatAssignedChecklistSection(
   const acceptance = item.acceptanceCriteria?.trim() ?? "";
   const verifyCmd = item.verifyCmd?.trim() ?? "";
   const lines = [...headerLines];
+  let truncated = false;
   if (item.dependsOn?.length) {
     const ids = item.dependsOn.slice(0, 5).join(", ");
+    if (item.dependsOn.length > 5) truncated = true;
     lines.push(
       `- Depends on: ${ids}${item.dependsOn.length > 5 ? " (+more via ec_checklist)" : ""}`,
     );
@@ -2794,7 +3217,7 @@ function formatAssignedChecklistSection(
     ...(acceptance ? [acceptanceLabel + acceptance] : []),
     ...(verifyCmd ? [commandLabel + verifyCmd] : []),
   ].join("\n");
-  if (utf8ByteLength(all) <= maxBytes) return all;
+  if (utf8ByteLength(all) <= maxBytes) return { text: all, truncated };
 
   const available = () => maxBytes - utf8ByteLength(lines.join("\n")) - utf8ByteLength(marker) - 2;
   const reserved = (files.length ? 128 : 0) + (acceptance ? 160 : 0);
@@ -2829,20 +3252,31 @@ function formatAssignedChecklistSection(
         acceptanceLabel +
           (utf8ByteLength(acceptance) <= budget
             ? acceptance
-            : sliceUtf8Cleanly(acceptance, budget - 3).trimEnd() + "..."),
+            : sliceUtf8WithEllipsis(acceptance, budget).text),
       );
     }
   }
   if (command) lines.push(command);
-  lines.push(marker);
-  return truncateUtf8OnLineBoundary(lines.join("\n"), maxBytes, marker).text;
+  const candidate = [...lines, marker].join("\n");
+  if (utf8ByteLength(candidate) <= maxBytes) {
+    return { text: candidate, truncated: true };
+  }
+  return {
+    text: truncateUtf8OnLineBoundary(lines.join("\n"), maxBytes, marker).text,
+    truncated: true,
+  };
 }
 
 function formatVerificationReceiptsSection(
   receipts: ReadonlyArray<CompletionReceiptSummary>,
   maxBytes: number,
-): string {
-  if (receipts.length === 0 || maxBytes <= 0) return "";
+): { readonly text: string; readonly truncated: boolean } {
+  if (receipts.length === 0) return { text: "", truncated: false };
+  if (maxBytes <= 0) return { text: "", truncated: true };
+  const header = "Verification Receipts:\n";
+  const bodyBudget = maxBytes - utf8ByteLength(header);
+  if (bodyBudget <= 0) return { text: "", truncated: true };
+  let truncated = receipts.length > 8;
   const lines = receipts.slice(-8).map((receipt) => {
     const checks =
       receipt.checks.length === 0
@@ -2850,14 +3284,146 @@ function formatVerificationReceiptsSection(
         : ` checks=[${receipt.checks.map((c) => `${c.source}:exit=${c.exitCode},err=${c.errorCount}`).join("; ")}]`;
     const shaRange =
       receipt.baseSha || receipt.headSha
-        ? ` sha=${(receipt.baseSha ?? "?").slice(0, 8)}..${(receipt.headSha ?? "?").slice(0, 8)}`
+        ? ` sha=${sliceUtf8Cleanly(receipt.baseSha ?? "?", 8)}..${sliceUtf8Cleanly(receipt.headSha ?? "?", 8)}`
         : "";
+    if (receipt.files.length > 10) truncated = true;
     const files =
       receipt.files.length === 0 ? "" : ` files=[${receipt.files.slice(0, 10).join(", ")}]`;
     const itemTag = receipt.checklistItemId ? ` (${receipt.checklistItemId})` : "";
     return `- ${receipt.taskId}${itemTag} status=${receipt.status}${shaRange}${files} (+${receipt.additions}/-${receipt.deletions})${checks}`;
   });
-  return `Verification Receipts:\n${truncateUtf8OnLineBoundary(lines.join("\n"), maxBytes, "[...more verification receipts]").text}`;
+  const body = truncateUtf8OnLineBoundary(
+    lines.join("\n"),
+    bodyBudget,
+    "[...more verification receipts]",
+  );
+  if (body.text.length === 0) return { text: "", truncated: true };
+  return {
+    text: `${header}${body.text}`,
+    truncated: truncated || body.truncated,
+  };
+}
+
+function boundXmlWrappedBlock(
+  openTag: string,
+  inner: string,
+  closeTag: string,
+  maxBytes: number,
+  marker: string,
+): string | undefined {
+  const wrapperBytes = utf8ByteLength(openTag) + utf8ByteLength(closeTag);
+  const innerBudget = maxBytes - wrapperBytes;
+  if (innerBudget <= 0) return undefined;
+  const boundedInner =
+    utf8ByteLength(inner) <= innerBudget
+      ? inner
+      : truncateUtf8OnLineBoundary(inner, innerBudget, marker).text;
+  if (boundedInner.length === 0) return undefined;
+  const block = `${openTag}${boundedInner}${closeTag}`;
+  return utf8ByteLength(block) <= maxBytes ? block : undefined;
+}
+
+function fitCombinedTeamContext(input: {
+  readonly workspace: string | undefined;
+  readonly teamStateInner: string | undefined;
+  readonly emptyTeamStateTag: string;
+  readonly teamStateGuidance: string;
+  readonly maxBytes: number;
+}): { readonly text: string | undefined; readonly truncated: boolean } {
+  const joinBlocks = (blocks: ReadonlyArray<string | undefined>): string | undefined => {
+    const kept = blocks.filter((block): block is string => block !== undefined && block.length > 0);
+    return kept.length === 0 ? undefined : kept.join("\n\n");
+  };
+  const fullState =
+    input.teamStateInner === undefined
+      ? input.emptyTeamStateTag
+      : `<preinjected_team_state>\n${input.teamStateInner}\n</preinjected_team_state>`;
+  const full = joinBlocks([
+    input.workspace === undefined ? undefined : PREINJECTED_ROOT_CONTEXT_GUIDANCE,
+    input.workspace,
+    input.teamStateGuidance,
+    fullState,
+  ]);
+  if (full !== undefined && utf8ByteLength(full) <= input.maxBytes) {
+    return { text: full, truncated: false };
+  }
+  if (input.maxBytes <= 0) return { text: undefined, truncated: true };
+
+  const teamOpen = "<preinjected_team_state>\n";
+  const teamClose = "\n</preinjected_team_state>";
+  const teamMarker = "[...truncated; read ec_checklist / ec_scratchpad if needed]";
+
+  const fitWorkspaceToBudget = (budget: number): string | undefined => {
+    if (input.workspace === undefined || budget <= 0) return undefined;
+    if (utf8ByteLength(input.workspace) <= budget) return input.workspace;
+    const closeTag = "\n</preinjected_workspace_context>";
+    const nl = input.workspace.indexOf("\n");
+    const closeIdx = input.workspace.lastIndexOf(closeTag);
+    if (nl === -1 || closeIdx <= nl) return undefined;
+    const openTag = input.workspace.slice(0, nl + 1);
+    const inner = input.workspace.slice(nl + 1, closeIdx);
+    return boundXmlWrappedBlock(openTag, inner, closeTag, budget, DELEGATED_ROOT_TRUNCATION_MARKER);
+  };
+
+  const fitTeamToBudget = (budget: number): string | undefined => {
+    if (budget <= 0) return undefined;
+    if (input.teamStateInner === undefined) {
+      return utf8ByteLength(input.emptyTeamStateTag) <= budget
+        ? input.emptyTeamStateTag
+        : undefined;
+    }
+    return boundXmlWrappedBlock(teamOpen, input.teamStateInner, teamClose, budget, teamMarker);
+  };
+
+  // Prefer keeping both workspace and team state wrapped cleanly under the inline cap.
+  if (input.workspace !== undefined) {
+    const minTeamReserve =
+      input.teamStateInner === undefined
+        ? utf8ByteLength(input.emptyTeamStateTag)
+        : utf8ByteLength(teamOpen) + utf8ByteLength(teamClose) + utf8ByteLength(teamMarker);
+    const wsBudget = Math.max(
+      0,
+      input.maxBytes - (input.maxBytes >= minTeamReserve * 2 ? minTeamReserve + 2 : 0),
+    );
+    const fittedWorkspace = fitWorkspaceToBudget(wsBudget);
+    if (fittedWorkspace !== undefined) {
+      const remainingAfterWs = input.maxBytes - utf8ByteLength(fittedWorkspace) - 2;
+      const fittedTeam = fitTeamToBudget(remainingAfterWs);
+      const withBoth = joinBlocks([fittedWorkspace, fittedTeam]);
+      if (withBoth !== undefined && utf8ByteLength(withBoth) <= input.maxBytes) {
+        const withTeamGuidance = joinBlocks([
+          fittedWorkspace,
+          fittedTeam !== undefined ? input.teamStateGuidance : undefined,
+          fittedTeam,
+        ]);
+        if (withTeamGuidance !== undefined && utf8ByteLength(withTeamGuidance) <= input.maxBytes) {
+          const withAllGuidance = joinBlocks([
+            PREINJECTED_ROOT_CONTEXT_GUIDANCE,
+            fittedWorkspace,
+            input.teamStateGuidance,
+            fittedTeam,
+          ]);
+          if (withAllGuidance !== undefined && utf8ByteLength(withAllGuidance) <= input.maxBytes) {
+            return { text: withAllGuidance, truncated: true };
+          }
+          return { text: withTeamGuidance, truncated: true };
+        }
+        return { text: withBoth, truncated: true };
+      }
+    }
+  }
+
+  const teamOnly = fitTeamToBudget(input.maxBytes);
+  if (teamOnly !== undefined) {
+    const withGuidance = joinBlocks([input.teamStateGuidance, teamOnly]);
+    if (withGuidance !== undefined && utf8ByteLength(withGuidance) <= input.maxBytes) {
+      return { text: withGuidance, truncated: true };
+    }
+    return { text: teamOnly, truncated: true };
+  }
+
+  const wsOnly = fitWorkspaceToBudget(input.maxBytes);
+  return { text: wsOnly, truncated: true };
 }
 
 export const loadPreinjectedRootContextWithSelection = Effect.fn(
@@ -2877,18 +3443,37 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
     readonly skipTelemetry?: boolean | undefined;
   },
 ) {
-  const selection =
+  const explicitInlineMaxBytes =
+    input.inlineMaxBytes === undefined ? undefined : Math.max(0, Math.floor(input.inlineMaxBytes));
+  const workspaceInlineCap = resolveWorkspaceInlineMaxBytes(input.maxBytes, input.inlineMaxBytes);
+  const selection: PreinjectedRootContextSelection =
     input.root === undefined
-      ? emptyRootContext
+      ? {
+          ...emptyRootContext,
+          inlineMaxBytes: workspaceInlineCap,
+        }
       : yield* loader.loadWithSelection({ ...input, root: input.root });
   const workspaceContext = selection.text;
-  if (input.teamScope === undefined || input.solo === true) return selection;
+  if (input.teamScope === undefined || input.solo === true) {
+    yield* Effect.annotateCurrentSpan(buildContextPreinjectionSpanAttributes(selection, false));
+    return selection;
+  }
 
   const teamScope = input.teamScope;
-  const finalizeResult = Effect.fn("DelegatedRootContext.finalizePreinjectedSelection")(function* (
+  // Keep the caller's span active so contextPreinjectionStatus annotates loadPreinjectedRootContextWithSelection.
+  const finalizeResult = Effect.fnUntraced(function* (
     result: PreinjectedRootContextSelection,
+    hasTeamState: boolean,
   ) {
-    if (input.skipTelemetry !== true && result.text !== undefined && result.text.length > 0) {
+    const bytes = result.text === undefined ? 0 : utf8ByteLength(result.text);
+    const enriched: PreinjectedRootContextSelection = {
+      ...result,
+      bytes,
+    };
+    yield* Effect.annotateCurrentSpan(
+      buildContextPreinjectionSpanAttributes(enriched, hasTeamState),
+    );
+    if (input.skipTelemetry !== true && enriched.text !== undefined && enriched.text.length > 0) {
       const monitorOption = yield* Effect.serviceOption(
         ExecutionTelemetryMonitor.ExecutionTelemetryMonitor,
       );
@@ -2896,19 +3481,19 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
         yield* monitorOption.value
           .recordContextInjection({
             scopeKey: teamScope.teamThreadId,
-            bytes: utf8ByteLength(result.text),
+            bytes,
           })
-          .pipe(Effect.ignoreCause);
+          .pipe(catchNonInterruptCause(() => Effect.void));
       }
     }
-    return result;
+    return enriched;
   });
 
   let teamStateReadFailed = false;
   let adaptiveDecision = input.adaptiveDecision;
   if (adaptiveDecision === undefined) {
     const adaptiveResult = yield* readTeamAdaptiveDecision(teamScope).pipe(
-      Effect.catchCause(() => Effect.succeed({ decision: undefined, failed: true })),
+      catchNonInterruptCause(() => Effect.succeed({ decision: undefined, failed: true })),
     );
     adaptiveDecision = adaptiveResult.decision;
     if (adaptiveResult.failed) {
@@ -2941,12 +3526,46 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
   const canonicalRoot =
     input.root !== undefined ? normalizeProjectPathForDispatch(input.root) : undefined;
   const checklist = yield* readTeamChecklist(teamScope).pipe(
-    Effect.catchCause(() => {
+    catchNonInterruptCause(() => {
       teamStateReadFailed = true;
       return Effect.succeed({ items: [] as ReadonlyArray<OrchestrationV2ThreadScratchpadItem> });
     }),
   );
-  const sectionBudget = Math.max(1_024, adaptiveBudgetBytes);
+  const baseSectionBudget = Math.max(1_024, adaptiveBudgetBytes);
+  const sectionBudget =
+    explicitInlineMaxBytes === undefined
+      ? baseSectionBudget
+      : Math.min(baseSectionBudget, explicitInlineMaxBytes);
+  const effectiveTotalInlineMaxBytes =
+    explicitInlineMaxBytes === undefined
+      ? Math.max(
+          DELEGATED_TEAM_STATE_DEFAULT_INLINE_MAX_BYTES,
+          workspaceInlineCap + baseSectionBudget * 4 + 1_024,
+        )
+      : explicitInlineMaxBytes;
+  const teamCaps: DelegatedRootContextCaps = {
+    inlineMaxBytes: effectiveTotalInlineMaxBytes,
+    agentsMaxBytes: selection.caps?.agentsMaxBytes ?? DELEGATED_ROOT_AGENTS_MAX_BYTES,
+    skillsMaxBytes: selection.caps?.skillsMaxBytes ?? SKILLS_SECTION_MAX_BYTES,
+    skillExcerptMaxBytes:
+      selection.caps?.skillExcerptMaxBytes ?? DELEGATED_ROOT_SKILL_EXCERPT_MAX_BYTES,
+    lessonsMaxBytes: selection.caps?.lessonsMaxBytes ?? DELEGATED_ROOT_LESSONS_MAX_BYTES,
+    teamStateMaxBytes: sectionBudget,
+  };
+  const workspaceStatus: ContextPreinjectionStatus =
+    selection.contextPreinjectionStatus ?? (selection.text === undefined ? "missing" : "complete");
+  const combineStatus = (
+    renderedText: string | undefined,
+    teamTruncated: boolean,
+  ): ContextPreinjectionStatus => {
+    const anyReadFailed = workspaceStatus === "failed" || teamStateReadFailed;
+    const anyPartial = workspaceStatus === "partial" || teamTruncated;
+    if (renderedText !== undefined) {
+      return anyReadFailed || anyPartial ? "partial" : "complete";
+    }
+    return anyReadFailed ? "failed" : anyPartial ? "partial" : "missing";
+  };
+
   const rawActiveId = input.activeChecklistItemId?.trim();
   const activeId = rawActiveId !== undefined && rawActiveId.length > 0 ? rawActiveId : undefined;
   const explicitRole = (input.delegatedRole?.trim() || input.role?.trim() || "").toLowerCase();
@@ -2979,25 +3598,28 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
       : undefined;
   const dependencies = new Set((assignedItem ?? reviewItem)?.dependsOn);
   const taskFiles = extractTaskFilePaths(input.task, input.taskFiles ?? assignedItem?.files);
+  const scratchpadQuery =
+    sliceUtf8Cleanly(input.task.trim(), DELEGATED_ROOT_SCRATCHPAD_QUERY_MAX_BYTES).trimEnd() ||
+    undefined;
   const scratchpad = omitPeerNotes
-    ? { exists: false, notes: "" }
+    ? { exists: false, notes: "", truncated: false }
     : yield* queryScratchpadRelevant(teamScope, {
         root: canonicalRoot,
         focus: assignedItem,
         files: taskFiles.length > 0 ? taskFiles : undefined,
-        query: input.task.trim().slice(0, 500) || undefined,
+        query: scratchpadQuery,
         limit: assignedItem ? 5 : 10,
         maxBytes: assignedItem ? Math.min(sectionBudget, 2_048) : sectionBudget,
         includeStale: false,
       }).pipe(
-        Effect.catchCause(() => {
+        catchNonInterruptCause(() => {
           teamStateReadFailed = true;
-          return Effect.succeed({ exists: false, notes: "" });
+          return Effect.succeed({ exists: false, notes: "", truncated: false });
         }),
       );
   const receipts = independentReviewer
     ? yield* listTeamCompletionReceipts(teamScope).pipe(
-        Effect.catchCause(() => {
+        catchNonInterruptCause(() => {
           teamStateReadFailed = true;
           return Effect.succeed([] as ReadonlyArray<CompletionReceiptSummary>);
         }),
@@ -3014,7 +3636,15 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
     checklist.items.length === 0 &&
     !scratchpad.exists
   ) {
-    return yield* finalizeResult(selection);
+    return yield* finalizeResult(
+      {
+        ...selection,
+        contextPreinjectionStatus: combineStatus(selection.text, false),
+        inlineMaxBytes: effectiveTotalInlineMaxBytes,
+        caps: teamCaps,
+      },
+      false,
+    );
   }
 
   const workspace =
@@ -3026,8 +3656,11 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
   const isActive = (item: OrchestrationV2ThreadScratchpadItem) =>
     independentReviewer &&
     (activeId === undefined ? item.status === "in_progress" : item.id === activeId);
-  const assignedSection =
-    assignedItem === undefined ? "" : formatAssignedChecklistSection(assignedItem, sectionBudget);
+  const assignedResult =
+    assignedItem === undefined
+      ? { text: "", truncated: false }
+      : formatAssignedChecklistSection(assignedItem, sectionBudget);
+  const assignedSection = assignedResult.text;
   // The assignment is already rendered in full. Only blockers and concurrent owners matter here.
   const ordered = checklist.items
     .filter((item) => {
@@ -3046,18 +3679,21 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
   const fullItems = ordered.map((item) =>
     formatChecklistItemLine(item, independentReviewer, isActive(item)),
   );
-  let checklistText = fullItems.join("\n");
+  let checklistText = fullItems.map((entry) => entry.text).join("\n");
+  let checklistTruncated = fullItems.some((entry) => entry.truncated);
   if (utf8ByteLength(checklistText) > sectionBudget) {
+    checklistTruncated = true;
     let remaining = sectionBudget;
     const items: string[] = [];
     for (const [index, item] of ordered.entries()) {
       const reserve = index < ordered.length - 1 ? 1 + utf8ByteLength(checklistMarker) : 0;
-      const line = formatChecklistItemLine(
+      const formatted = formatChecklistItemLine(
         item,
         independentReviewer,
         isActive(item),
         remaining - reserve,
       );
+      const line = formatted.text;
       if (utf8ByteLength(line) > remaining - reserve) {
         if (index === 0) {
           items.push(truncateUtf8OnLineBoundary(line, remaining, checklistMarker).text);
@@ -3074,14 +3710,16 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
   // Strict zero-chat-context isolation: never inject any ec_scratchpad entries into
   // independent reviewers or delegates whose role could not be established.
   const scratchpadNotes = omitPeerNotes ? "" : scratchpad.notes;
-  const receiptsSection = independentReviewer
+  const scratchpadTruncated = !omitPeerNotes && scratchpad.truncated === true;
+  const receiptsResult = independentReviewer
     ? formatVerificationReceiptsSection(
         activeId === undefined
           ? receipts
           : receipts.filter((receipt) => receipt.checklistItemId === activeId),
         Math.min(2_048, sectionBudget),
       )
-    : "";
+    : { text: "", truncated: false };
+  const receiptsSection = receiptsResult.text;
 
   const sections = [
     assignedSection,
@@ -3089,47 +3727,102 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
     scratchpadNotes.trim().length === 0 ? "" : `Scratchpad:\n${scratchpadNotes}`,
     receiptsSection,
   ].filter(Boolean);
+  let teamStateTruncated =
+    assignedResult.truncated ||
+    checklistTruncated ||
+    scratchpadTruncated ||
+    receiptsResult.truncated;
   if (sections.length === 0 && (input.omitEmptyTeamState === true || teamStateReadFailed)) {
-    return yield* finalizeResult(selection);
+    return yield* finalizeResult(
+      {
+        ...selection,
+        contextPreinjectionStatus: combineStatus(selection.text, teamStateTruncated),
+        inlineMaxBytes: effectiveTotalInlineMaxBytes,
+        caps: teamCaps,
+      },
+      false,
+    );
   }
-  const state =
-    sections.length === 0
-      ? '<preinjected_team_state checklist="empty" scratchpad="empty" />'
-      : `<preinjected_team_state>\n${sections.join("\n\n")}\n</preinjected_team_state>`;
+  const teamStateInner = sections.length === 0 ? undefined : sections.join("\n\n");
+  const emptyTeamStateTag = '<preinjected_team_state checklist="empty" scratchpad="empty" />';
   const teamStateGuidance = independentReviewer
     ? PREINJECTED_TEAM_GUIDANCE.reviewer
     : omitPeerNotes
       ? PREINJECTED_TEAM_GUIDANCE.unknown
       : PREINJECTED_TEAM_GUIDANCE.standard;
-  const rendered = [
-    workspace === undefined ? "" : PREINJECTED_ROOT_CONTEXT_GUIDANCE,
-    workspace,
-    teamStateGuidance,
-    state,
-  ]
-    .filter(Boolean)
-    .join("\n\n");
 
-  const offset = PREINJECTED_ROOT_CONTEXT_GUIDANCE.length + 2;
-  return yield* finalizeResult({
-    ...selection,
-    text: rendered,
-    ...(selection.selectedSimMemorySpans === undefined
-      ? {}
-      : {
-          selectedSimMemorySpans: selection.selectedSimMemorySpans.map((span) => ({
-            ...span,
-            startOffset: span.startOffset + offset,
-            endOffset: span.endOffset + offset,
-          })),
-        }),
+  const fitted = fitCombinedTeamContext({
+    workspace,
+    teamStateInner,
+    emptyTeamStateTag,
+    teamStateGuidance,
+    maxBytes: effectiveTotalInlineMaxBytes,
   });
+  if (fitted.truncated) teamStateTruncated = true;
+  const rendered = fitted.text;
+
+  let selectedSimMemory = selection.selectedSimMemory;
+  let selectedSimMemorySpans = selection.selectedSimMemorySpans;
+  let preinjectedLessons = selection.preinjectedLessons;
+
+  if (rendered === undefined) {
+    selectedSimMemory = [];
+    selectedSimMemorySpans = undefined;
+    preinjectedLessons = undefined;
+  } else if (selection.selectedSimMemorySpans !== undefined && selection.text !== undefined) {
+    const wsStart = rendered.indexOf("<preinjected_workspace_context");
+    const wsCloseTag = "\n</preinjected_workspace_context>";
+    const wsCloseIdx = wsStart === -1 ? -1 : rendered.indexOf(wsCloseTag, wsStart);
+    if (wsStart === -1 || wsCloseIdx === -1) {
+      selectedSimMemory = [];
+      selectedSimMemorySpans = [];
+      preinjectedLessons = undefined;
+    } else {
+      const survivingWorkspace = rendered.slice(wsStart, wsCloseIdx + wsCloseTag.length);
+      const filteredSpans = filterSimMemorySpans(
+        selection.text,
+        survivingWorkspace,
+        selection.selectedSimMemorySpans,
+      );
+      selectedSimMemorySpans = filteredSpans.map((span) => ({
+        ...span,
+        startOffset: span.startOffset + wsStart,
+        endOffset: span.endOffset + wsStart,
+      }));
+      selectedSimMemory = filteredSpans.map(simRef);
+      if (
+        preinjectedLessons !== undefined &&
+        !survivingWorkspace.includes(preinjectedLessons.block)
+      ) {
+        preinjectedLessons = undefined;
+      }
+    }
+  }
+
+  const finalResult: PreinjectedRootContextSelection = {
+    text: rendered,
+    selectedSimMemory,
+    contextPreinjectionStatus: combineStatus(rendered, teamStateTruncated),
+    inlineMaxBytes: effectiveTotalInlineMaxBytes,
+    caps: teamCaps,
+    ...(selectedSimMemorySpans === undefined ? {} : { selectedSimMemorySpans }),
+    ...(preinjectedLessons === undefined ? {} : { preinjectedLessons }),
+  };
+
+  return yield* finalizeResult(finalResult, rendered !== undefined);
 });
 
 export const loadPreinjectedRootContext = Effect.fn(
   "DelegatedRootContext.loadPreinjectedRootContext",
 )(function* (...args: Parameters<typeof loadPreinjectedRootContextWithSelection>) {
-  return (yield* loadPreinjectedRootContextWithSelection(...args)).text;
+  const result = yield* loadPreinjectedRootContextWithSelection(...args);
+  yield* Effect.annotateCurrentSpan(
+    buildContextPreinjectionSpanAttributes(
+      result,
+      args[1].teamScope !== undefined && args[1].solo !== true,
+    ),
+  );
+  return result.text;
 });
 
 function mergeRootSnapshots(
@@ -3158,6 +3851,7 @@ function mergeRootSnapshots(
         ? null
         : [...primary.lessons, ...fallback.lessons],
     skills,
+    readFailed: primary.readFailed === true || fallback.readFailed === true,
   };
 }
 
@@ -3205,13 +3899,21 @@ export function createDelegatedRootContextLoader(options?: {
     const lessonsPath = path.join(root, LESSON_SEED_PATH);
     const skillsDir = path.join(root, ".agents", "skills");
 
-    const agentsStamp = yield* statRegularFile(fileSystem, agentsPath);
-    let agents: AgentsDocument | null = null;
-    if (previous !== undefined && sameStamp(previous.agentsStamp, agentsStamp)) {
+    let readFailed = false;
+    const agentsStat = yield* statRegularFileResult(fileSystem, agentsPath);
+    if (agentsStat.failed) readFailed = true;
+    const agentsStamp = agentsStat.value;
+    let agents: MarkdownDocument | null = null;
+    if (
+      !agentsStat.failed &&
+      previous !== undefined &&
+      sameStamp(previous.agentsStamp, agentsStamp)
+    ) {
       agents = previous.agents;
     } else if (agentsStamp !== null) {
-      const raw = yield* readOptionalFileString(fileSystem, agentsPath);
-      if (raw !== null) agents = parseAgentsDocument(raw);
+      const rawAgents = yield* readOptionalFileStringResult(fileSystem, agentsPath);
+      if (rawAgents.failed) readFailed = true;
+      else if (rawAgents.value !== null) agents = parseMarkdownDocument(rawAgents.value);
     }
 
     const seed = yield* Effect.gen(function* () {
@@ -3221,42 +3923,75 @@ export function createDelegatedRootContextLoader(options?: {
           () => Effect.succeed(null),
         ),
       );
-      if (stamp === null) return { stamp, lessons: [] };
+      if (stamp === null)
+        return { stamp, lessons: [] as ReadonlyArray<LessonEntry>, failed: false };
       if (previous && previous.lessons !== null && sameStamp(previous.lessonsStamp, stamp)) {
-        return { stamp, lessons: previous.lessons };
+        return { stamp, lessons: previous.lessons, failed: false };
       }
       const raw = yield* fileSystem.readFileString(lessonsPath);
-      return { stamp, lessons: parseLessonsDocument(raw, true).lessons.map(({ entry }) => entry) };
-    }).pipe(Effect.catchCause(() => Effect.succeed(null)));
-
-    const skillDirNames = yield* fileSystem.readDirectory(skillsDir).pipe(
-      Effect.map((entries) => entries.toSorted((left, right) => left.localeCompare(right))),
-      Effect.catchCause(() => Effect.succeed([] as Array<string>)),
+      return {
+        stamp,
+        lessons: parseLessonsDocument(raw, true).lessons.map(({ entry }) => entry),
+        failed: false,
+      };
+    }).pipe(
+      catchNonInterruptCause(() =>
+        Effect.succeed({
+          stamp: null as FileStamp | null,
+          lessons: null as ReadonlyArray<LessonEntry> | null,
+          failed: true,
+        }),
+      ),
     );
+    if (seed.failed) readFailed = true;
+
+    const skillDirResult = yield* fileSystem.readDirectory(skillsDir).pipe(
+      Effect.map((entries) => ({
+        entries: entries.toSorted((left, right) => left.localeCompare(right)),
+        failed: false,
+      })),
+      Effect.catchIf(
+        (error) => error.reason._tag === "NotFound",
+        () => Effect.succeed({ entries: [] as Array<string>, failed: false }),
+      ),
+      catchNonInterruptCause(() => Effect.succeed({ entries: [] as Array<string>, failed: true })),
+    );
+    if (skillDirResult.failed) readFailed = true;
     const previousSkillsByDir = new Map(
       (previous?.skills ?? []).map((skill) => [skill.dirName, skill] as const),
     );
     const skills: Array<CachedSkillDoc> = [];
-    for (const dirName of skillDirNames) {
+    for (const dirName of skillDirResult.entries) {
       if (dirName.startsWith(".")) continue;
       const skillFilePath = path.join(skillsDir, dirName, "SKILL.md");
-      const skillStamp = yield* statRegularFile(fileSystem, skillFilePath);
+      const skillStat = yield* statRegularFileResult(fileSystem, skillFilePath);
+      if (skillStat.failed) {
+        readFailed = true;
+        continue;
+      }
+      const skillStamp = skillStat.value;
       if (skillStamp === null) continue;
       const cachedSkill = previousSkillsByDir.get(dirName);
       if (cachedSkill !== undefined && sameStamp(cachedSkill.stamp, skillStamp)) {
         skills.push(cachedSkill);
         continue;
       }
-      const rawSkill = yield* readOptionalFileString(fileSystem, skillFilePath);
-      if (rawSkill === null) continue;
-      const parsed = parseSkillDocument(rawSkill, dirName);
+      const rawSkillResult = yield* readOptionalFileStringResult(fileSystem, skillFilePath);
+      if (rawSkillResult.failed) {
+        readFailed = true;
+        continue;
+      }
+      if (rawSkillResult.value === null) continue;
+      const parsed = parseSkillDocument(rawSkillResult.value, dirName);
       skills.push({
         dirName,
         relativePath: `.agents/skills/${dirName}/SKILL.md`,
         stamp: skillStamp,
         name: parsed.name,
         description: parsed.description,
+        descriptionTruncated: parsed.descriptionTruncated,
         body: parsed.body,
+        bodyDocument: parsed.bodyDocument,
         domainTerms: parsed.domainTerms,
       });
     }
@@ -3264,17 +3999,20 @@ export function createDelegatedRootContextLoader(options?: {
     const snapshot: CachedRootSnapshot = {
       agentsStamp: agents === null ? null : agentsStamp,
       agents,
-      lessonsStamp: seed?.stamp ?? null,
-      lessons: seed?.lessons ?? null,
+      lessonsStamp: seed.stamp,
+      lessons: seed.lessons,
       skills,
+      readFailed,
     };
 
-    cache.delete(rootKey);
-    cache.set(rootKey, snapshot);
-    while (cache.size > maxCachedRoots) {
-      const oldestKey = cache.keys().next().value;
-      if (oldestKey === undefined) break;
-      cache.delete(oldestKey);
+    if (!readFailed) {
+      cache.delete(rootKey);
+      cache.set(rootKey, snapshot);
+      while (cache.size > maxCachedRoots) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey === undefined) break;
+        cache.delete(oldestKey);
+      }
     }
 
     return snapshot;
@@ -3285,9 +4023,20 @@ export function createDelegatedRootContextLoader(options?: {
   ) {
     const path = yield* Path.Path;
     const root = input.root;
-    if (!root.length) return emptyRootContext;
+    const effectiveInlineMaxBytes = resolveWorkspaceInlineMaxBytes(
+      input.maxBytes,
+      input.inlineMaxBytes,
+    );
+    if (!root.length) {
+      const missing: PreinjectedRootContextSelection = {
+        ...emptyRootContext,
+        inlineMaxBytes: effectiveInlineMaxBytes,
+      };
+      yield* Effect.annotateCurrentSpan(buildContextPreinjectionSpanAttributes(missing, false));
+      return missing;
+    }
     const fallback = input.solo === true ? undefined : input.fallbackRoot;
-    return yield* Effect.gen(function* () {
+    const result = yield* Effect.gen(function* () {
       const primary = yield* loadSnapshot(root);
       const fallbackSnapshot =
         fallback && exactLessonRootPath(fallback, path.sep) !== exactLessonRootPath(root, path.sep)
@@ -3307,9 +4056,11 @@ export function createDelegatedRootContextLoader(options?: {
 
       const readProjectSnapshot =
         authorizedProjectId === undefined
-          ? Effect.undefined
-          : loadProjectLessonSnapshot(root, authorizedProjectId);
-      const before = yield* readProjectSnapshot;
+          ? Effect.succeed({ snapshot: undefined, failed: false } as const)
+          : loadProjectLessonSnapshotResult(root, authorizedProjectId);
+      const beforeResult = yield* readProjectSnapshot;
+      const before = beforeResult.snapshot;
+      let readFailed = snapshot.readFailed === true || beforeResult.failed;
       const simMemoryOption = yield* Effect.serviceOption(SimMemoryService.SimMemoryService);
       let lessonSnapshot:
         | Pick<NonNullable<typeof before>, "lessonCanonicalRoot" | "lessonSignature">
@@ -3318,20 +4069,23 @@ export function createDelegatedRootContextLoader(options?: {
       if (Option.isSome(simMemoryOption)) {
         const projectIds = authorizedProjectId === undefined ? [] : [authorizedProjectId];
         const caller = { canRead: true, canOperate: false, canManageGlobal: false, projectIds };
-        const result = yield* simMemoryOption.value
-          .list(caller, { projectIds })
-          .pipe(Effect.option);
-        entries = Option.isNone(result)
+        const simResult = yield* simMemoryOption.value.list(caller, { projectIds }).pipe(
+          Effect.map((page) => ({ page: Option.some(page), failed: false })),
+          catchNonInterruptCause(() => Effect.succeed({ page: Option.none(), failed: true })),
+        );
+        if (simResult.failed) readFailed = true;
+        entries = Option.isNone(simResult.page)
           ? []
           : [
-              ...result.value.records.map(simRecordToLesson),
+              ...simResult.page.value.records.map(simRecordToLesson),
               ...(authorizedProjectId === undefined
                 ? (snapshot.lessons ?? []).map(unboundLesson)
                 : []),
             ];
         if (before !== undefined && before.isRegisteredProjectRoot && entries.length > 0) {
-          const after = yield* readProjectSnapshot;
-          if (snapshotMatchesLiveSimEntries(before, after, entries)) {
+          const afterResult = yield* readProjectSnapshot;
+          if (afterResult.failed) readFailed = true;
+          if (snapshotMatchesLiveSimEntries(before, afterResult.snapshot, entries)) {
             lessonSnapshot = before;
           }
         }
@@ -3404,13 +4158,26 @@ export function createDelegatedRootContextLoader(options?: {
         root,
         {
           ...snapshot,
+          readFailed,
           lessonCanonicalRoot: lessonSnapshot?.lessonCanonicalRoot,
           lessonSignature: lessonSnapshot?.lessonSignature,
           lessons,
         },
         input,
       );
-    }).pipe(Effect.catchCause(() => Effect.succeed(emptyRootContext)));
+    }).pipe(
+      catchNonInterruptCause(() =>
+        Effect.succeed<PreinjectedRootContextSelection>({
+          text: undefined,
+          selectedSimMemory: [],
+          contextPreinjectionStatus: "failed",
+          inlineMaxBytes: effectiveInlineMaxBytes,
+          bytes: 0,
+        }),
+      ),
+    );
+    yield* Effect.annotateCurrentSpan(buildContextPreinjectionSpanAttributes(result, false));
+    return result;
   });
 
   const load = Effect.fn("DelegatedRootContext.load")(function* (

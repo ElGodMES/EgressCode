@@ -99,6 +99,7 @@ import * as OpenAIProviderHostLive from "./provider/OpenAIProviderHostLive.ts";
 import * as ProjectSettingsOverrideSweep from "./provider/ProjectSettingsOverrideSweep.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import * as McpHttpServer from "./mcp/McpHttpServer.ts";
+import * as OrchestratorCoreService from "./mcp/OrchestratorCoreService.ts";
 import * as OrchestratorMcpService from "./mcp/OrchestratorMcpService.ts";
 import * as PeerForwarding from "./peer/PeerForwarding.ts";
 import * as RemoteDelegation from "./peer/RemoteDelegation.ts";
@@ -952,6 +953,7 @@ const layerMakeRoutes = Layer.mergeAll(
     PreviewTunnel.routeLayer,
     ServerHttp.layerStaticAndDevRoute,
     Ws.layer.pipe(
+      Layer.provide(OrchestratorCoreService.layer),
       Layer.provide(OrchestratorMcpService.layer),
       Layer.provide(ProjectionStoreV2.layer),
       Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),

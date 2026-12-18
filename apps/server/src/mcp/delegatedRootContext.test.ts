@@ -1,15 +1,20 @@
 import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as Tracer from "effect/Tracer";
 
 import {
   boundRunWorkspaceRoot,
@@ -21,6 +26,7 @@ import {
   DELEGATED_ROOT_CONTEXT_MAX_BYTES,
   DELEGATED_ROOT_LESSONS_MAX_BYTES,
   DELEGATED_ROOT_LESSONS_MAX_ENTRIES,
+  DELEGATED_ROOT_SKILL_DESCRIPTION_MAX_BYTES,
   DELEGATED_ROOT_SKILL_EXCERPT_MAX_BYTES,
   DELEGATED_ROOT_TRUNCATION_MARKER,
   loadPreinjectedRootContext,
@@ -34,6 +40,7 @@ import {
   rememberPendingPreinjectedLessonSeed,
   resolveWorkspaceTargetRoot,
   selectWorkspaceRoot,
+  sliceMarkdownByHeadings,
   takePendingPreinjectedLessonSeed,
   utf8ByteLength,
 } from "./delegatedRootContext.ts";
@@ -3612,7 +3619,14 @@ describe("delegatedRootContext", () => {
             solo: true,
             maxBytes: 120,
           }).pipe(Effect.provide(testLayer));
-          expect(tinySolo).toEqual({ text: undefined, selectedSimMemory: [] });
+          expect(tinySolo).toMatchObject({
+            text: undefined,
+            selectedSimMemory: [],
+            contextPreinjectionStatus: "partial",
+            inlineMaxBytes: 120,
+            bytes: 0,
+          });
+          expect(tinySolo.preinjectedLessons).toBeUndefined();
 
           // Unbound solo load never authorizes via raw projectId alone
           const unboundSolo = yield* loadPreinjectedRootContextWithSelection(loader, {
@@ -3624,6 +3638,439 @@ describe("delegatedRootContext", () => {
           expect(unboundSolo.text).toContain("Updated guidance after edit.");
           expect(unboundSolo.text).not.toContain("Fresh overlay lesson for SQLite locks.");
           expect(unboundSolo.preinjectedLessons).toBeUndefined();
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("delegatedRootContext heading-aware slicing, inlineMaxBytes, status, and interrupts", () => {
+  const hasUnpairedSurrogate = (value: string): boolean => {
+    for (let i = 0; i < value.length; i += 1) {
+      const code = value.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = value.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          i += 1;
+        } else {
+          return true;
+        }
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  it("handles middle omission, TOC header and footer modes, no headings, multibyte UTF-8, and very small caps", () => {
+    const markdownWithMiddleOmission = [
+      "# Guide",
+      "## Commands",
+      "Run `vp test run`.",
+      "## Background Narrative",
+      ...Array.from({ length: 40 }, (_, i) => `Story line ${i + 1} with multibyte 🚀 and αβγ.`),
+      "## Safety Rules",
+      "Never touch live user state.",
+    ].join("\n");
+
+    const footerSliced = sliceMarkdownByHeadings(markdownWithMiddleOmission, 420, {
+      label: "GUIDE.md",
+      sourcePath: "GUIDE.md",
+    });
+    expect(footerSliced.truncated).toBe(true);
+    expect(utf8ByteLength(footerSliced.text)).toBeLessThanOrEqual(420);
+    expect(footerSliced.text).toContain("## Commands\nRun `vp test run`.");
+    expect(footerSliced.text).toContain("## Safety Rules\nNever touch live user state.");
+    expect(footerSliced.text).not.toContain("Story line 1");
+    expect(footerSliced.text).toContain(
+      "#### Omitted GUIDE.md sections\n- ## Background Narrative (L4-44)",
+    );
+    expect(footerSliced.omittedSections).toEqual([
+      { title: "## Background Narrative", startLine: 4, endLine: 44 },
+    ]);
+    expect(footerSliced.text).not.toContain("\uFFFD");
+    expect(hasUnpairedSurrogate(footerSliced.text)).toBe(false);
+
+    const headerSliced = sliceMarkdownByHeadings(markdownWithMiddleOmission, 420, {
+      label: "GUIDE.md",
+      sourcePath: "GUIDE.md",
+      tocPosition: "header",
+    });
+    expect(headerSliced.truncated).toBe(true);
+    expect(utf8ByteLength(headerSliced.text)).toBeLessThanOrEqual(420);
+    expect(headerSliced.text.indexOf("#### Omitted GUIDE.md sections")).toBeLessThan(
+      headerSliced.text.indexOf("## Commands"),
+    );
+    expect(headerSliced.text).toContain("- ## Background Narrative (L4-44)");
+
+    // Tier-2-only oversized markdown retains leading lines plus exact remaining line range.
+    const tierTwoOnly = [
+      "## Notes",
+      ...Array.from({ length: 30 }, (_, i) => `Detail ${i + 1}: 漢字と絵文字🎯`),
+    ].join("\n");
+    const tierTwoSliced = sliceMarkdownByHeadings(tierTwoOnly, 400, {
+      label: "NOTES.md",
+      sourcePath: "NOTES.md",
+    });
+    expect(tierTwoSliced.truncated).toBe(true);
+    expect(utf8ByteLength(tierTwoSliced.text)).toBeLessThanOrEqual(400);
+    expect(tierTwoSliced.text).toContain("## Notes\nDetail 1:");
+    expect(tierTwoSliced.text).toContain("#### Omitted NOTES.md sections");
+    expect(tierTwoSliced.text).not.toContain("\uFFFD");
+    expect(hasUnpairedSurrogate(tierTwoSliced.text)).toBe(false);
+
+    // No-headings multibyte text falls back safely without splitting UTF-8 or surrogates.
+    const plainMultibyte = Array.from(
+      { length: 25 },
+      (_, i) => `Line ${i + 1}: 日本語テキスト🚀🎉αβγ`,
+    ).join("\n");
+    const plainSliced = sliceMarkdownByHeadings(plainMultibyte, 200);
+    expect(plainSliced.truncated).toBe(true);
+    expect(utf8ByteLength(plainSliced.text)).toBeLessThanOrEqual(200);
+    expect(plainSliced.omittedSections).toEqual([]);
+    expect(plainSliced.text).not.toContain("\uFFFD");
+    expect(hasUnpairedSurrogate(plainSliced.text)).toBe(false);
+
+    // Very small caps never overflow maxBytes or corrupt UTF-8.
+    for (const cap of [0, 1, 2, 3, 16, 40, 64, 100]) {
+      for (const sample of [markdownWithMiddleOmission, plainMultibyte, "🚀".repeat(40)]) {
+        const res = sliceMarkdownByHeadings(sample, cap);
+        expect(utf8ByteLength(res.text)).toBeLessThanOrEqual(cap);
+        expect(res.text).not.toContain("\uFFFD");
+        expect(hasUnpairedSurrogate(res.text)).toBe(false);
+      }
+    }
+  });
+
+  it.effect(
+    "slices SKILL.md excerpts by heading with true 1-based file line ranges and UTF-8-safe descriptions",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-root-ctx-skill-toc-" });
+          const skillDir = path.join(root, ".agents", "skills", "browser-preview");
+          yield* fs.makeDirectory(skillDir, { recursive: true });
+          const longMultibyteDesc = `Automate browser preview verification ${"🚀検証".repeat(60)}`;
+          const skillContent = [
+            "---",
+            "name: browser-preview",
+            `description: ${longMultibyteDesc}`,
+            "---",
+            "",
+            "# Browser Preview",
+            "## Setup",
+            "Start isolated browser preview.",
+            "## Long Background Story",
+            ...Array.from({ length: 80 }, (_, i) => `Background prose line ${i + 1} with 日本語.`),
+            "## Verification",
+            "Inspect console errors and network responses.",
+            "",
+          ].join("\n");
+          yield* fs.writeFileString(path.join(skillDir, "SKILL.md"), skillContent);
+
+          const loader = createDelegatedRootContextLoader();
+          const selection = yield* loadPreinjectedRootContextWithSelection(loader, {
+            root,
+            task: "Run browser-preview verification",
+          });
+          expect(selection.contextPreinjectionStatus).toBe("partial");
+          expect(selection.text).toBeDefined();
+          expect(selection.text).toContain(
+            "#### Skill Excerpt: browser-preview (.agents/skills/browser-preview/SKILL.md)",
+          );
+          expect(selection.text).toContain("## Setup\nStart isolated browser preview.");
+          expect(selection.text).toContain(
+            "## Verification\nInspect console errors and network responses.",
+          );
+          // Lines 1-4 frontmatter, 5 blank, 6 H1, 7-8 Setup, 9-89 Long Background Story.
+          expect(selection.text).toContain("#### Omitted SKILL.md sections");
+          expect(selection.text).toContain("- ## Long Background Story (L9-89)");
+          expect(selection.text).not.toContain("Background prose line 1");
+          expect(selection.text).not.toContain("\uFFFD");
+          expect(hasUnpairedSurrogate(selection.text!)).toBe(false);
+
+          const indexLine = selection
+            .text!.split("\n")
+            .find((line) =>
+              line.startsWith("- browser-preview (.agents/skills/browser-preview/SKILL.md): "),
+            );
+          expect(indexLine).toBeDefined();
+          const renderedDesc = indexLine!.slice(
+            "- browser-preview (.agents/skills/browser-preview/SKILL.md): ".length,
+          );
+          expect(utf8ByteLength(renderedDesc)).toBeLessThanOrEqual(
+            DELEGATED_ROOT_SKILL_DESCRIPTION_MAX_BYTES,
+          );
+          expect(renderedDesc.endsWith("...")).toBe(true);
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "distinguishes complete, partial, missing, and failed status, enforces inlineMaxBytes, and records safe span attributes",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const canarySecret = "SECRET_CANARY_TOKEN_98765";
+          const root = yield* fs.makeTempDirectoryScoped({
+            prefix: `ec-root-ctx-status-${canarySecret}-`,
+          });
+          yield* fs.writeFileString(
+            path.join(root, "AGENTS.md"),
+            `# Guide\n## Commands\nRun tests (${canarySecret}).\n`,
+          );
+
+          const spans: Array<Tracer.NativeSpan> = [];
+          const tracer = Tracer.make({
+            span: (options) => {
+              const span = new Tracer.NativeSpan(options);
+              spans.push(span);
+              return span;
+            },
+          });
+
+          const loader = createDelegatedRootContextLoader();
+          const complete = yield* loadPreinjectedRootContextWithSelection(loader, {
+            root,
+            task: `Check commands ${canarySecret}`,
+          }).pipe(Effect.provideService(Tracer.Tracer, tracer));
+          expect(complete.contextPreinjectionStatus).toBe("complete");
+          expect(complete.inlineMaxBytes).toBe(DELEGATED_ROOT_CONTEXT_MAX_BYTES);
+          expect(complete.bytes).toBe(utf8ByteLength(complete.text!));
+          expect(complete.caps?.inlineMaxBytes).toBe(DELEGATED_ROOT_CONTEXT_MAX_BYTES);
+
+          const loadSpan = spans.find(
+            (span) => span.name === "DelegatedRootContext.loadPreinjectedRootContextWithSelection",
+          );
+          expect(loadSpan).toBeDefined();
+          expect(loadSpan?.attributes.get("contextPreinjectionStatus")).toBe("complete");
+          expect(loadSpan?.attributes.get("contextPreinjectionBytes")).toBe(complete.bytes);
+          expect(loadSpan?.attributes.get("contextPreinjectionInlineMaxBytes")).toBe(
+            DELEGATED_ROOT_CONTEXT_MAX_BYTES,
+          );
+          for (const span of spans) {
+            for (const value of span.attributes.values()) {
+              expect(String(value)).not.toContain(canarySecret);
+              expect(String(value)).not.toContain(root);
+            }
+          }
+
+          // Missing root returns missing status without error.
+          const emptyRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-root-ctx-empty-" });
+          const missing = yield* loadPreinjectedRootContextWithSelection(loader, {
+            root: emptyRoot,
+            task: "Check workspace",
+          }).pipe(Effect.provideService(Tracer.Tracer, tracer));
+          expect(missing.text).toBeUndefined();
+          expect(missing.contextPreinjectionStatus).toBe("missing");
+          expect(missing.bytes).toBe(0);
+
+          const undefinedRoot = yield* loadPreinjectedRootContextWithSelection(loader, {
+            root: undefined,
+            task: "Check workspace",
+          });
+          expect(undefinedRoot.text).toBeUndefined();
+          expect(undefinedRoot.contextPreinjectionStatus).toBe("missing");
+
+          // Non-NotFound read error reports failed status and does not poison cache.
+          let failReads = true;
+          const failingFs = {
+            ...fs,
+            readFileString: (filePath: string) =>
+              failReads && filePath.endsWith("AGENTS.md")
+                ? Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "PermissionDenied",
+                      module: "FileSystem",
+                      method: "readFileString",
+                      pathOrDescriptor: filePath,
+                      description: "Permission denied",
+                    }),
+                  )
+                : fs.readFileString(filePath),
+          } as FileSystem.FileSystem;
+          const freshLoader = createDelegatedRootContextLoader();
+          const failed = yield* loadPreinjectedRootContextWithSelection(freshLoader, {
+            root,
+            task: "Check commands",
+          }).pipe(Effect.provideService(FileSystem.FileSystem, failingFs));
+          expect(failed.text).toBeUndefined();
+          expect(failed.contextPreinjectionStatus).toBe("failed");
+          expect(failed.bytes).toBe(0);
+
+          failReads = false;
+          const recovered = yield* loadPreinjectedRootContextWithSelection(freshLoader, {
+            root,
+            task: "Check commands",
+          }).pipe(Effect.provideService(FileSystem.FileSystem, failingFs));
+          expect(recovered.contextPreinjectionStatus).toBe("complete");
+          expect(recovered.text).toContain("Run tests");
+
+          // Explicit inlineMaxBytes caps combined workspace + team state and keeps valid XML.
+          const teamStateDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-root-ctx-team-" });
+          const teamConfigLayer = Layer.succeed(ServerConfig.ServerConfig, {
+            stateDir: teamStateDir,
+          } as ServerConfig.ServerConfig["Service"]);
+          const teamScope = yield* teamScratchpadScope(ThreadId.make("inline-cap-team")).pipe(
+            Effect.provide(teamConfigLayer),
+          );
+          yield* mutateTeamChecklist(teamScope, {
+            action: "add_item",
+            text: "Harden context preinjection limits with multibyte 🚀 payload",
+            owner: "coder",
+            files: ["apps/server/src/mcp/delegatedRootContext.ts"],
+            acceptanceCriteria: "Respect inlineMaxBytes cleanly. ".repeat(30),
+          }).pipe(Effect.provide(teamConfigLayer));
+          yield* mutateTeamScratchpad(teamScope, {
+            action: "append",
+            note: "Scratchpad evidence ".repeat(80),
+            kind: "note",
+          }).pipe(Effect.provide(teamConfigLayer));
+
+          const teamSpans: Array<Tracer.NativeSpan> = [];
+          const teamTracer = Tracer.make({
+            span: (options) => {
+              const span = new Tracer.NativeSpan(options);
+              teamSpans.push(span);
+              return span;
+            },
+          });
+
+          const unbounded = yield* loadPreinjectedRootContextWithSelection(loader, {
+            root,
+            teamScope,
+            role: "coder",
+            task: "Harden context preinjection limits",
+          }).pipe(Effect.provide(teamConfigLayer));
+          const tightInlineCap = 700;
+          const bounded = yield* loadPreinjectedRootContextWithSelection(loader, {
+            root,
+            teamScope,
+            role: "coder",
+            task: `Harden context ${"🚀".repeat(200)}`,
+            inlineMaxBytes: tightInlineCap,
+          }).pipe(
+            Effect.provide(teamConfigLayer),
+            Effect.provideService(Tracer.Tracer, teamTracer),
+          );
+          expect(bounded.contextPreinjectionStatus).toBe("partial");
+          expect(bounded.inlineMaxBytes).toBe(tightInlineCap);
+          expect(bounded.text).toBeDefined();
+          expect(utf8ByteLength(bounded.text!)).toBeLessThanOrEqual(tightInlineCap);
+          expect(utf8ByteLength(bounded.text!)).toBeLessThan(utf8ByteLength(unbounded.text!));
+          expect(bounded.text).not.toContain("\uFFFD");
+          expect(hasUnpairedSurrogate(bounded.text!)).toBe(false);
+          if (bounded.text!.includes("<preinjected_workspace_context")) {
+            expect(bounded.text).toContain("</preinjected_workspace_context>");
+          }
+          if (bounded.text!.includes("<preinjected_team_state>")) {
+            expect(bounded.text).toContain("</preinjected_team_state>");
+          }
+          const teamSpan = teamSpans.find(
+            (span) => span.name === "DelegatedRootContext.loadPreinjectedRootContextWithSelection",
+          );
+          expect(teamSpan?.attributes.get("contextPreinjectionStatus")).toBe("partial");
+          expect(teamSpan?.attributes.get("contextPreinjectionInlineMaxBytes")).toBe(
+            tightInlineCap,
+          );
+
+          // Tiny inlineMaxBytes that cannot fit valid XML wrappers returns undefined + partial.
+          const tinyTeam = yield* loadPreinjectedRootContextWithSelection(loader, {
+            root,
+            teamScope,
+            role: "coder",
+            task: "Harden context",
+            inlineMaxBytes: 24,
+          }).pipe(Effect.provide(teamConfigLayer));
+          expect(tinyTeam.text).toBeUndefined();
+          expect(tinyTeam.contextPreinjectionStatus).toBe("partial");
+          expect(tinyTeam.bytes).toBe(0);
+
+          // loadPreinjectedRootContext annotates its own span with status while preserving string return.
+          const textSpans: Array<Tracer.NativeSpan> = [];
+          const textTracer = Tracer.make({
+            span: (options) => {
+              const span = new Tracer.NativeSpan(options);
+              textSpans.push(span);
+              return span;
+            },
+          });
+          const textOnly = yield* loadPreinjectedRootContext(loader, {
+            root,
+            task: "Check commands",
+          }).pipe(Effect.provideService(Tracer.Tracer, textTracer));
+          expect(textOnly).toContain("Run tests");
+          const wrapperSpan = textSpans.find(
+            (span) => span.name === "DelegatedRootContext.loadPreinjectedRootContext",
+          );
+          expect(wrapperSpan?.attributes.get("contextPreinjectionStatus")).toBe("complete");
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "propagates fiber interruption instead of swallowing it as missing or failed context",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-root-ctx-interrupt-" });
+          yield* fs.writeFileString(path.join(root, "AGENTS.md"), "# Guide\n## Commands\nRun.\n");
+
+          const entered = yield* Deferred.make<void>();
+          const blockingFs = {
+            ...fs,
+            readFileString: (filePath: string) =>
+              filePath.endsWith("AGENTS.md")
+                ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never))
+                : fs.readFileString(filePath),
+          } as FileSystem.FileSystem;
+
+          const loader = createDelegatedRootContextLoader();
+          const fiber = yield* Effect.forkChild(
+            loadPreinjectedRootContextWithSelection(loader, {
+              root,
+              task: "Check commands",
+            }).pipe(Effect.provideService(FileSystem.FileSystem, blockingFs)),
+          );
+          yield* Deferred.await(entered);
+          yield* Fiber.interrupt(fiber);
+          const exit = yield* Fiber.await(fiber);
+          expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+
+          // Mixed fail + interrupt causes must also propagate instead of being swallowed.
+          const mixedCauseFs = {
+            ...fs,
+            readFileString: (filePath: string) =>
+              filePath.endsWith("AGENTS.md")
+                ? Effect.failCause(
+                    Cause.combine(
+                      Cause.fail(
+                        PlatformError.systemError({
+                          _tag: "PermissionDenied",
+                          module: "FileSystem",
+                          method: "readFileString",
+                          pathOrDescriptor: filePath,
+                          description: "Permission denied",
+                        }),
+                      ),
+                      Cause.interrupt(),
+                    ),
+                  )
+                : fs.readFileString(filePath),
+          } as FileSystem.FileSystem;
+
+          const mixedExit = yield* Effect.exit(
+            loadPreinjectedRootContextWithSelection(createDelegatedRootContextLoader(), {
+              root,
+              task: "Check commands",
+            }).pipe(Effect.provideService(FileSystem.FileSystem, mixedCauseFs)),
+          );
+          expect(Exit.isFailure(mixedExit) && Cause.hasInterrupts(mixedExit.cause)).toBe(true);
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );

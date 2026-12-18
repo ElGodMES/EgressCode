@@ -126,6 +126,7 @@ import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as ThreadManagementService from "./orchestration-v2/ThreadManagementService.ts";
+import * as OrchestratorCoreService from "./mcp/OrchestratorCoreService.ts";
 import * as OrchestratorMcpService from "./mcp/OrchestratorMcpService.ts";
 import * as CommandOutputHub from "./orchestration-v2/CommandOutputHub.ts";
 import * as McpAppRequests from "./mcpApps/McpAppRequests.ts";
@@ -1461,6 +1462,9 @@ export const layerWsRpc = (
       const currentSessionId = currentSession.sessionId;
       const sql = yield* SqlClient.SqlClient;
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+      const orchestratorCore = yield* Effect.serviceOption(
+        OrchestratorCoreService.OrchestratorCoreService,
+      );
       const orchestratorMcp = yield* OrchestratorMcpService.OrchestratorMcpService;
       const intakeContext = yield* Effect.context<
         | ThreadManagementService.ThreadManagementService
@@ -2243,7 +2247,10 @@ export const layerWsRpc = (
             ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.decideChecklistCapExtension]: (input) =>
-          orchestratorMcp.decideChecklistCapExtension(input).pipe(
+          (Option.isSome(orchestratorCore)
+            ? orchestratorCore.value.tasks.decideChecklistCapExtension(input)
+            : orchestratorMcp.decideChecklistCapExtension(input)
+          ).pipe(
             Effect.mapError(
               (cause) =>
                 new OrchestrationV2DecideChecklistCapExtensionError({
@@ -3889,6 +3896,9 @@ export const layer = Layer.unwrap(
     const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
     const simMemory = yield* SimMemoryService.SimMemoryService;
     const sql = yield* SqlClient.SqlClient;
+    const orchestratorCore = yield* Effect.serviceOption(
+      OrchestratorCoreService.OrchestratorCoreService,
+    );
     const orchestratorMcp = yield* OrchestratorMcpService.OrchestratorMcpService;
     const projections = yield* ProjectionStoreV2;
     const surfaces = yield* SurfaceView.SurfaceViewService;
@@ -3979,7 +3989,18 @@ export const layer = Layer.unwrap(
                 Layer.provide(AcpRegistrySessions.layer),
                 Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
                 Layer.provide(
-                  Layer.succeed(OrchestratorMcpService.OrchestratorMcpService, orchestratorMcp),
+                  Option.isSome(orchestratorCore)
+                    ? Layer.merge(
+                        Layer.succeed(
+                          OrchestratorCoreService.OrchestratorCoreService,
+                          orchestratorCore.value,
+                        ),
+                        Layer.succeed(
+                          OrchestratorMcpService.OrchestratorMcpService,
+                          orchestratorMcp,
+                        ),
+                      )
+                    : Layer.succeed(OrchestratorMcpService.OrchestratorMcpService, orchestratorMcp),
                 ),
                 Layer.provide(
                   Layer.merge(

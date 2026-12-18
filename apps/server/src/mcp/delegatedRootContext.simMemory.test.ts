@@ -368,6 +368,7 @@ effectIt.live(
           teamScope,
         });
         expect(wrapped.text).toContain("<preinjected_team_state");
+        expect(wrapped.contextPreinjectionStatus).toBe("partial");
         expect(
           wrapped.selectedSimMemorySpans?.map(({ startOffset, endOffset }) =>
             wrapped.text?.slice(startOffset, endOffset),
@@ -377,6 +378,23 @@ effectIt.live(
             full.slice(startOffset, endOffset),
           ),
         );
+
+        const tightWrappedCap = utf8ByteLength(full.slice(0, first!.endOffset + 80)) + 200;
+        const tightWrapped = yield* loadPreinjectedRootContextWithSelection(loader, {
+          ...request,
+          teamScope,
+          inlineMaxBytes: tightWrappedCap,
+        });
+        expect(tightWrapped.contextPreinjectionStatus).toBe("partial");
+        expect(tightWrapped.inlineMaxBytes).toBe(tightWrappedCap);
+        expect(tightWrapped.text).toBeDefined();
+        expect(utf8ByteLength(tightWrapped.text!)).toBeLessThanOrEqual(tightWrappedCap);
+        expect(tightWrapped.selectedSimMemory.length).toBeLessThanOrEqual(
+          selected.selectedSimMemory.length,
+        );
+        for (const span of tightWrapped.selectedSimMemorySpans ?? []) {
+          expect(tightWrapped.text?.slice(span.startOffset, span.endOffset)).toContain("websocket");
+        }
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(NodeServices.layer)),
 );
