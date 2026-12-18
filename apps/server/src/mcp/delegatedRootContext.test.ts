@@ -14,6 +14,7 @@ import * as PlatformError from "effect/PlatformError";
 import {
   boundRunWorkspaceRoot,
   buildOrchestratorToolSignaturesSection,
+  buildRoleToolSignaturesSection,
   consumePersistedPendingPreinjectedLessonSeed,
   createDelegatedRootContextLoader,
   DELEGATED_ROOT_AGENTS_MAX_BYTES,
@@ -1378,17 +1379,7 @@ describe("delegatedRootContext", () => {
           );
           const expectedSignatures = buildOrchestratorToolSignaturesSection();
           expect(orchestrator).toContain(expectedSignatures);
-          expect(orchestrator).toContain("### Native -> eccode Tool Map");
-          for (const snippet of [
-            "`eccode.delegate_task` (`title`)",
-            "`eccode.task_status`",
-            "`eccode.task_cancel`",
-            '`eccode.ec_scratchpad` (`action: "append"`)',
-            "`eccode.ec_checklist`",
-            'Find `eccode.ec_build_hint` via tool_search. Check with action:"check", absolute path, relative files.',
-          ]) {
-            expect(orchestrator).toContain(snippet);
-          }
+          expect(orchestrator).not.toContain("### Native -> eccode Tool Map");
           expect(orchestrator).not.toContain("`eccode.ec_diff` (paths)");
           for (const toolName of ORCHESTRATOR_PREINJECTED_TOOL_NAMES) {
             expect(orchestrator).toContain(`- \`${toolName}(`);
@@ -1405,40 +1396,76 @@ describe("delegatedRootContext", () => {
           expect(ecDiffLine).toContain("baseRef?:string");
           expect(ecDiffLine).not.toContain("baseSha");
 
-          for (const nonOrchestrator of [
+          // Compact role-scoped signatures derived from advertised schemas for all four roles + solo + narrower Inspector.
+          const soloSigs = buildRoleToolSignaturesSection("orchestrator", { solo: true });
+          expect(soloSigs).toContain("### eccode Tool Signatures");
+          expect(soloSigs).toContain("- `ec_ws_read(");
+          expect(soloSigs).toContain("- `ec_ws_replace(");
+          expect(soloSigs).toContain("- `ec_verify(");
+          expect(soloSigs).not.toContain("- `delegate_task(");
+
+          for (const roleCase of [
             {
               task: "Act as the implementation sub-agent for this task.\nUpdate delegatedRootContext.ts",
               role: "coder" as const,
-            },
-            {
-              task: "Act as the implementation sub-agent for this task.\nUpdate delegatedRootContext.ts",
-              role: undefined,
+              mustContain: ["- `ec_ws_read(", "- `ec_ws_replace(", "- `ec_diff(", "- `ec_verify("],
+              mustOmit: ["- `delegate_task(", "### Native -> eccode Tool Map"],
             },
             {
               task: "[[egresscode:leaf-inspector:v1]]\nInspect delegatedRootContext.ts",
               role: "inspector" as const,
-            },
-            {
-              task: "[[egresscode:leaf-inspector:v1]]\nInspect delegatedRootContext.ts",
-              role: undefined,
+              mustContain: ["- `ec_ws_map(", "- `ec_ws_read(", "- `ec_ws_recent("],
+              mustOmit: [
+                "- `delegate_task(",
+                "- `ec_ws_replace(",
+                "- `ec_diff(",
+                "- `ec_verify(",
+                "- `ec_build_hint(",
+                "### Native -> eccode Tool Map",
+              ],
             },
             {
               task: "Act as the review sub-agent for this task.\nReview delegatedRootContext.ts",
               role: "reviewer" as const,
+              mustContain: ["- `ec_ws_read(", "- `ec_diff(", "- `ec_verify(", "- `ec_verify_diff("],
+              mustOmit: [
+                "- `delegate_task(",
+                "- `ec_ws_replace(",
+                "- `ec_scratchpad(",
+                "### Native -> eccode Tool Map",
+              ],
             },
             {
               task: "[[egresscode:planner:v1]]\nPlan delegatedRootContext.ts",
               role: "planner" as const,
+              mustContain: [
+                "- `ec_ws_map(",
+                "- `ec_ws_read(",
+                "- `ec_checklist(",
+                "- `delegate_task(",
+              ],
+              mustOmit: [
+                "- `ec_ws_replace(",
+                "- `ec_verify(",
+                "- `ec_verify_diff(",
+                "### Native -> eccode Tool Map",
+              ],
             },
           ]) {
             const rendered = yield* loader.load({
               root,
-              task: nonOrchestrator.task,
-              role: nonOrchestrator.role,
+              task: roleCase.task,
+              role: roleCase.role,
             });
             expect(rendered).toBeDefined();
-            expect(rendered).not.toContain("### Native -> eccode Tool Map");
-            expect(rendered).not.toContain("### eccode Tool Signatures");
+            expect(utf8ByteLength(rendered!)).toBeLessThanOrEqual(DELEGATED_ROOT_CONTEXT_MAX_BYTES);
+            expect(rendered).toContain("### eccode Tool Signatures");
+            for (const token of roleCase.mustContain) {
+              expect(rendered, `${roleCase.role} missing ${token}`).toContain(token);
+            }
+            for (const token of roleCase.mustOmit) {
+              expect(rendered, `${roleCase.role} unexpected ${token}`).not.toContain(token);
+            }
           }
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
@@ -1500,7 +1527,16 @@ describe("delegatedRootContext", () => {
             task: "Implement feature in an empty worktree.",
             role: "coder",
           });
-          expect(empty).toBeUndefined();
+          expect(empty).toContain("### eccode Tool Signatures");
+          expect(empty).toContain("- `ec_ws_replace(");
+          expect(empty).not.toContain("### AGENTS.md");
+          expect(empty).not.toContain("- `delegate_task(");
+
+          const emptyUnroled = yield* loader.load({
+            root: emptyWorktree,
+            task: "Implement feature in an empty worktree.",
+          });
+          expect(emptyUnroled).toBeUndefined();
         }),
       ).pipe(Effect.provide(configuredRootContextLayer)),
   );
@@ -1614,14 +1650,88 @@ describe("delegatedRootContext", () => {
           expect(overriddenAgents).toContain("# Worktree Specific Rules");
           expect(overriddenAgents).not.toContain("# Base Repo Rules");
 
-          // Both roots empty still yields undefined.
+          // Both roots empty still deliver role signatures for explicit roles when byte budget fits,
+          // and return undefined when no role/solo lane applies or when budget is too small.
           const bothEmpty = yield* loader.load({
             root: emptyWorktree,
             fallbackRoot: emptyBase,
             task: "Implement feature.",
             role: "coder",
           });
-          expect(bothEmpty).toBeUndefined();
+          expect(bothEmpty).toContain("### eccode Tool Signatures");
+          expect(bothEmpty).toContain("- `ec_ws_replace(");
+          expect(bothEmpty).not.toContain("### AGENTS.md");
+
+          const bothEmptyUnroled = yield* loader.load({
+            root: emptyWorktree,
+            fallbackRoot: emptyBase,
+            task: "Implement feature.",
+          });
+          expect(bothEmptyUnroled).toBeUndefined();
+
+          // Production solo shape (solo: true with no role) and all four roles deliver signatures
+          // in doc-free roots and under sub-10 KiB ceilings whenever actual byte cost fits.
+          for (const entry of [
+            {
+              label: "production-solo",
+              input: { root: emptyWorktree, task: "Fix queue.", solo: true, maxBytes: 2_048 },
+              mustContain: ["- `ec_ws_read(", "- `ec_ws_replace(", "- `ec_verify("],
+              mustOmit: ["- `delegate_task("],
+            },
+            {
+              label: "orchestrator-doc-free",
+              input: {
+                root: emptyWorktree,
+                task: "Lead work.",
+                role: "orchestrator",
+                maxBytes: 4_096,
+              },
+              mustContain: ["- `delegate_task(", "- `ec_checklist("],
+              mustOmit: [],
+            },
+            {
+              label: "planner-doc-free",
+              input: { root: emptyWorktree, task: "Plan work.", role: "planner", maxBytes: 4_096 },
+              mustContain: ["- `ec_ws_map(", "- `ec_checklist(", "- `delegate_task("],
+              mustOmit: ["- `ec_ws_replace("],
+            },
+            {
+              label: "coder-doc-free",
+              input: { root: emptyWorktree, task: "Code fix.", role: "coder", maxBytes: 2_048 },
+              mustContain: ["- `ec_ws_read(", "- `ec_ws_replace(", "- `ec_verify("],
+              mustOmit: ["- `delegate_task("],
+            },
+            {
+              label: "reviewer-doc-free",
+              input: {
+                root: emptyWorktree,
+                task: "Review diff.",
+                role: "reviewer",
+                maxBytes: 2_048,
+              },
+              mustContain: ["- `ec_diff(", "- `ec_verify(", "- `ec_verify_diff("],
+              mustOmit: ["- `ec_ws_replace(", "- `delegate_task("],
+            },
+          ]) {
+            const loaded = yield* loader.load(entry.input);
+            expect(loaded, entry.label).toBeDefined();
+            expect(utf8ByteLength(loaded!), entry.label).toBeLessThanOrEqual(entry.input.maxBytes);
+            expect(loaded, entry.label).toContain("### eccode Tool Signatures");
+            for (const token of entry.mustContain) {
+              expect(loaded, `${entry.label} missing ${token}`).toContain(token);
+            }
+            for (const token of entry.mustOmit) {
+              expect(loaded, `${entry.label} unexpected ${token}`).not.toContain(token);
+            }
+          }
+
+          const soloTooTight = yield* loader.load({
+            root: emptyWorktree,
+            task: "Fix queue.",
+            solo: true,
+            maxBytes: 200,
+          });
+          expect(soloTooTight).toBeUndefined();
         }),
       ).pipe(Effect.provide(configuredRootContextLayer)),
   );
@@ -3392,7 +3502,8 @@ describe("delegatedRootContext", () => {
           );
           expect(soloResult.text).not.toContain("Must never leak into solo context.");
           expect(soloResult.text).not.toContain("### Native -> eccode Tool Map");
-          expect(soloResult.text).not.toContain("### eccode Tool Signatures");
+          expect(soloResult.text).toContain("### eccode Tool Signatures");
+          expect(soloResult.text).not.toContain("- `delegate_task(");
           expect(soloResult.preinjectedLessons).toBeDefined();
           expect(soloResult.preinjectedLessons?.role).toBeUndefined();
           expect(readCounts.get(agentsFile) ?? 0).toBe(0);
@@ -3412,7 +3523,11 @@ describe("delegatedRootContext", () => {
             task: neutralTask,
             solo: true,
           }).pipe(Effect.provide(testLayer));
-          expect(neutralSolo.text).toBe(neutralBase.text);
+          const expectedSoloSignatures = buildRoleToolSignaturesSection("solo");
+          expect(neutralSolo.text).toContain(expectedSoloSignatures);
+          expect(neutralSolo.text!.replace(`\n\n${expectedSoloSignatures}`, "")).toBe(
+            neutralBase.text,
+          );
           expect(neutralSolo.preinjectedLessons).toEqual(neutralBase.preinjectedLessons);
 
           // Different task reranks cached skills/lessons without re-reading unchanged docs
@@ -3462,7 +3577,10 @@ describe("delegatedRootContext", () => {
 
           // Tighter maxBytes ceiling is honored; complete top-ranked subset keeps truncated metadata,
           // while an overly tight cap omits incomplete lesson metadata or returns empty context.
-          const tightCap = 420;
+          const wrapperOverhead = utf8ByteLength(
+            `<preinjected_workspace_context root="${root}">\n\n</preinjected_workspace_context>`,
+          );
+          const tightCap = Math.max(420, wrapperOverhead + 315);
           const tightSolo = yield* loadPreinjectedRootContextWithSelection(loader, {
             root,
             lessonRootBinding: binding,
@@ -3475,7 +3593,7 @@ describe("delegatedRootContext", () => {
           expect(tightSolo.preinjectedLessons?.truncated).toBe(true);
           expect(tightSolo.text).toContain(tightSolo.preinjectedLessons!.block);
 
-          const veryTightCap = 230;
+          const veryTightCap = Math.max(230, wrapperOverhead + 125);
           const veryTightSolo = yield* loadPreinjectedRootContextWithSelection(loader, {
             root,
             lessonRootBinding: binding,

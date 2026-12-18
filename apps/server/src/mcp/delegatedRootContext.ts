@@ -70,6 +70,7 @@ import {
 } from "./projectLessonStorage.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { readProjectLessonsSnapshot } from "./projectLessonOverlay.ts";
+import { BuildHintToolkit } from "./toolkits/buildHint/tools.ts";
 import { ReviewToolkit } from "./toolkits/review/tools.ts";
 import { ScratchpadToolkit } from "./toolkits/scratchpad/tools.ts";
 import { WorkspaceToolkit } from "./toolkits/workspace/tools.ts";
@@ -2262,39 +2263,110 @@ const DELEGATE_TASK_SIGNATURE_TOOL = Tool.make("delegate_task", {
   parameters: OrchestratorMcpDelegateTaskInput,
 });
 
-const ORCHESTRATOR_SIGNATURE_TOOLS: Readonly<
-  Record<(typeof ORCHESTRATOR_PREINJECTED_TOOL_NAMES)[number], Tool.Any>
-> = {
+const SIGNATURE_TOOLS: Readonly<Record<string, Tool.Any>> = {
   delegate_task: DELEGATE_TASK_SIGNATURE_TOOL,
+  ec_build_hint: BuildHintToolkit.tools.ec_build_hint,
   ec_checklist: ScratchpadToolkit.tools.ec_checklist,
   ec_scratchpad: ScratchpadToolkit.tools.ec_scratchpad,
+  ec_ws_map: WorkspaceToolkit.tools.ec_ws_map,
+  ec_ws_search: WorkspaceToolkit.tools.ec_ws_search,
+  ec_ws_symbols: WorkspaceToolkit.tools.ec_ws_symbols,
+  ec_ws_read: WorkspaceToolkit.tools.ec_ws_read,
+  ec_ws_replace: WorkspaceToolkit.tools.ec_ws_replace,
+  ec_ws_recent: WorkspaceToolkit.tools.ec_ws_recent,
   ec_diff: WorkspaceToolkit.tools.ec_diff,
   ec_verify: ReviewToolkit.tools.ec_verify,
+  ec_verify_diff: ReviewToolkit.tools.ec_verify_diff,
 };
 
-let cachedOrchestratorToolSignaturesSection: string | undefined;
+export type RoleToolSignatureLane =
+  | "orchestrator"
+  | "solo"
+  | "planner"
+  | "coder"
+  | "reviewer"
+  | "inspector";
 
-export function buildOrchestratorToolSignaturesSection(): string {
-  if (cachedOrchestratorToolSignaturesSection === undefined) {
-    const lines = ORCHESTRATOR_PREINJECTED_TOOL_NAMES.map(
-      (name) =>
-        `- \`${formatCompactToolSignature(name, advertisedJsonSchema(ORCHESTRATOR_SIGNATURE_TOOLS[name]))}\``,
-    );
-    cachedOrchestratorToolSignaturesSection = [
-      "### eccode Tool Signatures",
-      "Required params omit `?`; optional params end with `?`.",
-      ...lines,
-    ].join("\n");
+const ROLE_PREINJECTED_TOOL_NAMES: Readonly<
+  Record<RoleToolSignatureLane, ReadonlyArray<keyof typeof SIGNATURE_TOOLS>>
+> = {
+  orchestrator: ORCHESTRATOR_PREINJECTED_TOOL_NAMES,
+  solo: ["ec_ws_read", "ec_ws_replace", "ec_diff", "ec_verify", "ec_verify_diff"],
+  planner: ["ec_ws_map", "ec_ws_read", "ec_checklist", "delegate_task"],
+  coder: ["ec_ws_read", "ec_ws_replace", "ec_diff", "ec_verify"],
+  reviewer: ["ec_ws_read", "ec_diff", "ec_verify", "ec_verify_diff"],
+  inspector: ["ec_ws_map", "ec_ws_search", "ec_ws_read", "ec_ws_recent"],
+};
+
+function resolveRoleToolSignatureLane(
+  role?: string,
+  options?: { readonly solo?: boolean | undefined },
+): RoleToolSignatureLane | undefined {
+  const normalized = role?.trim().toLowerCase();
+  if (options?.solo === true) {
+    return normalized === undefined ||
+      normalized.length === 0 ||
+      normalized === "orchestrator" ||
+      normalized === "solo"
+      ? "solo"
+      : undefined;
   }
-  return cachedOrchestratorToolSignaturesSection;
+  switch (normalized) {
+    case "orchestrator":
+      return "orchestrator";
+    case "solo":
+      return "solo";
+    case "planner":
+      return "planner";
+    case "inspector":
+    case "research":
+    case "researcher":
+    case "architect":
+    case "performance-specialist":
+      return "inspector";
+    case "coder":
+    case "implementation":
+    case "implementer":
+    case "debugger":
+    case "integration-specialist":
+      return "coder";
+    case "reviewer":
+    case "review":
+    case "security-reviewer":
+    case "test":
+    case "test-engineer":
+      return "reviewer";
+    default:
+      return undefined;
+  }
 }
 
-const ORCHESTRATOR_TOOL_MAP_SECTION = [
-  "### Native -> eccode Tool Map",
-  "- Delegate/track -> `eccode.delegate_task` (`title`), `eccode.task_status`, `eccode.task_cancel`.",
-  '- Team state -> `eccode.ec_scratchpad` (`action: "append"`), `eccode.ec_checklist`.',
-  '- Find `eccode.ec_build_hint` via tool_search. Check with action:"check", absolute path, relative files.',
-].join("\n");
+const cachedRoleToolSignaturesSections = new Map<RoleToolSignatureLane, string>();
+
+export function buildRoleToolSignaturesSection(
+  role: RoleToolSignatureLane | string,
+  options?: { readonly solo?: boolean | undefined },
+): string {
+  const lane = resolveRoleToolSignatureLane(role, options) ?? "orchestrator";
+  const cached = cachedRoleToolSignaturesSections.get(lane);
+  if (cached !== undefined) return cached;
+  const toolNames = ROLE_PREINJECTED_TOOL_NAMES[lane];
+  const lines = toolNames.map(
+    (name) =>
+      `- \`${formatCompactToolSignature(name, advertisedJsonSchema(SIGNATURE_TOOLS[name]!))}\``,
+  );
+  const rendered = [
+    "### eccode Tool Signatures",
+    "Required params omit `?`; optional params end with `?`.",
+    ...lines,
+  ].join("\n");
+  cachedRoleToolSignaturesSections.set(lane, rendered);
+  return rendered;
+}
+
+export function buildOrchestratorToolSignaturesSection(): string {
+  return buildRoleToolSignaturesSection("orchestrator");
+}
 
 function renderPreinjectedContext(
   root: string,
@@ -2397,12 +2469,40 @@ function renderPreinjectedContext(
         taskPaths,
       }),
   });
-  const toolMapSection =
-    solo !== true && role === "orchestrator" ? ORCHESTRATOR_TOOL_MAP_SECTION : null;
-  const toolSignaturesSection =
-    solo !== true && role === "orchestrator" ? buildOrchestratorToolSignaturesSection() : null;
+  const signatureLane =
+    solo === true
+      ? resolveRoleToolSignatureLane(role, { solo: true })
+      : resolveRoleToolSignatureLane(role ?? roleHint);
+  const candidateSignatures =
+    signatureLane === undefined ? null : buildRoleToolSignaturesSection(signatureLane);
+  const baseTailSections = [skillsSection, lessons.text].filter(
+    (section): section is string => section !== null && section.length > 0,
+  );
+  const baseTailText = baseTailSections.join("\n\n");
+  const baseTailBytes = baseTailText.length > 0 ? utf8ByteLength(baseTailText) : 0;
+  const hasAgents = snapshot.agents !== null && snapshot.agents.text.trim().length > 0;
+  const agentsHeaderBytes = utf8ByteLength("### AGENTS.md\n");
+  const minAgentsSectionBytes = hasAgents
+    ? Math.min(
+        agentsHeaderBytes + utf8ByteLength(snapshot.agents!.text.trim()),
+        agentsHeaderBytes + utf8ByteLength(DELEGATED_ROOT_TRUNCATION_MARKER) + 32,
+      )
+    : 0;
+  let toolSignaturesSection: string | null = null;
+  if (candidateSignatures !== null) {
+    const sigBytes = utf8ByteLength(candidateSignatures);
+    const sigJoiner = baseTailBytes > 0 ? 2 : 0;
+    const neededWithSignatures = baseTailBytes + sigJoiner + sigBytes;
+    const agentsFitsWithoutSignatures =
+      hasAgents &&
+      baseTailBytes + (baseTailBytes > 0 ? 2 : 0) + minAgentsSectionBytes <= innerBudget;
+    const reservedForAgents = agentsFitsWithoutSignatures ? minAgentsSectionBytes + 2 : 0;
+    if (neededWithSignatures + reservedForAgents <= innerBudget) {
+      toolSignaturesSection = candidateSignatures;
+    }
+  }
 
-  const tailSections = [skillsSection, lessons.text, toolMapSection, toolSignaturesSection].filter(
+  const tailSections = [skillsSection, lessons.text, toolSignaturesSection].filter(
     (section): section is string => section !== null && section.length > 0,
   );
   const tailText = tailSections.join("\n\n");

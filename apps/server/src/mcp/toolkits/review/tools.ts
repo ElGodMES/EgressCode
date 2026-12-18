@@ -24,8 +24,7 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
 export const ReviewToolkit = Toolkit.make(
   Tool.make("ec_verify_diff", {
-    description:
-      "Live diff typecheck/lint/test. Candidate: original cwd + checklistItemId, no overrides or fallback. Lead: full commit + profileDigest. Replay: receiptId.",
+    description: "Git diff verify(stop on pass; cwd+id/receipt).",
     parameters: Schema.Struct({
       cwd: Schema.optionalKey(TrimmedNonEmptyString),
       baseRef: Schema.optionalKey(TrimmedNonEmptyString),
@@ -82,7 +81,7 @@ export const ReviewToolkit = Toolkit.make(
     .annotate(Tool.OpenWorld, false)
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
   Tool.make("ec_verify", {
-    description: "Scoped test/typecheck/lint.",
+    description: "Scoped check; vp needs manifest(non-git/no-manifest: auth native test/syntax).",
     parameters: Schema.Struct({
       mode: ScopedVerifyMode,
       cwd: Schema.optionalKey(TrimmedNonEmptyString),

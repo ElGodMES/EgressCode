@@ -274,9 +274,8 @@ describe("reviewer report opening", () => {
     ({ input, options, preinjectedRootContext }) => {
       const prompt = taskPrompt(input, { ...options, preinjectedRootContext });
       expect(prompt.split(REVIEWER_REPORT_OPENING)).toHaveLength(2);
-      expect(prompt.indexOf(REVIEWER_REPORT_OPENING)).toBeLessThan(
-        prompt.indexOf("Native -> eccode tools"),
-      );
+      expect(prompt.indexOf(REVIEWER_REPORT_OPENING)).toBeLessThan(prompt.indexOf(task));
+      expect(prompt).not.toContain("Native -> eccode tools");
       for (const part of ["PASS or FAIL", "Blocker:", "file:line", "Verification:"]) {
         expect(REVIEWER_REPORT_OPENING).toContain(part);
       }
@@ -409,9 +408,10 @@ describe("delegatedTaskModes leaf Inspector", () => {
     const workerNoCtx = taskPrompt({ task: "Update service", role: "implementation" });
     expect(
       workerNoCtx.startsWith(
-        `Act as the implementation sub-agent for this task.\n\n${STANDING_CHILD_PREAMBLE}\n\nNative -> eccode tools`,
+        `Act as the implementation sub-agent for this task.\n\n${STANDING_CHILD_PREAMBLE}\n\nDo not build.`,
       ),
     ).toBe(true);
+    expect(workerNoCtx).not.toContain("Native -> eccode tools");
     expect(workerNoCtx.endsWith("\n\nUpdate service")).toBe(true);
     expect(
       taskPrompt(
@@ -813,10 +813,9 @@ it("injects configured or default operational briefs for implementation, review,
   expect(customInspector).toContain("Custom Inspector Brief: prioritize schema files.");
 });
 
-it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 without altering general or design prompts", () => {
+it("omits duplicate role tool maps from taskPrompt while keeping role guardrails and static contract coverage", () => {
   const sampleContext =
     '<preinjected_workspace_context root="/repo">\n### AGENTS.md\n# Rules\n</preinjected_workspace_context>';
-  const countOccurrences = (text: string, needle: string) => text.split(needle).length - 1;
 
   const staleWorkspaceReadLimits = [
     "<=6 slices/call",
@@ -837,13 +836,13 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
     { preinjectedRootContext: sampleContext },
   );
   expect(inspector.startsWith(LEAF_INSPECTOR_PROMPT_MARKER)).toBe(true);
-  expect(countOccurrences(inspector, "Native -> eccode tools")).toBe(1);
+  expect(inspector).not.toContain("Native -> eccode tools");
   for (const snippet of [
     "soft wrap-up warning at 18 calls / 2,000 lines; hard block past 25 calls / 3,000 lines",
-    "`eccode.ec_ws_map`",
-    "`eccode.ec_ws_symbols`",
-    "`eccode.ec_ws_recent`",
-    '`eccode.ec_scratchpad` (`action: "read"` only)',
+    "ec_ws_map",
+    "ec_ws_symbols",
+    "ec_ws_recent",
+    'ec_scratchpad (action: "read" only)',
   ]) {
     expect(inspector).toContain(snippet);
   }
@@ -856,21 +855,17 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
     { preinjectedRootContext: sampleContext },
   );
   expect(planner.startsWith(PLANNER_PROMPT_MARKER)).toBe(true);
-  expect(countOccurrences(planner, "Native -> eccode tools")).toBe(1);
-  for (const snippet of [
-    "Inspect directly with ec_ws_search",
-    "`ec_checklist`",
-    '`ec_scratchpad` (`action: "append"`)',
-    "`ec_build_hint`",
-  ]) {
+  expect(planner).not.toContain("Native -> eccode tools");
+  for (const snippet of ["Inspect directly with ec_ws_search", "ec_checklist", "ec_scratchpad"]) {
     expect(planner).toContain(snippet);
   }
   expectNoStaleWorkspaceReadLimits(planner);
   expect(planner).toContain("ec_ws_symbols");
+  expect(planner).not.toContain("Initial MCP tools:");
   expect(planner).toContain(
-    "Initial MCP tools: ec_ws_map, ec_ws_search, ec_ws_symbols, ec_ws_read,",
+    "PR, issue, CI, preview, theme, and workbench tools are omitted up front; use tool_search when deferred.",
   );
-  expect(planner).not.toContain("Initial MCP tools: ec_ws_*");
+  expect(planner).toContain("Never call run_command or mcp_filesystem_*");
   expect(planner).not.toContain("ec_ws_replace");
   expect(planner).not.toContain("ec_ws_recent");
   expect(planner).toContain("Stay read-only.");
@@ -882,14 +877,7 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
     );
     expect(prompt.startsWith(`Act as the ${role} sub-agent for this task.`)).toBe(true);
     expect(delegatedRoleFromPrompt(prompt)).toBe(role);
-    expect(countOccurrences(prompt, "Native -> eccode tools")).toBe(1);
-    for (const snippet of [
-      '`ec_scratchpad` (`action: "append"`)',
-      "`ec_checklist`",
-      "Do not build. Find `ec_build_hint` via tool_search. Check with absolute path + relative files.",
-    ]) {
-      expect(prompt).toContain(snippet);
-    }
+    expect(prompt).not.toContain("Native -> eccode tools");
     expectNoStaleWorkspaceReadLimits(prompt);
   }
 
@@ -900,10 +888,8 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
     );
     expect(prompt.startsWith(`Act as the ${role} sub-agent for this task.`)).toBe(true);
     expect(delegatedRoleFromPrompt(prompt)).toBe(role);
-    expect(countOccurrences(prompt, "Native -> eccode tools")).toBe(1);
-    for (const snippet of ['`ec_checklist` ("read" only)', "zero chat/scratchpad context"]) {
-      expect(prompt).toContain(snippet);
-    }
+    expect(prompt).not.toContain("Native -> eccode tools");
+    expect(prompt).toContain("zero chat/scratchpad context");
     expectNoStaleWorkspaceReadLimits(prompt);
     expect(prompt).not.toContain("ec_scratchpad");
     expect(prompt).not.toContain("`ec_ws_replace`");
@@ -1053,10 +1039,8 @@ it("aligns built-in workspace read limits across all roles and preserves custom 
         expect(contract).toContain(`max_lines<=${MAX_READ_LINES}`);
         expect(contract).toContain(String(DEFAULT_READ_LINES));
         expect(contract).toContain(String(MAX_BATCH_READ_LINES));
-        expect(prompt).toContain("Native -> eccode tools");
-      } else {
-        expect(prompt).not.toContain("Native -> eccode tools");
       }
+      expect(prompt).not.toContain("Native -> eccode tools");
     }
   }
 
@@ -1128,10 +1112,11 @@ it("preserves leading role-header inference safety across updated Planner, Coder
   expect(isPlannerPrompt(plannerPrompt)).toBe(true);
   expect(delegatedRoleFromPrompt(plannerPrompt)).toBe("planner");
   expect(plannerPrompt).toContain("ec_ws_symbols");
+  expect(plannerPrompt).not.toContain("Initial MCP tools:");
   expect(plannerPrompt).toContain(
-    "Initial MCP tools: ec_ws_map, ec_ws_search, ec_ws_symbols, ec_ws_read,",
+    "PR, issue, CI, preview, theme, and workbench tools are omitted up front; use tool_search when deferred.",
   );
-  expect(plannerPrompt).not.toContain("Initial MCP tools: ec_ws_*");
+  expect(plannerPrompt).toContain("Never call run_command or mcp_filesystem_*");
   expect(plannerPrompt).toContain("Remain read-only on source and test files.");
 
   const reviewerPrompt = taskPrompt(
@@ -1146,7 +1131,7 @@ it("preserves leading role-header inference safety across updated Planner, Coder
   expect(EC_AGENT_TOOL_CONTRACTS.reviewer).toContain("`ec_diff`");
   expect(EC_AGENT_TOOL_CONTRACTS.reviewer).toContain("`ec_verify`");
   expect(EC_AGENT_TOOL_CONTRACTS.reviewer).toContain("`ec_verify_diff`");
-  expect(reviewerPrompt).toContain('`ec_checklist` ("read" only)');
+  expect(EC_AGENT_TOOL_CONTRACTS.reviewer).toContain("`ec_checklist` (`read`)");
   expect(reviewerPrompt).not.toContain('`ec_scratchpad` ("read" only)');
 
   for (const role of ["inspector", "planner", "review"] as const) {
@@ -1754,8 +1739,10 @@ describe("specialist agent roles and read-only guardrails", () => {
   it("advertises inspection tools instead of edit tools for the Performance Inspector", () => {
     const prompt = taskPrompt({ task: "Performance Inspector: Profile the queue." });
     expect(prompt).toContain("Read-only specialist");
-    expect(prompt).toContain("`eccode.ec_ws_map`");
-    expect(prompt).toContain("`eccode.ec_ws_symbols`");
+    expect(prompt).not.toContain("Native -> eccode tools");
+    const contract = ecAgentToolContractSection("performance-specialist");
+    expect(contract).toContain("`ec_ws_map`");
+    expect(contract).toContain("`ec_ws_symbols`");
     expect(prompt).not.toContain("- `ec_ws_replace`:");
     expect(prompt).not.toContain('action: "append"');
     expect(prompt).not.toContain("call ec_lesson_add");

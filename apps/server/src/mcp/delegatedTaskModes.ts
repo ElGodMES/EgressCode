@@ -449,28 +449,7 @@ const INSPECTOR_PREINJECTED_STANDING_PREAMBLE = `${BRANCH_WORKTREE_ISOLATION_INS
 
 const LEAF_INSPECTOR_TOOL_GUARDRAIL = `You are a leaf Inspector delegate (read-only); your MCP tool list is trimmed to your core read surface: ec_ws_map, ec_ws_search, ec_ws_symbols, ec_ws_read, ec_ws_recent, ec_lesson_read, ec_lesson_search, ec_scratchpad (action: "read" only), and ec_checklist (action: "read" only). Never call run_command or mcp_filesystem_* (permission denials abort ACP turns; use ec_ws_*). PR, issue, CI, preview, theme, and workbench MCP tools are omitted. Never call delegate_task, thread/task control, or write tools. Server read cap: soft wrap-up warning at 18 calls / 2,000 lines; hard block past 25 calls / 3,000 lines. Do not delegate further.`;
 
-const PLANNER_TOOL_SURFACE_GUARDRAIL = `Initial MCP tools: ec_ws_map, ec_ws_search, ec_ws_symbols, ec_ws_read, ec_lesson_*, ec_scratchpad, ec_checklist, ec_build_hint, delegate_task, task_status. PR, issue, CI, preview, theme, and workbench tools are omitted up front; use tool_search when deferred. Never call run_command or mcp_filesystem_* (permission denials abort ACP turns; use ec_ws_*).`;
-
-// Workspace read/search/verify limits live in the shared static ecAgentContract section.
-const INSPECTOR_TOOL_MAP = [
-  "Native -> eccode tools (`eccode.*`):",
-  "- Tree/symbols/recent -> `eccode.ec_ws_map`, `eccode.ec_ws_symbols`, `eccode.ec_ws_recent`.",
-  '- Shared context -> `eccode.ec_scratchpad` (`action: "read"` only).',
-].join("\n");
-
-const PLANNER_TOOL_MAP = [
-  "Native -> eccode tools:",
-  '- `ec_checklist`, `ec_scratchpad` (`action: "append"`), `ec_build_hint`.',
-].join("\n");
-
-const CODER_TOOL_MAP = [
-  "Native -> eccode tools:",
-  '- `ec_scratchpad` (`action: "append"`), `ec_checklist`.',
-  "- Do not build. Find `ec_build_hint` via tool_search. Check with absolute path + relative files. Report blockers.",
-  "- Use ec_lesson_add only for recurring pitfalls.",
-].join("\n");
-
-const REVIEWER_TOOL_MAP = ["Native -> eccode tools:", '- `ec_checklist` ("read" only).'].join("\n");
+const PLANNER_TOOL_SURFACE_GUARDRAIL = `PR, issue, CI, preview, theme, and workbench tools are omitted up front; use tool_search when deferred. Never call run_command or mcp_filesystem_* (permission denials abort ACP turns; use ec_ws_*).`;
 
 const DELEGATED_CHECKPOINT_GUIDANCE =
   'Checkpoint: only after a source-backed finding or verification changing the next step, call ec_scratchpad(action: "append", kind: "checkpoint", root: <primary root>, files: [<one canonical relative file>], verified: false) with one-line Finding:, Evidence:, and Next:, then put Checkpoint: <entryId> alone on line 1 of final handoff. Do not checkpoint routine reads, guesses, or repeated observations.';
@@ -933,28 +912,6 @@ function formatConfiguredRoleBrief(
   return !brief || task.includes(brief) ? "" : `\n\n<role_brief>\n${brief}\n</role_brief>`;
 }
 
-function roleToolMap(role: string | undefined): string | undefined {
-  switch (role?.toLowerCase()) {
-    case "coder":
-    case "implementation":
-    case "implementer":
-    case "debugger":
-    case "test-engineer":
-    case "integration-specialist":
-      return CODER_TOOL_MAP;
-    case "reviewer":
-    case "review":
-    case "security-reviewer":
-      return REVIEWER_TOOL_MAP;
-    case "architect":
-    case "researcher":
-    case "performance-specialist":
-      return INSPECTOR_TOOL_MAP;
-    default:
-      return undefined;
-  }
-}
-
 export function leafInspectorTaskPrompt(
   task: string,
   options?: DelegatedTaskPromptOptions,
@@ -973,8 +930,6 @@ ${LEAF_INSPECTOR_TOOL_GUARDRAIL}
 
 ${preamble}${formatConfiguredRoleBrief(task, options)}
 
-${INSPECTOR_TOOL_MAP}
-
 ${LEAF_INSPECTOR_HANDOFF}${contextBlock}
 
 ${task}`;
@@ -987,8 +942,8 @@ function plannerTaskPrompt(task: string, options?: DelegatedTaskPromptOptions): 
   const preinjected = hasActualPreinjectedWorkspaceContext(task, options);
   const configuredBrief = formatConfiguredRoleBrief(task, options);
   const body = preinjected
-    ? `${PLANNER_TOOL_MAP}\n\n${DELEGATED_CHECKPOINT_GUIDANCE}\n\n${preinjectedPromptHead(options)}${task}\n\n${READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE}${configuredBrief}`
-    : `${READ_ONLY_STANDING_CHILD_PREAMBLE}${configuredBrief}\n\n${PLANNER_TOOL_MAP}\n\n${DELEGATED_CHECKPOINT_GUIDANCE}${formatDelegatedPromptContext(options)}\n\n${task}`;
+    ? `${DELEGATED_CHECKPOINT_GUIDANCE}\n\n${preinjectedPromptHead(options)}${task}\n\n${READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE}${configuredBrief}`
+    : `${READ_ONLY_STANDING_CHILD_PREAMBLE}${configuredBrief}\n\n${DELEGATED_CHECKPOINT_GUIDANCE}${formatDelegatedPromptContext(options)}\n\n${task}`;
   return `${PLANNER_PROMPT_MARKER}
 
 Act as the planner sub-agent for this task.
@@ -1114,8 +1069,6 @@ export function localTaskLaunch(
   const readOnlyGuardrailSection = isReadOnlySpecialist
     ? `${READ_ONLY_SPECIALIST_TOOL_GUARDRAIL}\n\n`
     : "";
-  const toolMap = roleToolMap(effectiveSpecialist ?? roleLabel);
-  const toolMapSection = toolMap === undefined ? "" : `\n\n${toolMap}`;
   const isReadOnlyRolePrompt =
     isReadOnlySpecialist || usesReadOnlyStandingPreamble(promptRole, headerPrompt, headerTitle);
   const normalizedAssignedRole: string = assignedRole;
@@ -1124,7 +1077,20 @@ export function localTaskLaunch(
     (normalizedAssignedRole === "implementation" ||
       normalizedAssignedRole === "coder" ||
       normalizedAssignedRole === "implementer");
-  const checkpointSection = isCoderCheckpointRole ? `\n\n${DELEGATED_CHECKPOINT_GUIDANCE}` : "";
+  const isReviewerChecklistRole =
+    normalizedAssignedRole === "review" ||
+    normalizedAssignedRole === "reviewer" ||
+    normalizedAssignedRole === "security-reviewer";
+  const rolePolicySection = isCoderCheckpointRole
+    ? "Do not build. Find `ec_build_hint` via tool_search (abs path + relative files). Use `ec_lesson_add` only for recurring pitfalls."
+    : isReviewerChecklistRole
+      ? '- `ec_checklist` ("read" only).'
+      : "";
+  const checkpointSection = isCoderCheckpointRole
+    ? `\n\n${rolePolicySection}\n\n${DELEGATED_CHECKPOINT_GUIDANCE}`
+    : rolePolicySection.length > 0
+      ? `\n\n${rolePolicySection}`
+      : "";
   const standingPreamble = isReadOnlyRolePrompt
     ? READ_ONLY_STANDING_CHILD_PREAMBLE
     : STANDING_CHILD_PREAMBLE;
@@ -1134,12 +1100,12 @@ export function localTaskLaunch(
   if (!preinjected) {
     return {
       assignedRole,
-      childMessage: `Act as the ${promptRole} sub-agent for this task.\n\n${roleBriefSection}${candidateGuidanceSection}${reportOpeningSection}${readOnlyGuardrailSection}${standingPreamble}${configuredBrief}${toolMapSection}${checkpointSection}${formatDelegatedPromptContext(options)}\n\n${input.task}`,
+      childMessage: `Act as the ${promptRole} sub-agent for this task.\n\n${roleBriefSection}${candidateGuidanceSection}${reportOpeningSection}${readOnlyGuardrailSection}${standingPreamble}${configuredBrief}${checkpointSection}${formatDelegatedPromptContext(options)}\n\n${input.task}`,
     };
   }
   const head = preinjectedPromptHead(options);
   return {
     assignedRole,
-    childMessage: `Act as the ${promptRole} sub-agent for this task.\n\n${roleBriefSection}${candidateGuidanceSection}${reportOpeningSection}${readOnlyGuardrailSection}${toolMapSection === "" ? "" : `${toolMap}\n\n`}${isCoderCheckpointRole ? `${DELEGATED_CHECKPOINT_GUIDANCE}\n\n` : ""}${head}${input.task}\n\n${preinjectedPreamble}${configuredBrief}`,
+    childMessage: `Act as the ${promptRole} sub-agent for this task.\n\n${roleBriefSection}${candidateGuidanceSection}${reportOpeningSection}${readOnlyGuardrailSection}${rolePolicySection.length > 0 ? `${rolePolicySection}\n\n` : ""}${isCoderCheckpointRole ? `${DELEGATED_CHECKPOINT_GUIDANCE}\n\n` : ""}${head}${input.task}\n\n${preinjectedPreamble}${configuredBrief}`,
   };
 }

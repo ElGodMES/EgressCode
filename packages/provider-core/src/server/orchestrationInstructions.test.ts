@@ -17,6 +17,8 @@ import {
   formatSessionCheckoutLine,
   hasSessionCheckoutTag,
   normalizeSessionCheckoutBranch,
+  normalizeSessionCheckoutHead,
+  renderEcAgentContract,
   resolveEcAgentContractRole,
 } from "./orchestrationInstructions.ts";
 
@@ -946,14 +948,29 @@ describe("EC orchestration instructions", () => {
     assert.notInclude(EC_AGENT_TOOL_CONTRACTS.reviewer, "ec_scratchpad");
     assert.notInclude(EC_AGENT_TOOL_CONTRACTS.reviewer, "delegate_task");
 
-    // Delivered automatically for solo modes and all delegated roles.
-    for (const mode of ["native", "augmented", "hybrid", "team"] as const) {
+    // Delivered automatically for solo modes and all delegated roles, respecting role and mode capabilities.
+    for (const mode of ["native", "augmented", "hybrid"] as const) {
       const joined = ecCodeOrchestrationSections(true, undefined, {
         resolvedExecutionMode: mode,
         activatedCapabilities: ["checklist"],
       }).join("\n\n");
-      assert.include(joined, EC_AGENT_TOOL_CONTRACTS.orchestrator, mode);
+      assert.include(
+        joined,
+        renderEcAgentContract("orchestrator", {
+          resolvedExecutionMode: mode,
+          activatedCapabilities: ["checklist"],
+          allowDelegation: false,
+        }),
+        mode,
+      );
+      assert.notInclude(joined, "`delegate_task`", mode);
     }
+    const teamJoined = ecCodeOrchestrationSections(true, undefined, {
+      resolvedExecutionMode: "team",
+      activatedCapabilities: ["checklist", "scratchpad", "team"],
+    }).join("\n\n");
+    assert.include(teamJoined, EC_AGENT_TOOL_CONTRACTS.orchestrator, "team");
+
     for (const [delegatedRole, expectedRole] of [
       ["planner", "planner"],
       ["coder", "coder"],
@@ -966,43 +983,46 @@ describe("EC orchestration instructions", () => {
       assert.include(joined, EC_AGENT_TOOL_CONTRACTS[expectedRole], delegatedRole);
     }
 
-    // ACP deduplicates the static contract across follow-up turns and hybrid -> team escalation.
-    const hybridState = {
+    // ACP deduplicates the static contract across follow-up turns and same-capability roster updates.
+    const teamState = {
       interactionMode: "default",
       hasEcMcp: true,
       hasDeviceTools: false,
       rosterResolved: true,
-      resolvedExecutionMode: "hybrid",
-      activatedCapabilities: ["checklist"],
-    } as const;
-    const teamState = {
-      ...hybridState,
       resolvedExecutionMode: "team",
       activatedCapabilities: ["checklist", "scratchpad", "team"],
     } as const;
-    const turn1 = ecAcpPromptWithInstructions({ prompt: "Start.", state: hybridState });
+    const teamStateWithRoles = {
+      ...teamState,
+      recommendedRoles: ["implementer"],
+    } as const;
+    const turn1 = ecAcpPromptWithInstructions({ prompt: "Start.", state: teamState });
     assert.include(turn1, "## Egress Code tool contract");
     assert.equal(
       ecAcpPromptWithInstructions({
         prompt: "Continue.",
-        state: hybridState,
-        previousState: hybridState,
+        state: teamState,
+        previousState: teamState,
       }),
       "Continue.",
     );
-    const escalated = ecAcpPromptWithInstructions({
-      prompt: "Escalate.",
-      state: teamState,
-      previousState: hybridState,
+    const updatedTeam = ecAcpPromptWithInstructions({
+      prompt: "Continue with specialist.",
+      state: teamStateWithRoles,
+      previousState: teamState,
     });
-    assert.notInclude(escalated, "## Egress Code tool contract");
+    assert.notInclude(updatedTeam, "## Egress Code tool contract");
   });
 
-  it("formats a separate concise session checkout line with detached and unknown branch fallbacks", () => {
+  it("formats a separate concise session checkout line with detached, unknown, worktree, head, shell, modes, scope, escaping, and byte ceilings", () => {
     assert.equal(normalizeSessionCheckoutBranch("feat/contract"), "feat/contract");
     assert.equal(normalizeSessionCheckoutBranch("HEAD"), "detached");
     assert.equal(normalizeSessionCheckoutBranch(""), "unknown");
     assert.equal(normalizeSessionCheckoutBranch(undefined), "unknown");
+    assert.equal(normalizeSessionCheckoutHead("1a3cc9dc499c"), "1a3cc9dc499c");
+    assert.equal(normalizeSessionCheckoutHead("HEAD"), "unknown");
+    assert.equal(normalizeSessionCheckoutHead(""), "unknown");
+    assert.equal(normalizeSessionCheckoutHead(undefined), "unknown");
 
     const branchLine = formatSessionCheckoutLine({
       cwd: "C:\\repo\\app",
@@ -1011,14 +1031,224 @@ describe("EC orchestration instructions", () => {
     assert.equal(branchLine, '<session_checkout cwd="C:\\repo\\app" branch="feat/contract" />');
     assert.isTrue(hasSessionCheckoutTag(branchLine));
 
+    const richLine = formatSessionCheckoutLine({
+      cwd: 'C:\\repo\\app "1" & <wt>',
+      worktree: "C:\\repo\\wt-1",
+      branch: "feat/contract",
+      head: "1a3cc9dc499c",
+      shell: "powershell 5.1",
+      interactionMode: "default",
+      runtimeMode: "full-access",
+      assignedFiles: ["src/a.ts", "src/b.ts", "src/a.ts"],
+    });
+    assert.include(richLine, 'cwd="C:\\repo\\app &quot;1&quot; &amp; &lt;wt&gt;"');
+    assert.include(richLine, 'worktree="C:\\repo\\wt-1"');
+    assert.include(richLine, 'branch="feat/contract"');
+    assert.include(richLine, 'head="1a3cc9dc499c"');
+    assert.include(richLine, 'shell="powershell 5.1"');
+    assert.include(richLine, 'interaction="default"');
+    assert.include(richLine, 'runtime="full-access"');
+    assert.include(richLine, 'scope="src/a.ts,src/b.ts"');
+    assert.isTrue(hasSessionCheckoutTag(richLine));
+
+    const bounded = formatSessionCheckoutLine({
+      cwd: "/repo/app",
+      worktree: "/repo/wt",
+      branch: "feat/contract",
+      head: "1a3cc9dc499c",
+      shell: "zsh",
+      interactionMode: "default",
+      runtimeMode: "full-access",
+      assignedFiles: Array.from({ length: 20 }, (_, i) => `packages/long/path/file-${i}.ts`),
+      maxBytes: 180,
+    });
+    assert.isAtMost(Buffer.byteLength(bounded, "utf8"), 180);
+    assert.include(bounded, 'cwd="/repo/app"');
+    assert.include(bounded, 'branch="feat/contract"');
+
     assert.equal(
-      formatSessionCheckoutLine({ cwd: "/repo/app", branch: "HEAD" }),
-      '<session_checkout cwd="/repo/app" branch="detached" />',
+      formatSessionCheckoutLine({ cwd: "/repo/app", branch: "HEAD", head: "deadbeef1234" }),
+      '<session_checkout cwd="/repo/app" branch="detached" head="deadbeef1234" />',
     );
     assert.equal(
-      formatSessionCheckoutLine({ cwd: "/repo/app", branch: null }),
-      '<session_checkout cwd="/repo/app" branch="unknown" />',
+      formatSessionCheckoutLine({ cwd: "/repo/app", branch: null, head: null }),
+      '<session_checkout cwd="/repo/app" branch="unknown" head="unknown" />',
     );
     assert.isFalse(hasSessionCheckoutTag("Ordinary prompt mentioning session_checkout"));
+
+    // Oversized first path is omitted whole; shorter subsequent path still fits within byte cap.
+    const hugePath = `packages/${"very-long-segment/".repeat(25)}target.ts`;
+    const omittedFirst = formatSessionCheckoutLine({
+      cwd: "/repo/app",
+      branch: "main",
+      assignedFiles: [hugePath, "src/short.ts"],
+    });
+    assert.notInclude(omittedFirst, hugePath);
+    assert.include(omittedFirst, 'scope="src/short.ts,+1"');
+    assert.isAtMost(Buffer.byteLength(omittedFirst, "utf8"), 768);
+
+    const onlyHugePath = formatSessionCheckoutLine({
+      cwd: "/repo/app",
+      branch: "main",
+      assignedFiles: [hugePath],
+    });
+    assert.notInclude(onlyHugePath, "scope=");
+    assert.isAtMost(Buffer.byteLength(onlyHugePath, "utf8"), 768);
+
+    // Every checkout enforces a hard UTF-8 byte cap even when maxBytes is omitted (e.g. root turns).
+    const longCwd = `/workspace/${"root-dir/".repeat(45)}app`;
+    const longWorktree = `/workspace/${"wt-dir/".repeat(45)}wt`;
+    const rootCapped = formatSessionCheckoutLine({
+      cwd: longCwd,
+      worktree: longWorktree,
+      branch: "feat/long-branch",
+      head: "1a3cc9dc499c",
+      shell: "powershell 5.1",
+      interactionMode: "default",
+      runtimeMode: "full-access",
+      assignedFiles: ["src/a.ts", "src/b.ts"],
+    });
+    assert.isAtMost(Buffer.byteLength(rootCapped, "utf8"), 768);
+    assert.include(rootCapped, `cwd="${longCwd}"`);
+    assert.notInclude(rootCapped, `worktree="${longWorktree}"`);
+
+    const impossibleCwd = formatSessionCheckoutLine({
+      cwd: `/workspace/${"huge/".repeat(200)}app`,
+      branch: "main",
+    });
+    assert.equal(impossibleCwd, "");
+  });
+
+  it("forwards interactionMode=plan across all execution branches and ACP delivery without claiming ec_ws_replace eager", () => {
+    for (const [label, sections] of [
+      [
+        "native-plan",
+        ecCodeOrchestrationSections(false, undefined, {
+          resolvedExecutionMode: "native",
+          interactionMode: "plan",
+        }),
+      ],
+      [
+        "augmented-plan",
+        ecCodeOrchestrationSections(false, undefined, {
+          resolvedExecutionMode: "augmented",
+          activatedCapabilities: ["checklist"],
+          interactionMode: "plan",
+        }),
+      ],
+      [
+        "hybrid-plan",
+        ecCodeOrchestrationSections(false, undefined, {
+          resolvedExecutionMode: "hybrid",
+          activatedCapabilities: ["scratchpad"],
+          interactionMode: "plan",
+        }),
+      ],
+      [
+        "team-plan",
+        ecCodeOrchestrationSections(true, undefined, {
+          resolvedExecutionMode: "team",
+          activatedCapabilities: ["team", "checklist"],
+          interactionMode: "plan",
+        }),
+      ],
+      [
+        "default-plan",
+        ecCodeOrchestrationSections(false, undefined, {
+          interactionMode: "plan",
+        }),
+      ],
+      [
+        "delegated-coder-plan",
+        ecCodeOrchestrationSections(true, "coder", {
+          interactionMode: "plan",
+        }),
+      ],
+    ] as const) {
+      const joined = sections.join("\n\n");
+      assert.include(joined, "read-only (no edits)", label);
+      assert.notInclude(joined, "`ec_ws_replace`", label);
+    }
+
+    const sysPlan = ecOrchestrationSystemPrompt(true, false, false, { interactionMode: "plan" });
+    assert.isDefined(sysPlan);
+    assert.include(sysPlan!, "read-only (no edits)");
+    assert.notInclude(sysPlan!, "`ec_ws_replace`");
+
+    const promptPlan = ecOrchestrationPrompt({
+      prompt: "Plan the refactor.",
+      hasEcMcp: true,
+      hasDeviceTools: false,
+      orchestrationDelivered: false,
+      deviceInstructionsDelivered: false,
+      adaptive: { interactionMode: "plan" },
+    });
+    assert.include(promptPlan, "read-only (no edits)");
+    assert.notInclude(promptPlan, "`ec_ws_replace`");
+
+    const acpPlan = ecAcpPromptWithInstructions({
+      prompt: "Plan the refactor.",
+      state: {
+        interactionMode: "plan",
+        hasEcMcp: true,
+        hasDeviceTools: false,
+        rosterResolved: false,
+        resolvedExecutionMode: "native",
+      },
+    });
+    assert.include(acpPlan, "read-only (no edits)");
+    assert.notInclude(acpPlan, "`ec_ws_replace`");
+  });
+
+  it("renders capability-aware four-role contracts distinguishing eager, tool_search, and restricted while preserving narrower Inspector access", () => {
+    const orchestrator = renderEcAgentContract("orchestrator", {});
+    const soloOrchestrator = renderEcAgentContract("orchestrator", { allowDelegation: false });
+    const planOrchestrator = renderEcAgentContract("orchestrator", { interactionMode: "plan" });
+    const planner = renderEcAgentContract("planner", {});
+    const inspector = renderEcAgentContract("inspector", { isInspector: true });
+    const coder = renderEcAgentContract("coder", {});
+    const reviewer = renderEcAgentContract("reviewer", { isIndependentReviewer: true });
+
+    for (const [label, text] of [
+      ["orchestrator", orchestrator],
+      ["soloOrchestrator", soloOrchestrator],
+      ["planOrchestrator", planOrchestrator],
+      ["planner", planner],
+      ["inspector", inspector],
+      ["coder", coder],
+      ["reviewer", reviewer],
+    ] as const) {
+      assert.include(text, "eager", label);
+      assert.include(text, "tool_search", label);
+      assert.include(text, "restricted", label);
+      assert.match(text, /non-git/i, label);
+      assert.notMatch(text, /<session_checkout/, label);
+      assert.notMatch(text, /cwd=/, label);
+      assert.notMatch(text, /\u2014/, label);
+      assert.isBelow(Buffer.byteLength(text, "utf8"), 1_400, label);
+    }
+
+    assert.include(orchestrator, "`delegate_task`");
+    assert.notInclude(
+      soloOrchestrator,
+      "eager `ec_ws_search`, `ec_ws_read`, `ec_ws_replace`, `ec_diff`, `ec_verify`, `ec_verify_diff`, `ec_scratchpad`, `ec_checklist`, `send_to_user`, `delegate_task`",
+    );
+    assert.include(planOrchestrator, "read-only");
+    assert.include(planner, "`delegate_task`");
+    assert.notInclude(planner, "`ec_ws_replace`");
+    assert.include(inspector, "tool_search: none");
+    assert.notInclude(inspector, "`delegate_task`");
+    assert.notInclude(inspector, "`ec_build_hint`");
+    assert.include(coder, "empty `old` creates only with existing parent");
+    assert.include(coder, "`ec_build_hint`");
+    assert.include(reviewer, "`ec_candidate_evidence`");
+    assert.notInclude(reviewer, "ec_scratchpad");
+    assert.notInclude(reviewer, "delegate_task");
+    assert.notInclude(reviewer, "`ec_ws_replace`");
+
+    // Inspector delegated sections use the narrower inspector contract rather than planner's delegation contract.
+    const inspectorSections = ecCodeOrchestrationSections(true, "inspector").join("\n\n");
+    assert.include(inspectorSections, "tool_search: none");
+    assert.notInclude(inspectorSections, "`delegate_task`");
   });
 });

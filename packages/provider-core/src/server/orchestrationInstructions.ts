@@ -15,8 +15,13 @@ import {
   formatSessionCheckoutLine,
   hasSessionCheckoutTag,
   normalizeSessionCheckoutBranch,
+  normalizeSessionCheckoutHead,
+  renderEcAgentContract,
   resolveEcAgentContractRole,
+  SESSION_CHECKOUT_DEFAULT_MAX_BYTES,
+  type EcAgentContractCapabilities,
   type EcAgentContractRole,
+  type SessionCheckoutLineInput,
 } from "./ecAgentContract.ts";
 
 export {
@@ -25,8 +30,13 @@ export {
   formatSessionCheckoutLine,
   hasSessionCheckoutTag,
   normalizeSessionCheckoutBranch,
+  normalizeSessionCheckoutHead,
+  renderEcAgentContract,
   resolveEcAgentContractRole,
+  SESSION_CHECKOUT_DEFAULT_MAX_BYTES,
+  type EcAgentContractCapabilities,
   type EcAgentContractRole,
+  type SessionCheckoutLineInput,
 };
 
 export interface AdaptiveInstructionOptions {
@@ -35,6 +45,10 @@ export interface AdaptiveInstructionOptions {
   readonly activatedCapabilities?: ReadonlyArray<AdaptiveCapability>;
   readonly recommendedRoles?: ReadonlyArray<SpecialistAgentRoleId>;
   readonly isIndependentReviewer?: boolean;
+  readonly interactionMode?: ProviderInteractionMode | undefined;
+  readonly allowFileEdits?: boolean | undefined;
+  readonly allowDelegation?: boolean | undefined;
+  readonly allowToolSearch?: boolean | undefined;
 }
 
 const EC_CODE_ORCHESTRATION_DISCOVERY_BULLET = `- Call \`orchestrator_capabilities\` once per thread, before the first \`delegate_task\`. Again only after an error or a user-named provider change. Settings go in \`target.options\`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in \`task\`.`;
@@ -126,7 +140,11 @@ const hasAdaptiveOverrides = (adaptive: AdaptiveInstructionOptions | undefined):
     adaptive.resolvedExecutionMode !== undefined ||
     adaptive.activatedCapabilities !== undefined ||
     adaptive.recommendedRoles !== undefined ||
-    adaptive.isIndependentReviewer === true);
+    adaptive.isIndependentReviewer === true ||
+    (adaptive.interactionMode !== undefined && adaptive.interactionMode !== "default") ||
+    adaptive.allowFileEdits === false ||
+    adaptive.allowDelegation === false ||
+    adaptive.allowToolSearch === false);
 
 const formatSpecialistRolesBullet = (
   roles: ReadonlyArray<SpecialistAgentRoleId> | undefined,
@@ -158,6 +176,10 @@ const delegatedSections = (
   role: string,
   reviewer: boolean,
   capabilities: AdaptiveInstructionOptions["activatedCapabilities"],
+  permissions: Pick<
+    EcAgentContractCapabilities,
+    "interactionMode" | "allowFileEdits" | "allowDelegation" | "allowToolSearch"
+  > = {},
 ): ReadonlyArray<string> => {
   const planner = role === "planner";
   const observer = [
@@ -217,7 +239,13 @@ const delegatedSections = (
   ];
   return [
     lines.join("\n"),
-    ecAgentToolContractSection(role, reviewer),
+    renderEcAgentContract(role, {
+      isIndependentReviewer: reviewer,
+      isInspector: role === "inspector",
+      isReadOnlySpecialist: observer && role !== "inspector",
+      activatedCapabilities: capabilities,
+      ...permissions,
+    }),
     ...(reviewer || observer || planner ? [] : [visualsSection(true)]),
   ];
 };
@@ -293,11 +321,26 @@ export const ecCodeOrchestrationSections = (
     adaptive.isIndependentReviewer === true ||
     (normalizedDelegatedRole !== undefined &&
       INDEPENDENT_REVIEWER_ROLES.has(normalizedDelegatedRole));
+  const permissionCaps = {
+    ...(adaptive.interactionMode === undefined
+      ? {}
+      : { interactionMode: adaptive.interactionMode }),
+    ...(adaptive.allowFileEdits === undefined ? {} : { allowFileEdits: adaptive.allowFileEdits }),
+    ...(adaptive.allowToolSearch === undefined
+      ? {}
+      : { allowToolSearch: adaptive.allowToolSearch }),
+  };
   if (independentReviewer || delegatedChild) {
     return delegatedSections(
       normalizedDelegatedRole ?? "reviewer",
       independentReviewer,
       adaptive.activatedCapabilities,
+      {
+        ...permissionCaps,
+        ...(adaptive.allowDelegation === undefined
+          ? {}
+          : { allowDelegation: adaptive.allowDelegation }),
+      },
     );
   }
 
@@ -315,7 +358,7 @@ export const ecCodeOrchestrationSections = (
       NATIVE_UTILITY_BULLET,
     ];
     return [
-      `## Egress Code execution (native)\n\n${nativeBullets.join("\n")}\n\n${ecAgentToolContractSection("orchestrator", false)}`,
+      `## Egress Code execution (native)\n\n${nativeBullets.join("\n")}\n\n${renderEcAgentContract("orchestrator", { resolvedExecutionMode: "native", activatedCapabilities: adaptive.activatedCapabilities, allowDelegation: false, ...permissionCaps })}`,
     ];
   }
 
@@ -333,7 +376,12 @@ export const ecCodeOrchestrationSections = (
     ];
     return [
       `## Egress Code execution (augmented)\n\n${augmentedBullets.join("\n")}`,
-      ecAgentToolContractSection("orchestrator", false),
+      renderEcAgentContract("orchestrator", {
+        resolvedExecutionMode: "augmented",
+        activatedCapabilities: adaptive.activatedCapabilities ?? [],
+        allowDelegation: false,
+        ...permissionCaps,
+      }),
       simMemoryIsolationSection(),
       visualsSection(false),
     ];
@@ -357,7 +405,12 @@ export const ecCodeOrchestrationSections = (
     ];
     return [
       `## Egress Code execution (hybrid)\n\n${hybridBullets.join("\n")}`,
-      ecAgentToolContractSection("orchestrator", false),
+      renderEcAgentContract("orchestrator", {
+        resolvedExecutionMode: "hybrid",
+        activatedCapabilities: adaptive.activatedCapabilities ?? [],
+        allowDelegation: false,
+        ...permissionCaps,
+      }),
       simMemoryIsolationSection(),
       visualsSection(false),
     ];
@@ -408,7 +461,14 @@ export const ecCodeOrchestrationSections = (
 
   return [
     teamLines.join("\n"),
-    ecAgentToolContractSection("orchestrator", false),
+    renderEcAgentContract("orchestrator", {
+      resolvedExecutionMode: mode,
+      activatedCapabilities: adaptive.activatedCapabilities,
+      ...permissionCaps,
+      ...(adaptive.allowDelegation === undefined
+        ? {}
+        : { allowDelegation: adaptive.allowDelegation }),
+    }),
     simMemoryIsolationSection(),
     [
       '- `ec_thread_launch` and `create_threads` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set `workspaceStrategy`. Honor a requested base. Otherwise independent work uses the default branch as `remote/branch` with `startFromOrigin:true`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don\'t bind it, and no checkout setup in its prompt. No `workspaceStrategy`: project root, not your worktree.',

@@ -103,7 +103,7 @@ export const WorkspaceToolkit = Toolkit.make(
   }),
   workspaceTool("ec_ws_search", {
     title: "Search workspace",
-    description: "Text regex/literal:true; files_only: count/glob.",
+    description: "Text regex/literal; files_only: count.",
     parameters: {
       files_only: Schema.optional(Schema.Boolean),
       query: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500))),
@@ -145,7 +145,7 @@ export const WorkspaceToolkit = Toolkit.make(
   }).annotate(UnadvertisedAliases, new Set(["include_diagnostics", "includeDiagnostics"])),
   workspaceTool("ec_ws_read", {
     title: "Read slices",
-    description: "Text 1-based incl, max_lines wins (def200). Omit `<line>| ` in ec_ws_replace.",
+    description: "Text 1-based(<=12 reads,<=1500/slice,200 def,<=4500 batch);no img/bin,fail fast",
     parameters: {
       root: WorkspaceRoot,
       path: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000))),
@@ -182,7 +182,7 @@ export const WorkspaceToolkit = Toolkit.make(
   workspaceTool("ec_ws_replace", {
     title: "Replace text",
     mutation: true,
-    description: "Empty old: create only.",
+    description: "Text(no bin); empty old: create-only,existing parent",
     parameters: {
       root: WorkspaceRoot,
       path: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000)),
@@ -213,7 +213,7 @@ export const WorkspaceToolkit = Toolkit.make(
   }),
   workspaceTool("ec_diff", {
     title: "Git diff",
-    description: "Diff or receiptId.",
+    description: "Git required; diff/receiptId(non-git: auth native)",
     parameters: {
       root: WorkspaceRoot,
       paths: Schema.optional(
