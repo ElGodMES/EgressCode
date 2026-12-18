@@ -24,7 +24,7 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
 export const ReviewToolkit = Toolkit.make(
   Tool.make("ec_verify_diff", {
-    description: "Git diff verify(stop on pass; cwd+id/receipt).",
+    description: "Scoped diff typecheck/lint/test. Stop on pass.",
     parameters: Schema.Struct({
       cwd: Schema.optionalKey(TrimmedNonEmptyString),
       baseRef: Schema.optionalKey(TrimmedNonEmptyString),

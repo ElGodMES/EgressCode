@@ -1328,6 +1328,16 @@ it.live("enforces delegated discovery and direct access to preview and shared su
             if (token === noCapabilityId) {
               return Effect.succeed({ ...threadCaller(noCapabilityId), capabilities: new Set() });
             }
+            if (token === "coder-peer-session") {
+              return Effect.succeed({
+                ...threadCaller(coderThreadId),
+                thread: {
+                  ...threadCaller(coderThreadId).thread,
+                  providerSessionId: "provider:coder-peer-session",
+                },
+                capabilities: new Set(["orchestration", "preview"] as const),
+              });
+            }
             const threadId = [fullAccessThreadId, coderThreadId, ...deniedSurfaceThreads].find(
               (id) => id === token,
             );
@@ -1360,10 +1370,10 @@ it.live("enforces delegated discovery and direct access to preview and shared su
       Layer.build,
     );
     const httpClient = yield* HttpClient.HttpClient;
-    const session = Effect.fnUntraced(function* (threadId: ThreadId, deferred: boolean) {
+    const session = Effect.fnUntraced(function* (token: string, deferred: boolean) {
       const headers = {
         accept: "application/json, text/event-stream",
-        authorization: `Bearer ${threadId}`,
+        authorization: `Bearer ${token}`,
         ...(deferred ? { [MCP_TOOL_EXPOSURE_HEADER]: "deferred" } : {}),
       };
       const initialize = yield* httpClient.post("/mcp", {
@@ -1411,12 +1421,14 @@ it.live("enforces delegated discovery and direct access to preview and shared su
     const browserNames = (names: ReadonlyArray<string>) =>
       names.filter((name) => name.startsWith("preview_"));
     const reads = previewReadCalls.map(([name]) => name).sort();
-    const eager = yield* session(coderThreadId, false);
-    expect(yield* eager.list).toEqual([]);
+    const headerless = yield* session(coderThreadId, false);
+    expect(yield* headerless.list).toEqual(["tool_search"]);
     const deferred = yield* session(coderThreadId, true);
     expect(yield* deferred.list).toEqual(["tool_search"]);
+    const coderPeer = yield* session("coder-peer-session", false);
+    expect(yield* coderPeer.list).toEqual(["tool_search"]);
 
-    const search = yield* deferred.call("tool_search", { query: reads.join(" ") });
+    const search = yield* headerless.call("tool_search", { query: reads.join(" ") });
     expect(search).toMatchObject({
       result: {
         structuredContent: {
@@ -1424,8 +1436,9 @@ it.live("enforces delegated discovery and direct access to preview and shared su
         },
       },
     });
+    expect(yield* headerless.list).toEqual(expect.arrayContaining(reads));
     expect(yield* deferred.list).toEqual(expect.arrayContaining(reads));
-    expect(yield* eager.list).toEqual([]);
+    expect(yield* coderPeer.list).toEqual(["tool_search"]);
 
     for (const threadId of [fullAccessThreadId, coderThreadId]) {
       const allowed = yield* session(threadId, true);
@@ -1450,28 +1463,32 @@ it.live("enforces delegated discovery and direct access to preview and shared su
       });
     }
 
-    for (const threadId of [...deniedSurfaceThreads, outsideId, linkedId, noCapabilityId]) {
-      const denied = yield* session(threadId, true);
-      const deniedSearch = yield* denied.call("tool_search", { query: surfaceNames.join(" ") });
-      for (const name of surfaceNames) {
-        expect(JSON.stringify(deniedSearch), threadId).not.toContain(name);
-        expect(yield* denied.list, threadId).not.toContain(name);
-        const direct = yield* denied.call(name, {});
-        if (threadId === outsideId || threadId === linkedId) {
-          expect(direct, name).toHaveProperty("error");
-        } else if (threadId === noCapabilityId) {
-          expect(direct, name).toMatchObject({
-            result: { structuredContent: { state: "unavailable" } },
-          });
-        } else {
-          expect(direct, name).toMatchObject({ result: { isError: true } });
+    for (const isDeferred of [false, true]) {
+      for (const threadId of [...deniedSurfaceThreads, outsideId, linkedId, noCapabilityId]) {
+        const denied = yield* session(threadId, isDeferred);
+        const deniedSearch = yield* denied.call("tool_search", { query: surfaceNames.join(" ") });
+        for (const name of surfaceNames) {
+          expect(JSON.stringify(deniedSearch), threadId).not.toContain(name);
+          expect(yield* denied.list, threadId).not.toContain(name);
+          const direct = yield* denied.call(name, {});
+          if (threadId === outsideId || threadId === linkedId) {
+            expect(direct, name).toHaveProperty("error");
+          } else if (threadId === noCapabilityId) {
+            expect(direct, name).toMatchObject({
+              result: { structuredContent: { state: "unavailable" } },
+            });
+          } else {
+            expect(direct, name).toMatchObject({ result: { isError: true } });
+          }
         }
       }
     }
 
     for (const isDeferred of [false, true]) {
       const reviewer = yield* session(reviewerThreadId, isDeferred);
-      expect(browserNames(yield* reviewer.list)).toEqual(reads);
+      const listed = yield* reviewer.list;
+      expect(browserNames(listed)).toEqual(reads);
+      expect(listed).toContain("tool_search");
     }
     for (const [name, args, operation] of previewReadCalls) {
       const result = yield* deferred.call(name, args);

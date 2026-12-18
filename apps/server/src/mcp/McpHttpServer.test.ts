@@ -2804,11 +2804,15 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         ["otherToken", scopeFor("otherToken")],
         ["inspectorToken", scopeFor("inspectorToken")],
         ["plannerToken", scopeFor("plannerToken")],
+        ["plannerHeaderlessToken", scopeFor("plannerHeaderlessToken")],
         ["reviewerToken", scopeFor("reviewerToken")],
+        ["reviewerHeaderlessToken", scopeFor("reviewerHeaderlessToken")],
+        ["reviewerBridgeToken", scopeFor("reviewerBridgeToken")],
         ["performanceToken", scopeFor("performanceToken")],
         ["performanceUnderReviewerToken", scopeFor("performanceUnderReviewerToken")],
         ["reviewerUnderPerformanceToken", scopeFor("reviewerUnderPerformanceToken")],
         ["coderToken", scopeFor("coderToken")],
+        ["coderHeaderlessToken", scopeFor("coderHeaderlessToken")],
         ["plainChildToken", scopeFor("plainChildToken")],
         // liveThreadShell runs on codex, so this root owns an active run.
         [
@@ -2825,7 +2829,9 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
       ]);
       const parentId = ThreadId.make("thread-parent");
       const survey = "Survey the workspace.";
+      const plannerPrompt = taskPrompt({ role: "planner", task: survey });
       const reviewerPrompt = taskPrompt({ role: "review", task: survey });
+      const coderPrompt = taskPrompt({ role: "implementation", task: survey });
       const performancePrompt = taskPrompt({
         role: "implementation",
         title: "Performance Inspector",
@@ -2838,8 +2844,11 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
       });
       const delegatedTasks = [
         delegatedTask("inspectorToken", taskPrompt({ role: "inspector", task: survey })),
-        delegatedTask("plannerToken", taskPrompt({ role: "planner", task: survey })),
+        delegatedTask("plannerToken", plannerPrompt),
+        delegatedTask("plannerHeaderlessToken", plannerPrompt),
         delegatedTask("reviewerToken", reviewerPrompt),
+        delegatedTask("reviewerHeaderlessToken", reviewerPrompt),
+        delegatedTask("reviewerBridgeToken", reviewerPrompt),
         delegatedTask("performanceToken", performancePrompt),
         delegatedTask(
           "performanceUnderReviewerToken",
@@ -2851,7 +2860,8 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
           reviewerPrompt,
           ThreadId.make("thread-performanceToken"),
         ),
-        delegatedTask("coderToken", taskPrompt({ role: "implementation", task: survey })),
+        delegatedTask("coderToken", coderPrompt),
+        delegatedTask("coderHeaderlessToken", coderPrompt),
         delegatedTask("plainChildToken", taskPrompt({ task: survey })),
       ];
       const lineageReads: ThreadId[] = [];
@@ -3192,8 +3202,12 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
           isError: true,
           content: [{ type: "text", text: expect.stringContaining("capability_denied") }],
         });
-        const planner = yield* session("plannerToken", deferred);
-        expect(yield* planner.listed).toEqual(deferred ? plannerDeferred : plannerCore);
+
+        const planner = yield* session(
+          deferred ? "plannerToken" : "plannerHeaderlessToken",
+          deferred,
+        );
+        expect(yield* planner.listed).toEqual(plannerDeferred);
         expect((yield* planner.call("ec_thread_read", {})).structuredContent).toEqual({});
         expect((yield* planner.call("ec_thread_search", {})).structuredContent).toEqual({});
         expect((yield* planner.call("ec_diff", {})).structuredContent).toEqual({});
@@ -3219,9 +3233,13 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
             [...plannerDeferred, "component_workbench", "ec_diff"].sort(),
           );
         }
-        const reviewer = yield* session("reviewerToken", deferred);
+
+        const reviewer = yield* session(
+          deferred ? "reviewerToken" : "reviewerHeaderlessToken",
+          deferred,
+        );
         const reviewerListed = yield* reviewer.listed;
-        expect(reviewerListed).toEqual(deferred ? reviewerDeferred : reviewerCore);
+        expect(reviewerListed).toEqual(reviewerDeferred);
         expect((yield* reviewer.call("ec_verify", {})).structuredContent).toEqual({});
         expect(
           (yield* reviewer.call("ec_build_hint", { action: "check" })).structuredContent,
@@ -3291,8 +3309,9 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
             content: [{ type: "text", text: expect.stringContaining("capability_denied") }],
           });
         }
-        const coder = yield* session("coderToken", deferred);
-        expect(yield* coder.listed).toEqual(deferred ? coderDeferred : coderCore);
+
+        const coder = yield* session(deferred ? "coderToken" : "coderHeaderlessToken", deferred);
+        expect(yield* coder.listed).toEqual(coderDeferred);
         expect((yield* coder.call("ec_thread_read", {})).structuredContent).toEqual({});
         expect((yield* coder.call("ec_thread_search", {})).structuredContent).toEqual({});
         expect((yield* coder.call("schedule_task", {})).structuredContent).toEqual({});
@@ -3306,6 +3325,7 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
             [...coderDeferred, "component_workbench", "ec_ws_recent", "preview_open"].sort(),
           );
         }
+
         const outside = yield* session("outsideToken", deferred);
         expect(yield* outside.listed).toEqual(fullEager);
       }
@@ -3356,7 +3376,7 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         }
       }
 
-      // AcpMcpStdioBridge relays the reviewer eager tools/list (including ec_verify & ec_build_hint)
+      // AcpMcpStdioBridge relays the reviewer deferred tools/list (including tool_search, ec_verify & ec_build_hint)
       // and authorizes tools/call identically to direct HTTP.
       const bridgeMessages = [
         {
@@ -3396,7 +3416,7 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
       if (!NetAddress.isInetAddress(address)) throw new Error("Expected a TCP test server");
       yield* runAcpMcpStdioBridge({
         endpoint: `http://127.0.0.1:${address.port}/mcp`,
-        authorization: "Bearer reviewerToken",
+        authorization: "Bearer reviewerBridgeToken",
         input: bridgeInput,
         output: { write: (chunk) => bridgeOutput.push(chunk) },
       });
@@ -3408,7 +3428,7 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
       const bridgeListResult = parsedBridge.find((entry) => entry.id === 2)?.result as {
         tools: ReadonlyArray<{ name: string }>;
       };
-      expect(bridgeListResult.tools.map((entry) => entry.name).sort()).toEqual(reviewerCore);
+      expect(bridgeListResult.tools.map((entry) => entry.name).sort()).toEqual(reviewerDeferred);
       expect(parsedBridge.find((entry) => entry.id === 3)?.result).toMatchObject({
         structuredContent: {},
       });
@@ -3484,6 +3504,675 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
       expect(unresolvedSearch.structuredContent).toEqual({
         tools: [{ name: "ec_ws_read", description: "ec_ws_read" }],
       });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("restores headerless tool_search discovery across HTTP and stdio bridge sessions", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const scopeFor = (
+        token: string,
+        providerSessionId: string | null = token,
+      ): McpInvocationContext.McpThreadInvocationScope => ({
+        environmentId,
+        requestNamespace: token,
+        thread: {
+          threadId: ThreadId.make(`thread-${token}`),
+          providerSessionId: (providerSessionId ?? undefined) as string,
+          providerInstanceId: ProviderInstanceId.make("copilot"),
+        },
+        client: undefined,
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 1,
+      });
+      const scopes = new Map<string, McpInvocationContext.McpThreadInvocationScope>([
+        ["rootToken", scopeFor("rootToken")],
+        ["inspectorToken", scopeFor("inspectorToken")],
+        ["performanceToken", scopeFor("performanceToken")],
+        ["designerToken", scopeFor("designerToken")],
+        ["plainChildToken", scopeFor("plainChildToken")],
+        ["unknownRoleToken", scopeFor("unknownRoleToken")],
+        ["plannerHeaderless", scopeFor("plannerHeaderless")],
+        ["plannerDeferred", scopeFor("plannerDeferred")],
+        ["plannerPeer", scopeFor("plannerPeer")],
+        ["plannerNoSession", scopeFor("plannerNoSession", null)],
+        ["plannerBridge", scopeFor("plannerBridge")],
+        ["reviewerHeaderless", scopeFor("reviewerHeaderless")],
+        ["reviewerDeferred", scopeFor("reviewerDeferred")],
+        ["reviewerPeer", scopeFor("reviewerPeer")],
+        ["reviewerNoSession", scopeFor("reviewerNoSession", null)],
+        ["reviewerBridge", scopeFor("reviewerBridge")],
+        ["coderHeaderless", scopeFor("coderHeaderless")],
+        ["coderDeferred", scopeFor("coderDeferred")],
+        ["coderPeer", scopeFor("coderPeer")],
+        ["coderNoSession", scopeFor("coderNoSession", null)],
+        ["coderBridge", scopeFor("coderBridge")],
+        ["coderUnderPlanner", scopeFor("coderUnderPlanner")],
+        ["plannerUnderReviewer", scopeFor("plannerUnderReviewer")],
+        ["performanceUnderReviewer", scopeFor("performanceUnderReviewer")],
+        ["reviewerUnderPerformance", scopeFor("reviewerUnderPerformance")],
+      ]);
+      const parentId = ThreadId.make("thread-parent");
+      const survey = "Survey the workspace.";
+      const plannerPrompt = taskPrompt({ role: "planner", task: survey });
+      const reviewerPrompt = taskPrompt({ role: "review", task: survey });
+      const coderPrompt = taskPrompt({ role: "implementation", task: survey });
+      const performancePrompt = taskPrompt({
+        role: "implementation",
+        title: "Performance Inspector",
+        task: survey,
+      });
+      const delegatedTask = (token: string, prompt: string, parent = parentId) => ({
+        child: ThreadId.make(`thread-${token}`),
+        parent,
+        prompt,
+      });
+      const delegatedTasks = [
+        delegatedTask("inspectorToken", taskPrompt({ role: "inspector", task: survey })),
+        delegatedTask("performanceToken", performancePrompt),
+        delegatedTask("designerToken", taskPrompt({ role: "design", task: survey })),
+        delegatedTask("plainChildToken", taskPrompt({ task: survey })),
+        delegatedTask("plannerHeaderless", plannerPrompt),
+        delegatedTask("plannerDeferred", plannerPrompt),
+        delegatedTask("plannerPeer", plannerPrompt),
+        delegatedTask("plannerNoSession", plannerPrompt),
+        delegatedTask("plannerBridge", plannerPrompt),
+        delegatedTask("reviewerHeaderless", reviewerPrompt),
+        delegatedTask("reviewerDeferred", reviewerPrompt),
+        delegatedTask("reviewerPeer", reviewerPrompt),
+        delegatedTask("reviewerNoSession", reviewerPrompt),
+        delegatedTask("reviewerBridge", reviewerPrompt),
+        delegatedTask("coderHeaderless", coderPrompt),
+        delegatedTask("coderDeferred", coderPrompt),
+        delegatedTask("coderPeer", coderPrompt),
+        delegatedTask("coderNoSession", coderPrompt),
+        delegatedTask("coderBridge", coderPrompt),
+        delegatedTask("coderUnderPlanner", coderPrompt, ThreadId.make("thread-plannerHeaderless")),
+        delegatedTask(
+          "plannerUnderReviewer",
+          plannerPrompt,
+          ThreadId.make("thread-reviewerHeaderless"),
+        ),
+        delegatedTask(
+          "performanceUnderReviewer",
+          performancePrompt,
+          ThreadId.make("thread-reviewerHeaderless"),
+        ),
+        delegatedTask(
+          "reviewerUnderPerformance",
+          reviewerPrompt,
+          ThreadId.make("thread-performanceToken"),
+        ),
+      ];
+      const threadsLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+        getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
+        getThreadRecords: (id, _fields, filter) =>
+          Effect.sync(() => {
+            const shell = McpToolAccessTestkit.liveThreadShell(id);
+            const parent =
+              delegatedTasks.find(({ child }) => child === id)?.parent ??
+              (id === "thread-unknownRoleToken" ? parentId : undefined);
+            const projection = McpToolAccessTestkit.idleThreadProjection(
+              parent === undefined
+                ? shell
+                : {
+                    ...shell,
+                    lineage: {
+                      rootThreadId: parentId,
+                      parentThreadId: parent,
+                      relationshipToParent: "subagent",
+                    },
+                  },
+            );
+            return {
+              ...projection,
+              subagents: delegatedTasks.flatMap(({ child, parent, prompt }) =>
+                id === parent && filter?.subagentChildThreadIds?.includes(child)
+                  ? [{ childThreadId: child, prompt } as OrchestrationV2Subagent]
+                  : [],
+              ),
+            };
+          }),
+      });
+      const inspectorTools = [
+        "ec_lesson_read",
+        "ec_lesson_search",
+        "ec_scratchpad",
+        "ec_ws_map",
+        "ec_ws_read",
+        "ec_ws_recent",
+        "ec_ws_search",
+        "ec_ws_symbols",
+      ];
+      const tool = <Name extends string>(name: Name, description = name as string) =>
+        Tool.make(name, {
+          description,
+          success: Schema.Struct({}),
+          failure: OrchestratorMcpFailure,
+          failureMode: "return",
+        });
+      const conditionalTool = <Name extends string>(name: Name, description = name as string) =>
+        Tool.make(name, {
+          description,
+          parameters: Schema.Struct({
+            action: Schema.optionalKey(Schema.String),
+            kind: Schema.optionalKey(Schema.String),
+            path: Schema.optionalKey(Schema.String),
+          }),
+          success: Schema.Struct({}),
+          failure: OrchestratorMcpFailure,
+          failureMode: "return",
+        });
+      const DiscoveryToolkit = Toolkit.make(
+        tool("ec_lesson_read"),
+        tool("ec_lesson_search"),
+        conditionalTool("ec_scratchpad"),
+        tool("ec_ws_map"),
+        tool("ec_ws_read"),
+        tool("ec_ws_recent", "Lists recently modified workspace files."),
+        Tool.make("ec_ws_replace", {
+          description: "ec_ws_replace",
+          success: Schema.Struct({}),
+          failure: OrchestratorMcpFailure,
+          failureMode: "return",
+          dependencies: [
+            McpInvocationContext.McpInvocationContext,
+            ThreadManagementService.ThreadManagementService,
+          ],
+        }).annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
+        tool("ec_ws_search"),
+        tool("ec_ws_symbols"),
+        tool("ec_diff", "Shows workspace git diff."),
+        tool("ec_verify_diff", "Verifies git diff."),
+        tool("ec_candidate_evidence").annotate(
+          McpSchema.EnabledWhen,
+          McpInvocationContext.hiddenFromOutsideClients,
+        ),
+        tool("ec_verify", "Runs scoped workspace verification."),
+        tool("ec_thread_read"),
+        tool("ec_thread_search", "Searches threads."),
+        conditionalTool("ec_build_hint", "Checks workspace build hints."),
+        conditionalTool("component_workbench", "Renders an inline HTML workbench."),
+        tool("delegate_task", "Delegates a task."),
+        tool("preview_open", "Opens a browser preview."),
+        tool("schedule_task", "Schedules a task."),
+      );
+      const reads = McpToolAccess.reads(() => Effect.succeed({}));
+      const serverLayer = McpHttpServer.layerMcpTransport(
+        Layer.mergeAll(
+          McpHttpServer.toolkitRegistration(
+            DiscoveryToolkit,
+            McpToolAccess.toLayer(DiscoveryToolkit, {
+              ec_lesson_read: reads,
+              ec_lesson_search: reads,
+              ec_scratchpad: reads,
+              ec_ws_map: reads,
+              ec_ws_read: reads,
+              ec_ws_recent: reads,
+              ec_ws_replace: McpToolAccess.actsAsCaller(() => Effect.succeed({})),
+              ec_ws_search: reads,
+              ec_ws_symbols: reads,
+              ec_diff: reads,
+              ec_verify_diff: reads,
+              ec_candidate_evidence: reads,
+              ec_verify: reads,
+              ec_thread_read: reads,
+              ec_thread_search: reads,
+              ec_build_hint: reads,
+              component_workbench: reads,
+              delegate_task: reads,
+              preview_open: reads,
+              schedule_task: reads,
+            }),
+          ),
+          McpHttpServer.layerToolSearch,
+        ),
+      ).pipe(
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(threadsLayer),
+        Layer.provide(
+          Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+            resolve: (token) => Effect.succeed(scopes.get(token)),
+          }),
+        ),
+        Layer.provide(
+          Layer.succeed(McpHttpServer.McpClientAuthenticator, {
+            authenticate: (request) =>
+              Effect.succeed(
+                request.headers.authorization === "Bearer outsideToken"
+                  ? {
+                      ...scopeFor("outsideToken"),
+                      thread: undefined,
+                      client: { sessionId: "outside", label: "Outside client", access: "auto" },
+                    }
+                  : undefined,
+              ),
+          }),
+        ),
+      );
+      yield* HttpRouter.serve(serverLayer, { disableListenLog: true, disableLogger: true }).pipe(
+        Layer.build,
+      );
+      const httpClient = yield* HttpClient.HttpClient;
+      const session = (token: string, deferred: boolean) =>
+        Effect.gen(function* () {
+          const headers = {
+            accept: "application/json, text/event-stream",
+            authorization: `Bearer ${token}`,
+            ...(deferred ? { [MCP_TOOL_EXPOSURE_HEADER]: "deferred" } : {}),
+          };
+          const initialize = yield* httpClient.post("/mcp", {
+            headers,
+            body: HttpBody.text(
+              `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"1.0.0"}}}`,
+              "application/json",
+            ),
+          });
+          const rpcText = (method: string, params: object) =>
+            httpClient
+              .post("/mcp", {
+                headers: {
+                  ...headers,
+                  "mcp-session-id": initialize.headers["mcp-session-id"]!,
+                  "mcp-protocol-version": "2025-06-18",
+                },
+                body: HttpBody.text(
+                  JSON.stringify({ jsonrpc: "2.0", id: 2, method, params }),
+                  "application/json",
+                ),
+              })
+              .pipe(Effect.flatMap((response) => response.text));
+          const rpc = (method: string, params: object) =>
+            rpcText(method, params).pipe(
+              Effect.map((text): unknown =>
+                text
+                  .split("\n")
+                  .filter((line) => line.startsWith("data: ") || line.startsWith("{"))
+                  .map((line) => JSON.parse(line.replace(/^data: /u, "")) as { id?: number })
+                  .find((message) => message.id === 2),
+              ),
+            );
+          return {
+            searchText: (query: string) =>
+              rpcText("tools/call", { name: "tool_search", arguments: { query } }),
+            listed: rpc("tools/list", {}).pipe(
+              Effect.map((body) =>
+                (body as { result: { tools: ReadonlyArray<{ name: string }> } }).result.tools
+                  .map((listed) => listed.name)
+                  .sort(),
+              ),
+            ),
+            call: (name: string, args: object) =>
+              rpc("tools/call", { name, arguments: args }).pipe(
+                Effect.map((body) => (body as { result: { structuredContent?: unknown } }).result),
+              ),
+          };
+        });
+
+      const orchestratorCore = [
+        "delegate_task",
+        "ec_diff",
+        "ec_scratchpad",
+        "ec_verify",
+        "ec_verify_diff",
+        "ec_ws_read",
+        "ec_ws_replace",
+        "ec_ws_search",
+      ].sort();
+      const plannerCore = [
+        "delegate_task",
+        "ec_build_hint",
+        ...inspectorTools.filter((name) => name !== "ec_ws_recent"),
+      ].sort();
+      const plannerDeferred = [...plannerCore, "tool_search"].sort();
+      const reviewerCore = [
+        ...inspectorTools.filter(
+          (name) => name !== "ec_scratchpad" && name !== "ec_ws_map" && name !== "ec_ws_recent",
+        ),
+        "ec_build_hint",
+        "ec_diff",
+        "ec_verify",
+        "ec_verify_diff",
+        "ec_candidate_evidence",
+      ].sort();
+      const reviewerDeferred = [
+        ...reviewerCore.filter((name) => name !== "ec_candidate_evidence"),
+        "tool_search",
+      ].sort();
+      const coderCore = [
+        ...inspectorTools.filter((name) => name !== "ec_ws_map" && name !== "ec_ws_recent"),
+        "ec_ws_replace",
+        "ec_build_hint",
+        "ec_diff",
+        "ec_verify",
+        "ec_verify_diff",
+      ].sort();
+      const coderDeferred = [
+        ...coderCore.filter((name) => name !== "ec_build_hint"),
+        "tool_search",
+      ].sort();
+
+      // Headerless and deferred HTTP sessions for Planner, Reviewer, and Coder:
+      // initial list has tool_search -> search ec_ws_recent emits list_changed -> re-list -> call
+      // -> distinct providerSessionId stays isolated -> same providerSessionId reuses loaded tools.
+      for (const roleCase of [
+        {
+          role: "planner",
+          headerlessToken: "plannerHeaderless",
+          deferredToken: "plannerDeferred",
+          peerToken: "plannerPeer",
+          noSessionToken: "plannerNoSession",
+          expectedCore: plannerCore,
+          expectedDeferred: plannerDeferred,
+          allowedUnlisted: { name: "ec_diff", args: {} },
+          deniedQuery: "eccode.preview_open mcp__eccode__ec_verify",
+          deniedCalls: [
+            { name: "ec_verify", args: {} },
+            { name: "ec_ws_replace", args: {} },
+          ],
+        },
+        {
+          role: "reviewer",
+          headerlessToken: "reviewerHeaderless",
+          deferredToken: "reviewerDeferred",
+          peerToken: "reviewerPeer",
+          noSessionToken: "reviewerNoSession",
+          expectedCore: reviewerCore,
+          expectedDeferred: reviewerDeferred,
+          allowedUnlisted: { name: "ec_candidate_evidence", args: {} },
+          deniedQuery: "preview_open ec_scratchpad ec_thread_search delegate_task",
+          deniedCalls: [
+            { name: "ec_scratchpad", args: { action: "read" } },
+            { name: "ec_thread_search", args: {} },
+            { name: "ec_ws_replace", args: {} },
+            { name: "delegate_task", args: {} },
+          ],
+        },
+        {
+          role: "coder",
+          headerlessToken: "coderHeaderless",
+          deferredToken: "coderDeferred",
+          peerToken: "coderPeer",
+          noSessionToken: "coderNoSession",
+          expectedCore: coderCore,
+          expectedDeferred: coderDeferred,
+          allowedUnlisted: { name: "ec_build_hint", args: { action: "check" } },
+          deniedQuery: undefined,
+          deniedCalls: [] as ReadonlyArray<{ readonly name: string; readonly args: object }>,
+        },
+      ]) {
+        for (const deferred of [false, true]) {
+          const token = deferred ? roleCase.deferredToken : roleCase.headerlessToken;
+          const client = yield* session(token, deferred);
+          const peer = yield* session(roleCase.peerToken, deferred);
+          expect(yield* client.listed, `${roleCase.role} initial deferred=${deferred}`).toEqual(
+            roleCase.expectedDeferred,
+          );
+          expect(
+            (yield* client.call(roleCase.allowedUnlisted.name, roleCase.allowedUnlisted.args))
+              .structuredContent,
+            `${roleCase.role} unlisted direct call`,
+          ).toEqual({});
+          for (const denied of roleCase.deniedCalls) {
+            expect(
+              yield* client.call(denied.name, denied.args),
+              `${roleCase.role} direct denial ${denied.name}`,
+            ).toMatchObject({
+              isError: true,
+              content: [{ type: "text", text: expect.stringContaining("capability_denied") }],
+            });
+          }
+          const searchSse = yield* client.searchText("ec_ws_recent");
+          expect(searchSse, `${roleCase.role} list_changed`).toContain(
+            "notifications/tools/list_changed",
+          );
+          expect(searchSse, `${roleCase.role} search result`).toContain("ec_ws_recent");
+          const expectedLoaded = [...roleCase.expectedDeferred, "ec_ws_recent"].sort();
+          expect(yield* client.listed, `${roleCase.role} re-list`).toEqual(expectedLoaded);
+          expect(
+            (yield* client.call("ec_ws_recent", {})).structuredContent,
+            `${roleCase.role} call ec_ws_recent`,
+          ).toEqual({});
+          expect(yield* peer.listed, `${roleCase.role} peer isolation`).toEqual(
+            roleCase.expectedDeferred,
+          );
+          expect(
+            yield* (yield* session(token, !deferred)).listed,
+            `${roleCase.role} shared providerSessionId reuse`,
+          ).toEqual(expectedLoaded);
+          if (roleCase.deniedQuery !== undefined) {
+            const deniedSearch = yield* client.searchText(roleCase.deniedQuery);
+            expect(deniedSearch, `${roleCase.role} denied search no list_changed`).not.toContain(
+              "notifications/tools/list_changed",
+            );
+            expect(yield* client.listed, `${roleCase.role} unchanged after denied search`).toEqual(
+              expectedLoaded,
+            );
+          }
+        }
+        // Missing providerSessionId falls back to eager role core without tool_search.
+        expect(
+          yield* (yield* session(roleCase.noSessionToken, false)).listed,
+          `${roleCase.role} missing providerSessionId`,
+        ).toEqual(roleCase.expectedCore);
+      }
+
+      // Headerless nested lineages intersect all ancestors in list, search, and calls.
+      const coderUnderPlanner = yield* session("coderUnderPlanner", false);
+      expect(yield* coderUnderPlanner.listed).toEqual(plannerDeferred);
+      expect(yield* coderUnderPlanner.searchText("ec_ws_recent")).toContain(
+        "notifications/tools/list_changed",
+      );
+      expect(yield* coderUnderPlanner.listed).toEqual([...plannerDeferred, "ec_ws_recent"].sort());
+      expect((yield* coderUnderPlanner.call("ec_ws_recent", {})).structuredContent).toEqual({});
+      expect(yield* coderUnderPlanner.searchText("ec_verify ec_ws_replace")).not.toContain(
+        "notifications/tools/list_changed",
+      );
+      expect(yield* coderUnderPlanner.call("ec_verify", {})).toMatchObject({
+        isError: true,
+        content: [{ type: "text", text: expect.stringContaining("capability_denied") }],
+      });
+      expect(yield* coderUnderPlanner.call("ec_ws_replace", {})).toMatchObject({
+        isError: true,
+        content: [{ type: "text", text: expect.stringContaining("capability_denied") }],
+      });
+
+      const plannerUnderReviewer = yield* session("plannerUnderReviewer", false);
+      const plannerReviewerIntersection = plannerDeferred.filter((name) =>
+        reviewerDeferred.includes(name),
+      );
+      expect(yield* plannerUnderReviewer.listed).toEqual(plannerReviewerIntersection);
+      expect(yield* plannerUnderReviewer.searchText("ec_ws_recent")).toContain(
+        "notifications/tools/list_changed",
+      );
+      expect(yield* plannerUnderReviewer.listed).toEqual(
+        [...plannerReviewerIntersection, "ec_ws_recent"].sort(),
+      );
+      expect((yield* plannerUnderReviewer.call("ec_ws_recent", {})).structuredContent).toEqual({});
+      expect(
+        yield* plannerUnderReviewer.searchText("delegate_task ec_scratchpad ec_verify"),
+      ).not.toContain("notifications/tools/list_changed");
+
+      for (const token of ["performanceUnderReviewer", "reviewerUnderPerformance"]) {
+        expect(yield* (yield* session(token, false)).listed).not.toContain("tool_search");
+        expect(yield* (yield* session(token, true)).listed).not.toContain("tool_search");
+      }
+
+      // Inspector, restricted specialist, Designer, untyped child, unresolved lineage, outside client, and root stay intact.
+      expect(yield* (yield* session("inspectorToken", false)).listed).toEqual(inspectorTools);
+      expect(yield* (yield* session("performanceToken", false)).listed).toEqual(inspectorTools);
+      const designerListed = yield* (yield* session("designerToken", false)).listed;
+      expect(designerListed).not.toContain("tool_search");
+      expect(designerListed).toContain("preview_open");
+      const plainChild = yield* session("plainChildToken", false);
+      expect(yield* plainChild.listed).toEqual(orchestratorCore);
+      yield* plainChild.call("tool_search", { query: "ec_ws_recent" });
+      expect(yield* plainChild.listed).toEqual(orchestratorCore);
+      expect(yield* (yield* session("unknownRoleToken", false)).listed).toEqual(
+        inspectorTools.filter((name) => name !== "ec_scratchpad"),
+      );
+      expect(yield* (yield* session("outsideToken", false)).listed).not.toContain("tool_search");
+      expect(yield* (yield* session("rootToken", false)).listed).toEqual(
+        [...orchestratorCore, "tool_search"].sort(),
+      );
+
+      // AcpMcpStdioBridge omits the deferred header; exercise real TCP stdio-bridge traffic
+      // (list -> search ec_ws_recent -> list_changed -> re-list -> call -> denial + isolation).
+      const { address } = yield* HttpServer.HttpServer;
+      if (!NetAddress.isInetAddress(address)) throw new Error("Expected a TCP test server");
+      const runBridge = (
+        token: string,
+        steps: ReadonlyArray<{
+          readonly id: number;
+          readonly method: string;
+          readonly params: object;
+        }>,
+      ) =>
+        Effect.gen(function* () {
+          const bridgeOutput: string[] = [];
+          const waiters = new Map<number, () => void>();
+          const waitFor = (id: number) =>
+            new Promise<void>((resolve) => {
+              waiters.set(id, resolve);
+            });
+          const bridgeInput = {
+            async *[Symbol.asyncIterator]() {
+              const initDone = waitFor(1);
+              yield `${JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                method: "initialize",
+                params: {
+                  protocolVersion: "2025-06-18",
+                  capabilities: {},
+                  clientInfo: { name: `acp-${token}-probe`, version: "1.0.0" },
+                },
+              })}\n`;
+              await initDone;
+              yield `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`;
+              for (const step of steps) {
+                const done = waitFor(step.id);
+                yield `${JSON.stringify({ jsonrpc: "2.0", ...step })}\n`;
+                await done;
+              }
+            },
+          } as unknown as NodeJS.ReadableStream;
+          yield* runAcpMcpStdioBridge({
+            endpoint: `http://127.0.0.1:${address.port}/mcp`,
+            authorization: `Bearer ${token}`,
+            input: bridgeInput,
+            output: {
+              write: (chunk) => {
+                bridgeOutput.push(chunk);
+                for (const line of chunk.split("\n")) {
+                  if (line.trim().length === 0) continue;
+                  const parsed = JSON.parse(line) as { id?: number };
+                  if (typeof parsed.id === "number") {
+                    waiters.get(parsed.id)?.();
+                    waiters.delete(parsed.id);
+                  }
+                }
+              },
+            },
+          });
+          return bridgeOutput
+            .join("")
+            .split("\n")
+            .filter((line) => line.trim().length > 0)
+            .map((line) => JSON.parse(line) as { id?: number; method?: string; result?: unknown });
+        });
+
+      for (const { token, expectedInitial, deniedTool, extraCalls } of [
+        {
+          token: "plannerBridge",
+          expectedInitial: plannerDeferred,
+          deniedTool: "ec_verify",
+          extraCalls: [] as ReadonlyArray<{ readonly name: string; readonly args: object }>,
+        },
+        {
+          token: "reviewerBridge",
+          expectedInitial: reviewerDeferred,
+          deniedTool: "ec_ws_replace",
+          extraCalls: [
+            { name: "ec_verify", args: {} },
+            { name: "ec_build_hint", args: { action: "check" } },
+          ],
+        },
+        {
+          token: "coderBridge",
+          expectedInitial: coderDeferred,
+          deniedTool: undefined,
+          extraCalls: [{ name: "ec_build_hint", args: { action: "check" } }],
+        },
+      ]) {
+        const parsedBridge = yield* runBridge(token, [
+          { id: 2, method: "tools/list", params: {} },
+          {
+            id: 3,
+            method: "tools/call",
+            params: { name: "tool_search", arguments: { query: "ec_ws_recent" } },
+          },
+          { id: 4, method: "tools/list", params: {} },
+          { id: 5, method: "tools/call", params: { name: "ec_ws_recent", arguments: {} } },
+          ...(deniedTool === undefined
+            ? []
+            : [{ id: 6, method: "tools/call", params: { name: deniedTool, arguments: {} } }]),
+          ...extraCalls.map((entry, index) => ({
+            id: 7 + index,
+            method: "tools/call",
+            params: { name: entry.name, arguments: entry.args },
+          })),
+        ]);
+        const initialList = parsedBridge.find((entry) => entry.id === 2)?.result as {
+          tools: ReadonlyArray<{ name: string }>;
+        };
+        expect(initialList.tools.map((entry) => entry.name).sort(), `${token} initial`).toEqual(
+          expectedInitial,
+        );
+        expect(
+          parsedBridge.find((entry) => entry.id === 3)?.result,
+          `${token} search`,
+        ).toMatchObject({
+          structuredContent: {
+            tools: [
+              { name: "ec_ws_recent", description: "Lists recently modified workspace files." },
+            ],
+          },
+        });
+        expect(
+          parsedBridge.some((entry) => entry.method === "notifications/tools/list_changed"),
+          `${token} list_changed`,
+        ).toBe(true);
+        const refreshedList = parsedBridge.find((entry) => entry.id === 4)?.result as {
+          tools: ReadonlyArray<{ name: string }>;
+        };
+        expect(refreshedList.tools.map((entry) => entry.name).sort(), `${token} refreshed`).toEqual(
+          [...expectedInitial, "ec_ws_recent"].sort(),
+        );
+        expect(
+          parsedBridge.find((entry) => entry.id === 5)?.result,
+          `${token} recent`,
+        ).toMatchObject({ structuredContent: {} });
+        if (deniedTool !== undefined) {
+          expect(
+            parsedBridge.find((entry) => entry.id === 6)?.result,
+            `${token} denied ${deniedTool}`,
+          ).toMatchObject({
+            isError: true,
+            content: [{ type: "text", text: expect.stringContaining("capability_denied") }],
+          });
+        }
+        for (const [index, entry] of extraCalls.entries()) {
+          expect(
+            parsedBridge.find((item) => item.id === 7 + index)?.result,
+            `${token} extra ${entry.name}`,
+          ).toMatchObject({ structuredContent: {} });
+        }
+      }
+      expect(yield* (yield* session("plannerPeer", false)).listed).toEqual(plannerDeferred);
+      expect(yield* (yield* session("reviewerPeer", false)).listed).toEqual(reviewerDeferred);
+      expect(yield* (yield* session("coderPeer", false)).listed).toEqual(coderDeferred);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
