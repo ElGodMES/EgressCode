@@ -20,11 +20,15 @@ import { serializeScratchpad } from "@egresscode/shared/scratchpad";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
@@ -961,3 +965,532 @@ it.effect(
     );
   },
 );
+
+const encodeExportToJson = Schema.encodeSync(OrchestrationV2ConversationExport);
+
+const collectStreamBytes = (stream: Stream.Stream<Uint8Array>) =>
+  Stream.runCollect(stream).pipe(
+    Effect.map((chunks) => {
+      const list = Array.from(chunks);
+      const total = list.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+      const merged = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of list) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return { chunks: list, merged };
+    }),
+  );
+
+const gatedExportLayer = (
+  projections: ReadonlyArray<OrchestrationV2ThreadProjection>,
+  onReadProjection: (
+    id: ThreadId,
+    load: () => Effect.Effect<OrchestrationV2ThreadProjection, OrchestratorProjectionError>,
+  ) => Effect.Effect<OrchestrationV2ThreadProjection, OrchestratorProjectionError>,
+) => {
+  const threads = new Map(projections.map((value) => [value.thread.id, value]));
+  const findThread = (id: ThreadId) => threads.get(id)?.thread ?? null;
+  const loadProjection = (id: ThreadId) => {
+    const found = threads.get(id);
+    return found === undefined
+      ? Effect.fail(
+          new OrchestratorProjectionError({
+            threadId: id,
+            cause: new ProjectionStore.ProjectionStoreThreadNotFoundError({ threadId: id }),
+          }),
+        )
+      : Effect.succeed(found);
+  };
+  return ConversationExport.layer.pipe(
+    Layer.provideMerge(
+      Layer.mergeAll(
+        Layer.mock(ThreadManagement.ThreadManagementService)({
+          getThreadProjection: (id) => onReadProjection(id, () => loadProjection(id)),
+          getThreadRecords: (id) => loadProjection(id),
+          getThreadShell: (id) => {
+            const thread = findThread(id);
+            return Effect.succeed(thread === null ? null : { ...liveThreadShell(id), ...thread });
+          },
+        }),
+        Layer.mock(ProjectStore.ProjectStoreV2)({
+          get: (id, options) =>
+            Effect.succeed(
+              Option.liftPredicate(
+                project,
+                (row) => row.projectId === id && options?.includeDeleted === true,
+              ),
+            ),
+        }),
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          findThread: (id) => Effect.succeed(findThread(id)),
+        }),
+        Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
+          getEnvironmentId: Effect.succeed(environmentId),
+        }),
+      ),
+    ),
+    Layer.provideMerge(ServerConfig.layerTest(".", { prefix: "conversation-export-gated-" })),
+    Layer.provideMerge(NodeServices.layer),
+  );
+};
+
+it.effect("coalesces concurrent builds for the same thread only while in-flight", () =>
+  Effect.gen(function* () {
+    const threadA = ThreadId.make("sf-thread-a");
+    let buildCalls = 0;
+    const firstStarted = yield* Deferred.make<void>();
+    const releaseFirst = yield* Deferred.make<void>();
+    const layer = gatedExportLayer([projection(threadA)], (_id, load) =>
+      Effect.gen(function* () {
+        buildCalls += 1;
+        if (buildCalls === 1) {
+          yield* Deferred.succeed(firstStarted, undefined);
+          yield* Deferred.await(releaseFirst);
+        }
+        return yield* load();
+      }),
+    );
+
+    yield* Effect.gen(function* () {
+      yield* TestClock.setTime(DateTime.toEpochMillis(at));
+      const service = yield* ConversationExport.ConversationExportService;
+      const firstFiber = yield* Effect.forkChild(service.exportThread(threadA));
+      yield* Deferred.await(firstStarted);
+      const secondFiber = yield* Effect.forkChild(service.exportThread(threadA));
+      const thirdStreamFiber = yield* Effect.forkChild(service.exportThreadStream(threadA));
+      yield* Effect.yieldNow;
+      expect(buildCalls).toBe(1);
+
+      yield* Deferred.succeed(releaseFirst, undefined);
+      const [first, second, thirdStream] = yield* Effect.all([
+        Fiber.join(firstFiber),
+        Fiber.join(secondFiber),
+        Fiber.join(thirdStreamFiber),
+      ]);
+      expect(buildCalls).toBe(1);
+      expect(second).toEqual(first);
+      const { merged } = yield* collectStreamBytes(thirdStream);
+      expect(yield* decodeExportJson(new TextDecoder().decode(merged))).toEqual(first);
+
+      // Completed builds are not cached: a subsequent call starts a fresh build.
+      yield* TestClock.adjust("5 seconds");
+      const fresh = yield* service.exportThread(threadA);
+      expect(buildCalls).toBe(2);
+      expect(fresh.exportedAt).toBe("2026-03-04T05:06:12.000Z");
+      expect(fresh.exportedAt).not.toBe(first.exportedAt);
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
+it.effect("enforces two permits across distinct threads while coalescing per thread", () =>
+  Effect.gen(function* () {
+    const threadA = ThreadId.make("sem-thread-a");
+    const threadB = ThreadId.make("sem-thread-b");
+    const threadC = ThreadId.make("sem-thread-c");
+    const startedA = yield* Deferred.make<void>();
+    const startedB = yield* Deferred.make<void>();
+    const startedC = yield* Deferred.make<void>();
+    const releaseA = yield* Deferred.make<void>();
+    const releaseB = yield* Deferred.make<void>();
+    const releaseC = yield* Deferred.make<void>();
+    const started = new Map<ThreadId, Deferred.Deferred<void>>([
+      [threadA, startedA],
+      [threadB, startedB],
+      [threadC, startedC],
+    ]);
+    const release = new Map<ThreadId, Deferred.Deferred<void>>([
+      [threadA, releaseA],
+      [threadB, releaseB],
+      [threadC, releaseC],
+    ]);
+    const calls = new Map<ThreadId, number>();
+    let activeBuilds = 0;
+    let maxActiveBuilds = 0;
+
+    const layer = gatedExportLayer(
+      [projection(threadA), projection(threadB), projection(threadC)],
+      (id, load) =>
+        Effect.acquireUseRelease(
+          Effect.sync(() => {
+            calls.set(id, (calls.get(id) ?? 0) + 1);
+            activeBuilds += 1;
+            if (activeBuilds > maxActiveBuilds) maxActiveBuilds = activeBuilds;
+          }),
+          () =>
+            Deferred.succeed(started.get(id)!, undefined).pipe(
+              Effect.andThen(Deferred.await(release.get(id)!)),
+              Effect.andThen(load()),
+            ),
+          () =>
+            Effect.sync(() => {
+              activeBuilds -= 1;
+            }),
+        ),
+    );
+
+    yield* Effect.gen(function* () {
+      const service = yield* ConversationExport.ConversationExportService;
+      const a1 = yield* Effect.forkChild(service.exportThread(threadA));
+      const b1 = yield* Effect.forkChild(service.exportThread(threadB));
+      yield* Deferred.await(startedA);
+      yield* Deferred.await(startedB);
+      expect(activeBuilds).toBe(2);
+
+      // Coalesced waiter on A must not need another permit; C callers must wait for a free permit.
+      const a2 = yield* Effect.forkChild(service.exportThread(threadA));
+      const c1 = yield* Effect.forkChild(service.exportThread(threadC));
+      const c2 = yield* Effect.forkChild(service.exportThread(threadC));
+      yield* Effect.yieldNow;
+      expect(calls.get(threadC) ?? 0).toBe(0);
+      expect(maxActiveBuilds).toBe(2);
+
+      yield* Deferred.succeed(releaseA, undefined);
+      const [resA1, resA2] = yield* Effect.all([Fiber.join(a1), Fiber.join(a2)]);
+      expect(resA1.thread.threadId).toBe(threadA);
+      expect(resA2).toEqual(resA1);
+
+      yield* Deferred.await(startedC);
+      expect(activeBuilds).toBe(2);
+      expect(maxActiveBuilds).toBe(2);
+
+      yield* Deferred.succeed(releaseB, undefined);
+      yield* Deferred.succeed(releaseC, undefined);
+      const [resB1, resC1, resC2] = yield* Effect.all([
+        Fiber.join(b1),
+        Fiber.join(c1),
+        Fiber.join(c2),
+      ]);
+      expect(resB1.thread.threadId).toBe(threadB);
+      expect(resC1.thread.threadId).toBe(threadC);
+      expect(resC2).toEqual(resC1);
+      expect(calls.get(threadA)).toBe(1);
+      expect(calls.get(threadB)).toBe(1);
+      expect(calls.get(threadC)).toBe(1);
+      expect(maxActiveBuilds).toBe(2);
+      expect(activeBuilds).toBe(0);
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
+it.effect("cancels shared build only when all waiters leave and releases permits cleanly", () =>
+  Effect.gen(function* () {
+    const threadA = ThreadId.make("cancel-thread-a");
+    const threadB = ThreadId.make("cancel-thread-b");
+    const threadC = ThreadId.make("cancel-thread-c");
+    const aStarted1 = yield* Deferred.make<void>();
+    const aRelease1 = yield* Deferred.make<void>();
+    const aStarted2 = yield* Deferred.make<void>();
+    const aInterrupted2 = yield* Deferred.make<void>();
+    const bStarted = yield* Deferred.make<void>();
+    const bRelease = yield* Deferred.make<void>();
+    const cStarted = yield* Deferred.make<void>();
+    let aCalls = 0;
+
+    const layer = gatedExportLayer(
+      [projection(threadA), projection(threadB), projection(threadC)],
+      (id, load) => {
+        if (id === threadA) {
+          aCalls += 1;
+          const attempt = aCalls;
+          if (attempt === 1) {
+            return Deferred.succeed(aStarted1, undefined).pipe(
+              Effect.andThen(Deferred.await(aRelease1)),
+              Effect.andThen(load()),
+            );
+          }
+          if (attempt === 2) {
+            return Deferred.succeed(aStarted2, undefined).pipe(
+              Effect.andThen(Effect.never),
+              Effect.onInterrupt(() => Deferred.succeed(aInterrupted2, undefined)),
+              Effect.andThen(load()),
+            );
+          }
+          return load();
+        }
+        if (id === threadB) {
+          return Deferred.succeed(bStarted, undefined).pipe(
+            Effect.andThen(Deferred.await(bRelease)),
+            Effect.andThen(load()),
+          );
+        }
+        return Deferred.succeed(cStarted, undefined).pipe(Effect.andThen(load()));
+      },
+    );
+
+    yield* Effect.gen(function* () {
+      const service = yield* ConversationExport.ConversationExportService;
+
+      // Partial cancel: interrupting one waiter must not poison the remaining waiter.
+      const w1 = yield* Effect.forkChild(service.exportThread(threadA));
+      yield* Deferred.await(aStarted1);
+      const w2 = yield* Effect.forkChild(service.exportThread(threadA));
+      yield* Effect.yieldNow;
+      yield* Fiber.interrupt(w1);
+      yield* Deferred.succeed(aRelease1, undefined);
+      expect((yield* Fiber.join(w2)).thread.threadId).toBe(threadA);
+      expect(aCalls).toBe(1);
+
+      // Full cancel: interrupting the last waiter interrupts the build and frees its permit for C.
+      const holdA = yield* Effect.forkChild(service.exportThread(threadA));
+      const holdB = yield* Effect.forkChild(service.exportThread(threadB));
+      yield* Deferred.await(aStarted2);
+      yield* Deferred.await(bStarted);
+      const waitC = yield* Effect.forkChild(service.exportThread(threadC));
+      yield* Effect.yieldNow;
+      expect(yield* Deferred.isDone(cStarted)).toBe(false);
+
+      yield* Fiber.interrupt(holdA);
+      yield* Deferred.await(aInterrupted2);
+      yield* Deferred.await(cStarted);
+      expect((yield* Fiber.join(waitC)).thread.threadId).toBe(threadC);
+
+      // A subsequent call on A starts fresh without poisoning.
+      const recoveredA = yield* service.exportThread(threadA);
+      expect(recoveredA.thread.threadId).toBe(threadA);
+      expect(aCalls).toBe(3);
+
+      yield* Deferred.succeed(bRelease, undefined);
+      expect((yield* Fiber.join(holdB)).thread.threadId).toBe(threadB);
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
+it.effect("recovers cleanly after typed failures and defects without poisoning later callers", () =>
+  Effect.gen(function* () {
+    const threadA = ThreadId.make("fail-thread-a");
+    let attempt = 0;
+    const failStarted = yield* Deferred.make<void>();
+    const failRelease = yield* Deferred.make<void>();
+    const defectStarted = yield* Deferred.make<void>();
+    const defectRelease = yield* Deferred.make<void>();
+
+    const layer = gatedExportLayer([projection(threadA)], (id, load) =>
+      Effect.gen(function* () {
+        attempt += 1;
+        if (attempt === 1) {
+          yield* Deferred.succeed(failStarted, undefined);
+          yield* Deferred.await(failRelease);
+          return yield* new OrchestratorProjectionError({
+            threadId: id,
+            cause: new Error("transient sqlite failure"),
+          });
+        }
+        if (attempt === 2) {
+          yield* Deferred.succeed(defectStarted, undefined);
+          yield* Deferred.await(defectRelease);
+          return yield* Effect.die(new Error("unexpected export defect"));
+        }
+        return yield* load();
+      }),
+    );
+
+    yield* Effect.gen(function* () {
+      const service = yield* ConversationExport.ConversationExportService;
+
+      const f1 = yield* Effect.forkChild(Effect.flip(service.exportThread(threadA)));
+      yield* Deferred.await(failStarted);
+      const f2 = yield* Effect.forkChild(Effect.flip(service.exportThread(threadA)));
+      yield* Effect.yieldNow;
+      yield* Deferred.succeed(failRelease, undefined);
+      const [err1, err2] = yield* Effect.all([Fiber.join(f1), Fiber.join(f2)]);
+      expect(err1._tag).toBe("OrchestratorProjectionError");
+      expect(err2._tag).toBe("OrchestratorProjectionError");
+
+      const d1 = yield* Effect.forkChild(Effect.exit(service.exportThread(threadA)));
+      yield* Deferred.await(defectStarted);
+      const d2 = yield* Effect.forkChild(Effect.exit(service.exportThread(threadA)));
+      yield* Effect.yieldNow;
+      yield* Deferred.succeed(defectRelease, undefined);
+      const [exit1, exit2] = yield* Effect.all([Fiber.join(d1), Fiber.join(d2)]);
+      expect(Exit.isFailure(exit1)).toBe(true);
+      expect(Exit.isFailure(exit2)).toBe(true);
+
+      const recovered = yield* service.exportThread(threadA);
+      expect(recovered.thread.threadId).toBe(threadA);
+      expect(attempt).toBe(3);
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
+it.effect(
+  "streams exact schema-encoded UTF-8 JSON across small chunk, surrogate, and escape boundaries",
+  () =>
+    Effect.gen(function* () {
+      const childId = ThreadId.make("stream-child");
+      const subagent = decodeSubagent({
+        id: "sub-stream",
+        threadId: rootId,
+        runId: null,
+        parentNodeId: "parent-node-stream",
+        origin: "app_owned",
+        createdBy: "agent",
+        driver: "codex",
+        providerInstanceId: "codex",
+        providerThreadId: null,
+        childThreadId: childId,
+        nativeTaskRef: null,
+        title: 'Child "界" 🚀',
+        prompt: "Inspect \u0000\b\t\n\f\r\\ edges",
+        model: null,
+        status: "completed",
+        result: "Done",
+        startedAt: at,
+        completedAt: finished,
+        updatedAt: finished,
+      });
+      // Place surrogate pairs, lone surrogates, 3-byte chars, and escapes across 5-char slices.
+      const trickyText =
+        'aaaa🚀bbbb界cccc\uD800dddd\uDC00eeee"\\\u0000\u001f\b\t\n\f\rffff🎉🚀界بيئة';
+      const rootRows = [
+        itemRow(rootId, 0, {
+          type: "dynamic_tool",
+          toolName: "tricky",
+          input: { text: trickyText, edgeNumbers: [0, 1.5, -42, 1e10] },
+          output: {
+            nested: [trickyText, null, true, false],
+            text: trickyText.repeat(3),
+          },
+        }),
+        itemRow(rootId, 1, {
+          type: "subagent",
+          subagentId: subagent.id,
+          childThreadId: childId,
+          driver: subagent.driver,
+          origin: subagent.origin,
+          providerInstanceId: subagent.providerInstanceId,
+          prompt: subagent.prompt,
+          result: subagent.result,
+        }),
+      ];
+      const childRows = [
+        itemRow(childId, 0, { type: "reasoning", text: trickyText, streaming: false }),
+      ];
+      const root = projection(rootId, {
+        subagents: [subagent],
+        visibleTurnItems: rootRows,
+      });
+      const child = projection(childId, { visibleTurnItems: childRows });
+
+      yield* Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(at));
+        const fs = yield* FileSystem.FileSystem;
+        const scope = yield* teamScratchpadScope(rootId);
+        yield* fs.makeDirectory(scope.dir, { recursive: true });
+        yield* fs.writeFileString(
+          scope.scratchpadPath,
+          serializeScratchpad({ checklist: [], notes: `Notes ${trickyText}` }),
+        );
+        yield* fs.writeFileString(
+          scope.checklistPath,
+          serializeScratchpad({
+            checklist: [
+              {
+                id: "chk_stream",
+                text: `Checklist ${trickyText}`,
+                status: "completed",
+                owner: "coder",
+              },
+            ],
+            notes: "",
+          }),
+        );
+
+        const service = yield* ConversationExport.ConversationExportService;
+        const exported = yield* service.exportThread(rootId);
+        const expectedBytes = new TextEncoder().encode(
+          JSON.stringify(encodeExportToJson(exported)),
+        );
+
+        for (const options of [{ chunkBytes: 17, stringSliceChars: 5 }, undefined] as const) {
+          const { chunks, merged } = yield* collectStreamBytes(
+            ConversationExport.streamConversationExportJson(exported, options),
+          );
+          if (options !== undefined) {
+            expect(chunks.length).toBeGreaterThan(20);
+          }
+          const fatalDecoder = new TextDecoder("utf-8", { fatal: true });
+          for (const chunk of chunks) {
+            expect(() => fatalDecoder.decode(chunk)).not.toThrow();
+          }
+          expect(merged).toEqual(expectedBytes);
+          expect(yield* decodeExportJson(fatalDecoder.decode(merged))).toEqual(exported);
+        }
+      }).pipe(Effect.provide(exportLayer([root, child])));
+    }),
+);
+
+it.effect("provides independent streams so cancelling one consumer leaves another intact", () => {
+  const bigText = "independent-stream-chunk-界🚀\n".repeat(4_000);
+  const root = projection(rootId, {
+    visibleTurnItems: [
+      itemRow(rootId, 0, { type: "reasoning", text: bigText, streaming: false }),
+      itemRow(rootId, 1, { type: "reasoning", text: bigText, streaming: false }),
+    ],
+  });
+
+  return Effect.gen(function* () {
+    const service = yield* ConversationExport.ConversationExportService;
+    const expected = yield* service.exportThread(rootId);
+    const [streamA, streamB] = yield* Effect.all(
+      [service.exportThreadStream(rootId), service.exportThreadStream(rootId)],
+      { concurrency: "unbounded" },
+    );
+
+    const firstChunkOnly = yield* streamA.pipe(Stream.take(1), Stream.runCollect);
+    expect(Array.from(firstChunkOnly)).toHaveLength(1);
+
+    const { chunks, merged } = yield* collectStreamBytes(streamB);
+    expect(chunks.length).toBeGreaterThan(2);
+    expect(
+      yield* decodeExportJson(new TextDecoder("utf-8", { fatal: true }).decode(merged)),
+    ).toEqual(expected);
+  }).pipe(Effect.provide(exportLayer([root])));
+});
+
+it.effect("enforces the exact 64 MiB byte boundary before returning a stream", () => {
+  const maxBytes = 64 * 1024 * 1024;
+  const makeRoot = (text: string) =>
+    projection(rootId, {
+      visibleTurnItems: [itemRow(rootId, 0, { type: "reasoning", text, streaming: false })],
+    });
+
+  return Effect.gen(function* () {
+    yield* TestClock.setTime(DateTime.toEpochMillis(at));
+    const emptyBase = yield* Effect.gen(function* () {
+      const service = yield* ConversationExport.ConversationExportService;
+      return yield* service.exportThread(rootId);
+    }).pipe(Effect.provide(exportLayer([makeRoot("")])));
+
+    const baseBytes = Buffer.byteLength(JSON.stringify(encodeExportToJson(emptyBase)), "utf8");
+    const exactText = "界" + "x".repeat(maxBytes - baseBytes - 3);
+
+    yield* Effect.gen(function* () {
+      yield* TestClock.setTime(DateTime.toEpochMillis(at));
+      const service = yield* ConversationExport.ConversationExportService;
+      const stream = yield* service.exportThreadStream(rootId);
+      let totalBytes = 0;
+      let chunkCount = 0;
+      const fatalDecoder = new TextDecoder("utf-8", { fatal: true });
+      yield* Stream.runForEach(stream, (chunk) =>
+        Effect.sync(() => {
+          totalBytes += chunk.byteLength;
+          chunkCount += 1;
+          fatalDecoder.decode(chunk);
+        }),
+      );
+      expect(totalBytes).toBe(maxBytes);
+      expect(chunkCount).toBeGreaterThan(500);
+    }).pipe(Effect.provide(exportLayer([makeRoot(exactText)])));
+
+    const tooLargeError = yield* Effect.gen(function* () {
+      yield* TestClock.setTime(DateTime.toEpochMillis(at));
+      const service = yield* ConversationExport.ConversationExportService;
+      return yield* Effect.flip(service.exportThreadStream(rootId));
+    }).pipe(Effect.provide(exportLayer([makeRoot(`${exactText}x`)])));
+    expect(tooLargeError).toEqual(
+      new ConversationExport.ThreadExportTooLargeError({ threadId: rootId }),
+    );
+  });
+});

@@ -8,6 +8,8 @@ import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
+import * as HttpBody from "effect/http/HttpBody";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import {
@@ -258,7 +260,7 @@ export const layer = HttpApiBuilder.group(
         Effect.fn("environment.orchestration.threadExport")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
           yield* requireEnvironmentScope(AuthOrchestrationReadScope);
-          return yield* conversationExport.exportThread(args.params.threadId).pipe(
+          const stream = yield* conversationExport.exportThreadStream(args.params.threadId).pipe(
             traceLocalHandlerWork,
             Effect.catch(
               Effect.fnUntraced(function* (error) {
@@ -274,6 +276,9 @@ export const layer = HttpApiBuilder.group(
                 );
               }),
             ),
+          );
+          return HttpServerResponse.empty({ status: 200 }).pipe(
+            HttpServerResponse.setBody(HttpBody.stream(stream, "application/json")),
           );
         }),
       )

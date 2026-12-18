@@ -252,6 +252,94 @@ it.effect("serves a canonical conversation export with read scope and typed erro
   }),
 );
 
+it.effect(
+  "streams multi-chunk conversation JSON over HTTP with independent readers and direct-service parity",
+  () =>
+    Effect.gen(function* () {
+      const { services, eventSink, handler } = yield* serveOrchestrationHttp(() => true);
+      const largeOutput = "streamed-http-export-chunk-界🚀\n".repeat(3_500);
+      const largeItems = items.slice(0, 3).map((item, position) => ({
+        ...item,
+        output: `${position}:${largeOutput}`,
+      }));
+      yield* eventSink.write({
+        events: largeItems.map((item, index) => ({
+          id: EventId.make(`stream-export-${index}`),
+          type: "turn-item.updated" as const,
+          threadId: thread.id,
+          occurredAt: now,
+          payload: item,
+        })),
+      });
+
+      const requestExport = () =>
+        Effect.promise(() =>
+          handler(
+            new Request(`http://localhost/api/orchestration/threads/${thread.id}/export`, {
+              headers: { [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT },
+            }),
+          ),
+        );
+
+      const [responseA, responseB] = yield* Effect.all([requestExport(), requestExport()], {
+        concurrency: "unbounded",
+      });
+      expect(responseA.status).toBe(200);
+      expect(responseB.status).toBe(200);
+      expect(responseA.headers.get("content-type")).toContain("application/json");
+      expect(responseB.headers.get("content-type")).toContain("application/json");
+      expect(responseA.body).not.toBeNull();
+      expect(responseB.body).not.toBeNull();
+
+      // Cancel reader A after its first chunk; reader B must still stream every chunk cleanly.
+      const readerA = responseA.body!.getReader();
+      const firstA = yield* Effect.promise(() => readerA.read());
+      expect(firstA.done).toBe(false);
+      expect(firstA.value!.byteLength).toBeGreaterThan(0);
+      yield* Effect.promise(() => readerA.cancel("client aborted"));
+
+      const readerB = responseB.body!.getReader();
+      const chunksB: Array<Uint8Array> = [];
+      const fatalDecoder = new TextDecoder("utf-8", { fatal: true });
+      while (true) {
+        const next = yield* Effect.promise(() => readerB.read());
+        if (next.done) break;
+        expect(() => fatalDecoder.decode(next.value)).not.toThrow();
+        chunksB.push(next.value);
+      }
+      expect(chunksB.length).toBeGreaterThan(2);
+
+      const merged = new Uint8Array(chunksB.reduce((sum, chunk) => sum + chunk.byteLength, 0));
+      let offset = 0;
+      for (const chunk of chunksB) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      const httpDecoded = yield* decodeExport(JSON.parse(fatalDecoder.decode(merged)));
+
+      const direct = yield* Effect.gen(function* () {
+        const service = yield* ConversationExportService.ConversationExportService;
+        return yield* service.exportThread(thread.id);
+      }).pipe(
+        Effect.provide(
+          ConversationExportService.layer.pipe(
+            Layer.provide(ProjectionStore.layer),
+            Layer.provide(
+              Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
+                getEnvironmentId: Effect.succeed(environmentId),
+              }),
+            ),
+            Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "export-parity-" })),
+            Layer.provide(Layer.succeedContext(services)),
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
+      );
+
+      expect({ ...httpDecoded, exportedAt: direct.exportedAt }).toEqual(direct);
+    }),
+);
+
 it.effect("exports full history with size, scope, and missing-thread checks", () =>
   Effect.gen(function* () {
     let allowed = true;

@@ -1,14 +1,15 @@
 import {
+  ConversationExportItem,
+  ConversationExportThreadNode,
+  ConversationExportTurn,
   DEFAULT_AGENT_ROLES,
   isDelegatedAppThread,
   latestProviderTurnForAttempt,
+  OrchestrationV2ThreadScratchpadItem,
   PROVIDER_DISPLAY_NAMES,
   ProviderDriverKind,
   ThreadId,
   type ConversationExportChild,
-  type ConversationExportItem,
-  type ConversationExportThreadNode,
-  type ConversationExportTurn,
   type OrchestrationV2AppThread,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2ConversationExport,
@@ -20,11 +21,14 @@ import { modelSelectionsEqual } from "@egresscode/shared/model";
 import { omitToolOutputImageData } from "@egresscode/shared/toolOutput";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import {
@@ -62,8 +66,284 @@ export class ConversationExportService extends Context.Service<
     readonly exportThread: (
       threadId: ThreadId,
     ) => Effect.Effect<OrchestrationV2ConversationExport, ExportError>;
+    readonly exportThreadStream: (
+      threadId: ThreadId,
+    ) => Effect.Effect<Stream.Stream<Uint8Array>, ExportError>;
   }
 >()("ec/orchestration-v2/ConversationExportService") {}
+
+const EXPORT_STREAM_CHUNK_BYTES = 64 * 1024;
+const EXPORT_STRING_SLICE_CHARS = 16 * 1024;
+const textEncoder = new TextEncoder();
+
+const encodeThreadNodeHeader = Schema.encodeSync(Schema.toCodecJson(ConversationExportThreadNode));
+const encodeTurnHeader = Schema.encodeSync(Schema.toCodecJson(ConversationExportTurn));
+const encodeExportItem = Schema.encodeSync(Schema.toCodecJson(ConversationExportItem));
+const encodeChecklistItem = Schema.encodeSync(
+  Schema.toCodecJson(OrchestrationV2ThreadScratchpadItem),
+);
+
+interface ChunkWriter {
+  readonly buffer: Uint8Array;
+  offset: number;
+  readonly chunkBytes: number;
+}
+
+function isJsonOmitted(value: unknown): boolean {
+  const type = typeof value;
+  return type === "undefined" || type === "function" || type === "symbol";
+}
+
+function resolveToJson(value: unknown, key: string): unknown {
+  if (
+    typeof value === "object" &&
+    value !== null &&
+    "toJSON" in value &&
+    typeof value.toJSON === "function"
+  ) {
+    return value.toJSON(key);
+  }
+  return value;
+}
+
+function* writeText(writer: ChunkWriter, text: string): Generator<Uint8Array> {
+  if (text.length === 0) return;
+  let remaining = text;
+  while (remaining.length > 0) {
+    const target = writer.buffer.subarray(writer.offset);
+    const { read, written } = textEncoder.encodeInto(remaining, target);
+    writer.offset += written;
+    if (read < remaining.length) {
+      if (writer.offset > 0) {
+        yield writer.buffer.slice(0, writer.offset);
+        writer.offset = 0;
+      } else {
+        const codePoint = remaining.codePointAt(0);
+        const step = codePoint !== undefined && codePoint > 0xffff ? 2 : 1;
+        yield textEncoder.encode(remaining.slice(0, step));
+        remaining = remaining.slice(step);
+        continue;
+      }
+      remaining = remaining.slice(read);
+    } else {
+      if (writer.offset >= writer.chunkBytes) {
+        yield writer.buffer.slice(0, writer.offset);
+        writer.offset = 0;
+      }
+      break;
+    }
+  }
+}
+
+function* writeJsonString(
+  writer: ChunkWriter,
+  value: string,
+  sliceChars: number,
+): Generator<Uint8Array> {
+  if (value.length <= sliceChars) {
+    yield* writeText(writer, JSON.stringify(value));
+    return;
+  }
+  yield* writeText(writer, '"');
+  let index = 0;
+  while (index < value.length) {
+    let end = Math.min(index + sliceChars, value.length);
+    if (end < value.length) {
+      // Keep surrogate pairs intact across slices so lone vs paired escaping matches JSON.stringify.
+      const last = value.charCodeAt(end - 1);
+      if (last >= 0xd800 && last <= 0xdbff) {
+        end -= 1;
+      }
+    }
+    const escaped = JSON.stringify(value.slice(index, end));
+    yield* writeText(writer, escaped.slice(1, -1));
+    index = end;
+  }
+  yield* writeText(writer, '"');
+}
+
+function* writeResolvedJsonValue(
+  writer: ChunkWriter,
+  value: unknown,
+  sliceChars: number,
+): Generator<Uint8Array> {
+  if (value === null || isJsonOmitted(value)) {
+    yield* writeText(writer, "null");
+    return;
+  }
+  switch (typeof value) {
+    case "boolean":
+      yield* writeText(writer, value ? "true" : "false");
+      return;
+    case "number":
+      yield* writeText(writer, Number.isFinite(value) ? String(value) : "null");
+      return;
+    case "string":
+      yield* writeJsonString(writer, value, sliceChars);
+      return;
+    case "bigint":
+      throw new TypeError("Cannot serialize a BigInt");
+  }
+  if (Array.isArray(value)) {
+    yield* writeText(writer, "[");
+    for (let index = 0; index < value.length; index++) {
+      if (index > 0) yield* writeText(writer, ",");
+      yield* writeResolvedJsonValue(writer, resolveToJson(value[index], String(index)), sliceChars);
+    }
+    yield* writeText(writer, "]");
+    return;
+  }
+  yield* writeText(writer, "{");
+  const record = value as Record<string, unknown>;
+  let wrote = false;
+  for (const property of Object.keys(record)) {
+    const propertyValue = resolveToJson(record[property], property);
+    if (isJsonOmitted(propertyValue)) continue;
+    if (wrote) yield* writeText(writer, ",");
+    wrote = true;
+    yield* writeJsonString(writer, property, sliceChars);
+    yield* writeText(writer, ":");
+    yield* writeResolvedJsonValue(writer, propertyValue, sliceChars);
+  }
+  yield* writeText(writer, "}");
+}
+
+function* writeObjectProperties(
+  writer: ChunkWriter,
+  record: Record<string, unknown>,
+  sliceChars: number,
+  skipKey?: string,
+): Generator<Uint8Array, boolean> {
+  let wrote = false;
+  for (const property of Object.keys(record)) {
+    if (property === skipKey) continue;
+    const propertyValue = resolveToJson(record[property], property);
+    if (isJsonOmitted(propertyValue)) continue;
+    if (wrote) yield* writeText(writer, ",");
+    wrote = true;
+    yield* writeJsonString(writer, property, sliceChars);
+    yield* writeText(writer, ":");
+    yield* writeResolvedJsonValue(writer, propertyValue, sliceChars);
+  }
+  return wrote;
+}
+
+function* writeTurn(
+  writer: ChunkWriter,
+  turn: ConversationExportTurn,
+  sliceChars: number,
+): Generator<Uint8Array> {
+  const encoded = encodeTurnHeader({ ...turn, items: [] }) as Record<string, unknown>;
+  yield* writeText(writer, "{");
+  const wrote = yield* writeObjectProperties(writer, encoded, sliceChars, "items");
+  yield* writeText(writer, wrote ? ',"items":[' : '"items":[');
+  for (let index = 0; index < turn.items.length; index++) {
+    if (index > 0) yield* writeText(writer, ",");
+    const item = turn.items[index]!;
+    if (item.type === "subagent" && item.childExport?.status === "exported") {
+      const { childExport, ...itemWithoutChild } = item;
+      const encodedItem = encodeExportItem(itemWithoutChild) as Record<string, unknown>;
+      yield* writeText(writer, "{");
+      const wroteItem = yield* writeObjectProperties(writer, encodedItem, sliceChars);
+      yield* writeText(
+        writer,
+        wroteItem
+          ? ',"childExport":{"status":"exported","thread":'
+          : '"childExport":{"status":"exported","thread":',
+      );
+      yield* writeThreadNode(writer, childExport.thread, sliceChars);
+      yield* writeText(writer, "}}");
+    } else {
+      const encodedItem = encodeExportItem(item);
+      yield* writeResolvedJsonValue(writer, resolveToJson(encodedItem, ""), sliceChars);
+    }
+  }
+  yield* writeText(writer, "]}");
+}
+
+function* writeThreadNode(
+  writer: ChunkWriter,
+  node: ConversationExportThreadNode,
+  sliceChars: number,
+): Generator<Uint8Array> {
+  const encoded = encodeThreadNodeHeader({ ...node, turns: [] }) as Record<string, unknown>;
+  yield* writeText(writer, "{");
+  const wrote = yield* writeObjectProperties(writer, encoded, sliceChars, "turns");
+  yield* writeText(writer, wrote ? ',"turns":[' : '"turns":[');
+  for (let index = 0; index < node.turns.length; index++) {
+    if (index > 0) yield* writeText(writer, ",");
+    yield* writeTurn(writer, node.turns[index]!, sliceChars);
+  }
+  yield* writeText(writer, "]}");
+}
+
+function* iterateConversationExportJsonBytes(
+  data: OrchestrationV2ConversationExport,
+  chunkBytes: number,
+  sliceChars: number,
+): Generator<Uint8Array> {
+  const writer: ChunkWriter = {
+    buffer: new Uint8Array(chunkBytes),
+    offset: 0,
+    chunkBytes,
+  };
+  yield* writeText(writer, '{"schemaVersion":1,"exportedAt":');
+  yield* writeJsonString(writer, data.exportedAt, sliceChars);
+  yield* writeText(writer, ',"environmentId":');
+  yield* writeJsonString(writer, data.environmentId, sliceChars);
+  yield* writeText(writer, ',"thread":');
+  yield* writeThreadNode(writer, data.thread, sliceChars);
+  yield* writeText(writer, ',"teamWorkspace":');
+  if (data.teamWorkspace === null) {
+    yield* writeText(writer, "null");
+  } else {
+    yield* writeText(writer, '{"checklist":[');
+    for (let index = 0; index < data.teamWorkspace.checklist.length; index++) {
+      if (index > 0) yield* writeText(writer, ",");
+      const encodedEntry = encodeChecklistItem(data.teamWorkspace.checklist[index]!);
+      yield* writeResolvedJsonValue(writer, resolveToJson(encodedEntry, ""), sliceChars);
+    }
+    yield* writeText(writer, '],"notes":');
+    yield* writeJsonString(writer, data.teamWorkspace.notes, sliceChars);
+    yield* writeText(writer, "}");
+  }
+  yield* writeText(writer, "}");
+  if (writer.offset > 0) {
+    yield writer.buffer.slice(0, writer.offset);
+    writer.offset = 0;
+  }
+}
+
+export function streamConversationExportJson(
+  data: OrchestrationV2ConversationExport,
+  options?: {
+    readonly chunkBytes?: number;
+    readonly stringSliceChars?: number;
+  },
+): Stream.Stream<Uint8Array> {
+  const chunkBytes = Math.max(4, Math.floor(options?.chunkBytes ?? EXPORT_STREAM_CHUNK_BYTES));
+  const stringSliceChars = Math.max(
+    2,
+    Math.floor(options?.stringSliceChars ?? EXPORT_STRING_SLICE_CHARS),
+  );
+  return Stream.suspend(() => {
+    const iterator = iterateConversationExportJsonBytes(data, chunkBytes, stringSliceChars);
+    return Stream.unfold(iterator, (current) =>
+      Effect.flatMap(Effect.yieldNow, () =>
+        Effect.sync(() => {
+          const next = current.next();
+          return next.done ? undefined : ([next.value, current] as const);
+        }),
+      ),
+    ).pipe(
+      Stream.ensuring(
+        Effect.sync(() => {
+          iterator.return(undefined);
+        }),
+      ),
+    );
+  });
+}
 
 type SourceRecords = ProjectionStore.ProjectionRecords<
   "runs" | "attempts" | "providerTurns" | "providerThreads" | "subagents" | "messages"
@@ -252,6 +532,13 @@ function estimateJsonUtf8Bytes(value: unknown, key = ""): number {
   return bytes;
 }
 
+interface InFlightExport {
+  readonly done: Deferred.Deferred<OrchestrationV2ConversationExport, ExportError>;
+  fiber: Fiber.Fiber<void, never> | undefined;
+  waiters: number;
+  settled: boolean;
+}
+
 const make = Effect.gen(function* () {
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
   const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
@@ -260,8 +547,9 @@ const make = Effect.gen(function* () {
   const scratchpadContext =
     yield* Effect.context<Effect.Services<ReturnType<typeof readFullTeamScratchpad>>>();
   const permits = yield* Semaphore.make(2);
+  const inFlight = new Map<ThreadId, InFlightExport>();
 
-  const exportThread = Effect.fn("ConversationExportService.exportThread")(function* (
+  const buildThreadExport = Effect.fn("ConversationExportService.buildThreadExport")(function* (
     threadId: ThreadId,
   ) {
     const environmentId = yield* environment.getEnvironmentId;
@@ -330,7 +618,7 @@ const make = Effect.gen(function* () {
         delegatedFrom: thread.delegatedFrom,
         turns,
       };
-      yield* charge(node);
+      yield* charge(encodeThreadNodeHeader(node));
 
       const parentId =
         thread.lineage.relationshipToParent === "subagent" ? thread.lineage.parentThreadId : null;
@@ -375,7 +663,7 @@ const make = Effect.gen(function* () {
               : turnMetadata(run, source, sourceId === id ? roleOwner : source.thread)),
             items,
           };
-          yield* charge(turn, Number(turns.length > 0));
+          yield* charge(encodeTurnHeader(turn), Number(turns.length > 0));
           turns.push(turn);
           current = { sourceId, turn, items };
         }
@@ -411,10 +699,11 @@ const make = Effect.gen(function* () {
                   childExport = { status: "deleted", threadId: childId };
                 } else {
                   exportedChildThreadIds.add(childId);
-                  // Charge the wrapper before descending and replace its null with the child's byte count.
+                  // Charge the encoded wrapper before descending so the limit matches streamed JSON bytes.
                   yield* charge(
-                    { ...item, subagent, childExport: { status: "exported", thread: null } },
-                    Number(current.items.length > 0) - "null".length,
+                    encodeExportItem({ ...item, subagent }),
+                    Number(current.items.length > 0) +
+                      ',"childExport":{"status":"exported","thread":}'.length,
                   );
                   const childNode = yield* exportNode(childProjection, source.thread, subagent);
                   current.items.push({
@@ -431,7 +720,7 @@ const make = Effect.gen(function* () {
               subagent,
               ...(childExport === undefined ? {} : { childExport }),
             };
-            yield* charge(enriched, Number(current.items.length > 0));
+            yield* charge(encodeExportItem(enriched), Number(current.items.length > 0));
             current.items.push(enriched);
             continue;
           }
@@ -440,7 +729,7 @@ const make = Effect.gen(function* () {
           item.type === "dynamic_tool" && item.output !== undefined
             ? { ...item, output: omitToolOutputImageData(item.output) }
             : item;
-        yield* charge(exportItem, Number(current.items.length > 0));
+        yield* charge(encodeExportItem(exportItem), Number(current.items.length > 0));
         current.items.push(exportItem);
       }
       visited.delete(id);
@@ -457,11 +746,85 @@ const make = Effect.gen(function* () {
       Effect.provideContext(scratchpadContext),
     );
     const teamWorkspace = exists ? { checklist, notes } : null;
-    yield* charge(teamWorkspace);
+    yield* charge(
+      teamWorkspace === null
+        ? null
+        : {
+            checklist: teamWorkspace.checklist.map((entry) => encodeChecklistItem(entry)),
+            notes: teamWorkspace.notes,
+          },
+    );
     return { ...header, thread, teamWorkspace };
-  }, permits.withPermits(1));
+  });
 
-  return ConversationExportService.of({ exportThread });
+  const exportThread = Effect.fn("ConversationExportService.exportThread")(function* (
+    threadId: ThreadId,
+  ) {
+    return yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        let entry = inFlight.get(threadId);
+        if (entry === undefined) {
+          const done = yield* Deferred.make<OrchestrationV2ConversationExport, ExportError>();
+          entry = inFlight.get(threadId);
+          if (entry === undefined) {
+            const created: InFlightExport = {
+              done,
+              fiber: undefined,
+              waiters: 1,
+              settled: false,
+            };
+            inFlight.set(threadId, created);
+            // Force inner build interruptibility because forkDetach inherits our uninterruptible mask.
+            const runBuild = Effect.uninterruptible(
+              Effect.interruptible(permits.withPermits(1)(buildThreadExport(threadId))).pipe(
+                Effect.exit,
+                Effect.flatMap((exit) =>
+                  Effect.sync(() => {
+                    created.settled = true;
+                    if (inFlight.get(threadId) === created) {
+                      inFlight.delete(threadId);
+                    }
+                    Deferred.doneUnsafe(done, exit);
+                  }),
+                ),
+              ),
+            );
+            created.fiber = yield* Effect.forkDetach(runBuild);
+            entry = created;
+          } else {
+            entry.waiters += 1;
+          }
+        } else {
+          entry.waiters += 1;
+        }
+
+        const active = entry;
+        return yield* restore(Deferred.await(active.done)).pipe(
+          Effect.onInterrupt(() =>
+            Effect.suspend(() => {
+              active.waiters -= 1;
+              if (active.waiters === 0 && !active.settled) {
+                if (inFlight.get(threadId) === active) {
+                  inFlight.delete(threadId);
+                }
+                return active.fiber === undefined ? Effect.void : Fiber.interrupt(active.fiber);
+              }
+              return Effect.void;
+            }),
+          ),
+        );
+      }),
+    );
+  });
+
+  const exportThreadStream = Effect.fn("ConversationExportService.exportThreadStream")(function* (
+    threadId: ThreadId,
+  ) {
+    const exported = yield* exportThread(threadId);
+    return streamConversationExportJson(exported);
+  });
+
+  return ConversationExportService.of({ exportThread, exportThreadStream });
 });
 
 export const layer = Layer.effect(ConversationExportService, make);
