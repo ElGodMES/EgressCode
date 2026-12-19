@@ -44,6 +44,7 @@ import * as ElectronMenu from "../../electron/ElectronMenu.ts";
 import * as ElectronShell from "../../electron/ElectronShell.ts";
 import * as ElectronTheme from "../../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../../electron/ElectronWindow.ts";
+import * as DesktopWindow from "../../window/DesktopWindow.ts";
 import * as Electron from "electron";
 import { msg } from "gt-i18n";
 import * as MacPermissions from "../../permissions/MacPermissions.ts";
@@ -148,6 +149,67 @@ export const getWindowFullscreenState = DesktopIpc.makeSyncIpcMethod({
     return Option.isSome(window) && window.value.isFullScreen();
   }),
 });
+
+export const prepareThreadPopout = DesktopIpc.makeSyncIpcMethod({
+  channel: IpcChannels.PREPARE_THREAD_POPOUT_CHANNEL,
+  result: Schema.NullOr(Schema.String),
+  handler: Effect.fn("desktop.ipc.window.prepareThreadPopout")(function* () {
+    const desktopWindow = yield* DesktopWindow.DesktopWindow;
+    if (desktopWindow.prepareThreadPopout === undefined) return null;
+    return yield* desktopWindow.prepareThreadPopout;
+  }),
+});
+
+export const installRevealThreadPopout = Effect.fn("desktop.ipc.window.installRevealThreadPopout")(
+  function* (ipcMain: Pick<Electron.IpcMain, "removeAllListeners" | "on"> = Electron.ipcMain) {
+    const electronWindow = yield* ElectronWindow.ElectronWindow;
+    const desktopWindow = yield* DesktopWindow.DesktopWindow;
+    const context = yield* Effect.context<never>();
+    const runSync = Effect.runSyncWith(context);
+
+    // DesktopIpc.handleSync takes no payload or event; keep the same main top-frame trust check here.
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        ipcMain.removeAllListeners(IpcChannels.REVEAL_THREAD_POPOUT_CHANNEL);
+        ipcMain.on(
+          IpcChannels.REVEAL_THREAD_POPOUT_CHANNEL,
+          (event: Electron.IpcMainEvent, rawFrameName: unknown) => {
+            try {
+              const main = runSync(electronWindow.main);
+              const isTrustedMainSender =
+                Option.isSome(main) &&
+                main.value.webContents.id === event.sender.id &&
+                main.value.webContents.mainFrame === event.senderFrame;
+              if (!isTrustedMainSender) {
+                runSync(
+                  Effect.logWarning("Rejected sync IPC from an untrusted sender.").pipe(
+                    Effect.annotateLogs({ channel: IpcChannels.REVEAL_THREAD_POPOUT_CHANNEL }),
+                  ),
+                );
+                event.returnValue = undefined;
+                return;
+              }
+              if (
+                typeof rawFrameName !== "string" ||
+                desktopWindow.revealThreadPopout === undefined
+              ) {
+                event.returnValue = false;
+                return;
+              }
+              event.returnValue = runSync(desktopWindow.revealThreadPopout(rawFrameName));
+            } catch {
+              event.returnValue = false;
+            }
+          },
+        );
+      }),
+      () =>
+        Effect.sync(() => {
+          ipcMain.removeAllListeners(IpcChannels.REVEAL_THREAD_POPOUT_CHANNEL);
+        }),
+    );
+  },
+);
 
 export const getLocalEnvironmentBootstraps = DesktopIpc.makeSyncIpcMethod({
   channel: IpcChannels.GET_LOCAL_ENVIRONMENT_BOOTSTRAPS_CHANNEL,

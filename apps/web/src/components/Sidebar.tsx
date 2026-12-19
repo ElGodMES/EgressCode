@@ -10,6 +10,11 @@ import {
   moveThreadContextDrag as moveThreadContextDragGhost,
 } from "./chat/threadContextDrag";
 import { discardComposerDraft } from "../lib/discardComposerDraft";
+import {
+  canOpenThreadPopouts,
+  openThreadPopout,
+  threadPopoutDenialDescription,
+} from "../lib/threadPopout";
 import { requestCustomSnooze } from "./CustomSnoozeDialog";
 import { useAtomValue } from "@effect/atom-react";
 import * as Option from "effect/Option";
@@ -2671,6 +2676,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 threadRef.environmentId,
                 AuthOrchestrationOperateScope,
               ),
+              canOpenInNewWindow: thread.deletedAt == null && canOpenThreadPopouts(),
               branch: thread.branch ?? null,
               // An archived project is not a filter choice.
               projectFilter:
@@ -2722,6 +2728,19 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           return;
         }
         switch (clicked.value) {
+          case "open-in-new-window": {
+            const result = openThreadPopout(threadRef);
+            if (result.status === "denied") {
+              toastManager.add(
+                stackedThreadToast({
+                  type: "error",
+                  title: gt("Could not open thread window"),
+                  description: threadPopoutDenialDescription(result.reason),
+                }),
+              );
+            }
+            return;
+          }
           case "filter-by-project":
             if (threadProjectGroup) {
               setProjectScopeKeys(

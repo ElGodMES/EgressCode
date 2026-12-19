@@ -115,6 +115,7 @@ export class ElectronWindow extends Context.Service<
       options: Electron.BrowserWindowConstructorOptions,
       behavior?: { readonly auxiliary?: boolean },
     ) => Effect.Effect<Electron.BrowserWindow, ElectronWindowCreateError>;
+    readonly markAuxiliary?: (window: Electron.BrowserWindow) => Effect.Effect<void>;
     readonly main: Effect.Effect<Option.Option<Electron.BrowserWindow>>;
     readonly currentMainOrFirst: Effect.Effect<Option.Option<Electron.BrowserWindow>>;
     readonly focusedMainOrFirst: Effect.Effect<Option.Option<Electron.BrowserWindow>>;
@@ -251,6 +252,11 @@ export const make = Effect.gen(function* () {
           return window;
         },
         catch: (cause) => new ElectronWindowCreateError({ options: diagnosticOptions, cause }),
+      });
+    }),
+    markAuxiliary: Effect.fn("ElectronWindow.markAuxiliary")(function (window) {
+      return Effect.sync(() => {
+        auxiliaryWindows.add(window);
       });
     }),
     main: liveMain,

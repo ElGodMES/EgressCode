@@ -1195,6 +1195,16 @@ export interface DesktopBridge {
   getWindowFullscreenState: () => boolean;
   onWindowFullscreenStateChange: (listener: (fullscreen: boolean) => void) => () => void;
   getWindowZoomFactor: () => number;
+  /**
+   * Authorizes a single `window.open("about:blank", frameName, ...)` call from the main window's
+   * top frame to open an independent thread popout. Returns `null` when unavailable or denied.
+   */
+  prepareThreadPopout?: () => string | null;
+  /**
+   * Restores, shows, and focuses an existing thread popout owned by the main window's top frame
+   * using its opaque frame name. Returns `false` when unavailable, unknown, or denied.
+   */
+  revealThreadPopout?: (frameName: string) => boolean;
   getUpdateState: () => Promise<DesktopUpdateState>;
   /** `minimumVersion` is a track switch's checked release; nothing older is offered after. */
   setUpdateChannel: (

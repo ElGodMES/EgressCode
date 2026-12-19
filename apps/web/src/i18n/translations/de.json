@@ -10520,5 +10520,18 @@
       "v": "v"
     },
     "-Konten auf diesem Host."
-  ]
+  ],
+  "48bccaea96346e35": "Das Fenster wurde blockiert oder geschlossen, bevor es geöffnet wurde.",
+  "09eb6163347cc63c": "Das neue Fenster konnte nicht initialisiert werden.",
+  "fdcb703500f11c1b": "Das Öffnen eines neuen Fensters ist derzeit nicht verfügbar.",
+  "59f2a40be2fb888c": "Thread-Fenster konnte nicht geöffnet werden",
+  "48b4155d7bacaa86": "Thread-Fenster",
+  "696885e9e5e92759": "Zum Hauptfenster zurückkehren",
+  "86a5571b250a1e7b": "Fenster schließen",
+  "d09fbbf6088eee10": "Dieser Thread wird durch deinen aktuellen Filter ausgeblendet.",
+  "255a537ab23ddd2d": "Dieser Thread ist nicht mehr verfügbar.",
+  "53c7e9398ee47f79": "In einem anderen Fenster geöffnet",
+  "553de1323d785246": "Dieser Thread ist in einem eigenen Fenster geöffnet. Durch Schließen kehrt die Steuerung hierher zurück.",
+  "8d18028a1cafd516": "Fenster fokussieren",
+  "857c40e25a3162fd": "In neuem Fenster öffnen"
 }

@@ -18,6 +18,7 @@ import { useBroadcastMode } from "~/hooks/useBroadcastMode";
 import { APP_DISPLAY_NAME, APP_VERSION } from "../branding";
 import { AppSidebarLayout } from "../components/AppSidebarLayout";
 import { CommandPalette } from "../components/CommandPalette";
+import { ThreadPopoutHost } from "../components/ThreadPopouts";
 import { CustomSnoozeDialogHost } from "../components/CustomSnoozeDialog";
 import { GuestShareDialogHost } from "../components/chat/GuestShareControls";
 import { UseInAnotherAppDialogHost } from "../components/mcp/UseInAnotherAppDialog";
@@ -216,6 +217,7 @@ function RootRouteBranch() {
       {/* Setup starts with an empty workspace, so the Welcome page has no thread list. */}
       <AppSidebarLayout showSidebar={!isWelcome}>
         <Outlet />
+        {!isWelcome ? <ThreadPopoutHost /> : null}
       </AppSidebarLayout>
     </CommandPalette>
   );

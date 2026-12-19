@@ -10520,5 +10520,18 @@
       "v": "v"
     },
     " con sesión iniciada en este host."
-  ]
+  ],
+  "48bccaea96346e35": "La ventana se bloqueó o se cerró antes de abrirse.",
+  "09eb6163347cc63c": "No se pudo inicializar la nueva ventana.",
+  "fdcb703500f11c1b": "Abrir una ventana nueva no está disponible en este momento.",
+  "59f2a40be2fb888c": "No se pudo abrir la ventana del hilo",
+  "48b4155d7bacaa86": "Ventana del hilo",
+  "696885e9e5e92759": "Volver a la ventana principal",
+  "86a5571b250a1e7b": "Cerrar ventana",
+  "d09fbbf6088eee10": "Este hilo está oculto por tu filtro actual.",
+  "255a537ab23ddd2d": "Este hilo ya no está disponible.",
+  "53c7e9398ee47f79": "Abierto en otra ventana",
+  "553de1323d785246": "Este hilo está abierto en su propia ventana. Al cerrarla, el control vuelve aquí.",
+  "8d18028a1cafd516": "Enfocar ventana",
+  "857c40e25a3162fd": "Abrir en una ventana nueva"
 }

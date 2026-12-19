@@ -5,11 +5,15 @@ import { visibilityParentKey } from "@egresscode/client-runtime/state/threads";
 import type { ScopedThreadRef } from "@egresscode/contracts";
 import * as Option from "effect/Option";
 import { Navigate, useNavigate } from "@tanstack/react-router";
+import { T } from "gt-react";
 import { useEffect, useState } from "react";
 
 import ChatView from "./ChatView";
+import { openThreadPopoutOrToast, useIsThreadPoppedOut } from "./ThreadPopouts";
 import { BackgroundThreadContext, HiddenThreadContext } from "./chat/backgroundThread";
+import { Button } from "./ui/button";
 import { SidebarInset } from "./ui/sidebar";
+import { closeThreadPopout } from "../lib/threadPopout";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { useSidebarPendingFileDropStore } from "../sidebarPendingFileDropStore";
 import {
@@ -67,6 +71,7 @@ export function ThreadRouteView({
     draftId === null ? null : store.getPromotedDraftRedirect(draftId),
   );
   const serverThreadRef = target.kind === "server" ? target.threadRef : null;
+  const poppedOut = useIsThreadPoppedOut(serverThreadRef);
   const serverThreadShell = useQuietThreadShell(serverThreadRef);
   const shellStatus = useEnvironmentShellStatus(serverThreadRef?.environmentId ?? null);
   const environmentThreadRefs = useEnvironmentThreadRefs(serverThreadRef?.environmentId ?? null);
@@ -139,10 +144,18 @@ export function ThreadRouteView({
     draftThreadExists: draftThread !== null,
   });
   const environmentHasAnyThreads = environmentThreadRefs.length > 0 || environmentHasDraftThreads;
+  const isPopoutBlocked =
+    hiddenByTagFilter || (offShellBlocked && bootstrapComplete && unlistedThread !== null);
+  const isPopoutMissing = bootstrapComplete && renderState === "missing";
+  const canReturnFromPopout =
+    !isPopoutBlocked &&
+    !isPopoutMissing &&
+    serverThreadShell !== null &&
+    serverThreadShell.deletedAt == null;
 
   // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- clears pending file drops and navigates the router home once a server thread is confirmed missing
   useEffect(() => {
-    if (target.kind !== "server" || !bootstrapComplete) {
+    if (target.kind !== "server" || !bootstrapComplete || poppedOut) {
       return;
     }
     if (renderState === "missing") {
@@ -152,7 +165,15 @@ export function ThreadRouteView({
         void navigate({ to: "/", replace: true });
       }
     }
-  }, [background, bootstrapComplete, environmentHasAnyThreads, navigate, renderState, target]);
+  }, [
+    background,
+    bootstrapComplete,
+    environmentHasAnyThreads,
+    navigate,
+    poppedOut,
+    renderState,
+    target,
+  ]);
 
   let view: React.ReactNode = null;
   let redirect: React.ReactNode = null;
@@ -208,6 +229,45 @@ export function ThreadRouteView({
     } else {
       redirect = <Navigate to="/" replace />;
     }
+  } else if (poppedOut && serverThreadRef !== null) {
+    view = (
+      <div
+        className="flex h-full min-h-0 flex-1 items-center justify-center p-6"
+        data-testid="thread-popped-out-placeholder"
+      >
+        <div className="flex max-w-sm flex-col items-center gap-3 text-center">
+          <h2 className="text-base font-medium text-foreground">
+            <T>Open in another window</T>
+          </h2>
+          <p className="text-sm text-muted-foreground">
+            <T>This thread is open in its own window. Closing it returns control here.</T>
+          </p>
+          <div className="flex flex-wrap justify-center gap-2">
+            <Button
+              data-testid="thread-popped-out-focus"
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                openThreadPopoutOrToast(serverThreadRef);
+              }}
+            >
+              <T>Focus window</T>
+            </Button>
+            <Button
+              data-testid="thread-popped-out-return"
+              size="sm"
+              disabled={!canReturnFromPopout}
+              onClick={() => {
+                if (!canReturnFromPopout) return;
+                closeThreadPopout(serverThreadRef);
+              }}
+            >
+              <T>Return to main window</T>
+            </Button>
+          </div>
+        </div>
+      </div>
+    );
   } else if (hiddenByTagFilter) {
     redirect = <Navigate to="/" replace />;
   } else if (offShellBlocked) {

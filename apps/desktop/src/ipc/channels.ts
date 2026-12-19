@@ -151,3 +151,5 @@ export const COMPLETE_LEGACY_LOCAL_STORAGE_CHANNEL = "desktop:complete-legacy-lo
 export const RESTART_AUDIO_SERVICE_CHANNEL = "desktop:restart-audio-service";
 
 export const START_FILE_DRAG_CHANNEL = "desktop:start-file-drag";
+export const PREPARE_THREAD_POPOUT_CHANNEL = "desktop:prepare-thread-popout";
+export const REVEAL_THREAD_POPOUT_CHANNEL = "desktop:reveal-thread-popout";

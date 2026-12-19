@@ -140,6 +140,15 @@ const exitIfShutdownStalled = Effect.fn("desktop.lifecycle.exitIfShutdownStalled
   yield* electronApp.exit(0);
 });
 
+function destroyAllWindowsBestEffort(
+  electronWindow: ElectronWindow.ElectronWindow["Service"],
+  message: string,
+) {
+  return electronWindow.destroyAll.pipe(
+    Effect.catchCause((cause) => logLifecycleError(message, { cause })),
+  );
+}
+
 function handleBeforeQuit(
   event: Electron.Event,
   runEffect: <A, E>(
@@ -171,11 +180,7 @@ function handleBeforeQuit(
       yield* Ref.set(state.quitting, true);
       yield* logLifecycleInfo("before-quit received");
       yield* requestDesktopShutdownAndWait(
-        electronWindow.destroyAll.pipe(
-          Effect.catchCause((cause) =>
-            logLifecycleError("failed to destroy windows before shutdown", { cause }),
-          ),
-        ),
+        destroyAllWindowsBestEffort(electronWindow, "failed to destroy windows before shutdown"),
       );
     }).pipe(Effect.withSpan("desktop.lifecycle.beforeQuit")),
   ).finally(() => {
@@ -204,12 +209,15 @@ function quitFromSignal(
     Effect.gen(function* () {
       yield* Effect.annotateCurrentSpan({ signal });
       const electronApp = yield* ElectronApp.ElectronApp;
+      const electronWindow = yield* ElectronWindow.ElectronWindow;
       const state = yield* DesktopState.DesktopState;
       const wasQuitting = yield* Ref.getAndSet(state.quitting, true);
       if (wasQuitting) return;
       yield* startWaitingForShutdown(quit);
       yield* logLifecycleInfo("process signal received", { signal });
-      yield* requestDesktopShutdownAndWait();
+      yield* requestDesktopShutdownAndWait(
+        destroyAllWindowsBestEffort(electronWindow, "failed to destroy windows before shutdown"),
+      );
       quit.phase = "allowed";
       yield* electronApp.quit;
     }).pipe(Effect.withSpan("desktop.lifecycle.processSignal")),

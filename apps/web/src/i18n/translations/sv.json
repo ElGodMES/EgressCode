@@ -10519,5 +10519,18 @@
       "v": "v"
     },
     "-konton på den här värden."
-  ]
+  ],
+  "48bccaea96346e35": "Fönstret blockerades eller stängdes innan det öppnades.",
+  "09eb6163347cc63c": "Det gick inte att initiera det nya fönstret.",
+  "fdcb703500f11c1b": "Det går inte att öppna ett nytt fönster just nu.",
+  "59f2a40be2fb888c": "Det gick inte att öppna trådfönstret",
+  "48b4155d7bacaa86": "Trådfönster",
+  "696885e9e5e92759": "Återgå till huvudfönstret",
+  "86a5571b250a1e7b": "Stäng fönster",
+  "d09fbbf6088eee10": "Den här tråden döljs av ditt aktuella filter.",
+  "255a537ab23ddd2d": "Den här tråden är inte längre tillgänglig.",
+  "53c7e9398ee47f79": "Öppen i ett annat fönster",
+  "553de1323d785246": "Den här tråden är öppen i ett eget fönster. När du stänger det återgår kontrollen hit.",
+  "8d18028a1cafd516": "Fokusera fönster",
+  "857c40e25a3162fd": "Öppna i nytt fönster"
 }

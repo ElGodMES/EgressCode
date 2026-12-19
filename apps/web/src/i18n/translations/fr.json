@@ -10520,5 +10520,18 @@
       "v": "v"
     },
     " connecté sur cet hôte."
-  ]
+  ],
+  "48bccaea96346e35": "La fenêtre a été bloquée ou fermée avant son ouverture.",
+  "09eb6163347cc63c": "La nouvelle fenêtre n'a pas pu être initialisée.",
+  "fdcb703500f11c1b": "L'ouverture d'une nouvelle fenêtre n'est pas disponible pour le moment.",
+  "59f2a40be2fb888c": "Impossible d'ouvrir la fenêtre du thread",
+  "48b4155d7bacaa86": "Fenêtre du thread",
+  "696885e9e5e92759": "Revenir à la fenêtre principale",
+  "86a5571b250a1e7b": "Fermer la fenêtre",
+  "d09fbbf6088eee10": "Ce thread est masqué par votre filtre actuel.",
+  "255a537ab23ddd2d": "Ce thread n'est plus disponible.",
+  "53c7e9398ee47f79": "Ouvert dans une autre fenêtre",
+  "553de1323d785246": "Ce thread est ouvert dans sa propre fenêtre. La fermer ramène le contrôle ici.",
+  "8d18028a1cafd516": "Afficher la fenêtre",
+  "857c40e25a3162fd": "Ouvrir dans une nouvelle fenêtre"
 }

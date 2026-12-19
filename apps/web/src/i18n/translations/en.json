@@ -10524,5 +10524,18 @@
       "v": "v"
     },
     " accounts on this host."
-  ]
+  ],
+  "48bccaea96346e35": "The window was blocked or closed before it opened.",
+  "09eb6163347cc63c": "The new window could not be initialized.",
+  "fdcb703500f11c1b": "Opening a new window is unavailable right now.",
+  "59f2a40be2fb888c": "Could not open thread window",
+  "48b4155d7bacaa86": "Thread window",
+  "696885e9e5e92759": "Return to main window",
+  "86a5571b250a1e7b": "Close window",
+  "d09fbbf6088eee10": "This thread is hidden by your current filter.",
+  "255a537ab23ddd2d": "This thread is no longer available.",
+  "53c7e9398ee47f79": "Open in another window",
+  "553de1323d785246": "This thread is open in its own window. Closing it returns control here.",
+  "8d18028a1cafd516": "Focus window",
+  "857c40e25a3162fd": "Open in new window"
 }

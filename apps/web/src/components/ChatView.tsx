@@ -450,6 +450,8 @@ type ChatViewProps =
       /** A side chat in its parent's right panel; the parent keeps the keyboard and workspace UI. */
       embedded?: SideChatParentPanel;
       routeKind: "server";
+      /** Host window when portaled into a secondary thread popout window. */
+      ownerWindow?: Window;
       draftId?: never;
     }
   | {
@@ -503,6 +505,8 @@ export default function ChatView(props: ChatViewProps) {
     embedded: parentPanel,
   } = props;
   const embedded = parentPanel !== undefined;
+  const ownerWindow = (props.routeKind === "server" ? props.ownerWindow : undefined) ?? window;
+  const ownerDocument = ownerWindow.document;
   const canOperateThread = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const canOperateTerminal = useEnvironmentScope(environmentId, AuthTerminalOperateScope);
   const draftId = routeKind === "draft" ? props.draftId : null;
@@ -777,9 +781,9 @@ export default function ChatView(props: ChatViewProps) {
   useEffect(() => {
     if (!isWorkspaceFileDragActive) return;
     const clearWorkspaceFileDrag = () => setIsWorkspaceFileDragActive(false);
-    window.addEventListener("dragend", clearWorkspaceFileDrag);
-    return () => window.removeEventListener("dragend", clearWorkspaceFileDrag);
-  }, [isWorkspaceFileDragActive]);
+    ownerWindow.addEventListener("dragend", clearWorkspaceFileDrag);
+    return () => ownerWindow.removeEventListener("dragend", clearWorkspaceFileDrag);
+  }, [isWorkspaceFileDragActive, ownerWindow]);
   const prefersPlanSidebarSheet = useMediaQuery(RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY);
   const isMobileViewport = useMediaQuery("max-sm");
   // Focusing the composer without a tap raises the on-screen keyboard on touch devices.
@@ -1983,8 +1987,11 @@ export default function ChatView(props: ChatViewProps) {
   const onInterruptStable = useStableCallback(onInterrupt);
   // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- window listener for the desktop snapshot event that focuses the composer
   useEffect(
-    () => (embedded ? undefined : subscribeSnapShotComposerFocus(focusComposerStable)),
-    [embedded, focusComposerStable],
+    () =>
+      embedded || backgroundThread
+        ? undefined
+        : subscribeSnapShotComposerFocus(focusComposerStable),
+    [backgroundThread, embedded, focusComposerStable],
   );
   const insertArtifactTemplate = (template: CodexArtifactTemplate) => {
     const composer = composerRef.current;
@@ -2345,25 +2352,28 @@ export default function ChatView(props: ChatViewProps) {
     }
     let frame: number | null = null;
     const onWindowFocus = () => {
-      if (frame !== null) window.cancelAnimationFrame(frame);
+      if (frame !== null) ownerWindow.cancelAnimationFrame(frame);
       // Wait an extra frame after window focus so the composer treats focus as an expansion request.
-      frame = window.requestAnimationFrame(() => {
-        frame = window.requestAnimationFrame(() => {
+      frame = ownerWindow.requestAnimationFrame(() => {
+        frame = ownerWindow.requestAnimationFrame(() => {
           frame = null;
-          if (document.querySelector("[data-mcp-app-fullscreen]") !== null) return;
+          if (ownerDocument.querySelector("[data-mcp-app-fullscreen]") !== null) return;
           if (
-            !isInSideChatPane(document.activeElement) &&
-            shouldRefocusComposerOnWindowFocus(document.activeElement, document.getSelection())
+            !isInSideChatPane(ownerDocument.activeElement) &&
+            shouldRefocusComposerOnWindowFocus(
+              ownerDocument.activeElement,
+              ownerDocument.getSelection(),
+            )
           ) {
             focusComposerStable();
           }
         });
       });
     };
-    window.addEventListener("focus", onWindowFocus);
+    ownerWindow.addEventListener("focus", onWindowFocus);
     return () => {
-      window.removeEventListener("focus", onWindowFocus);
-      if (frame !== null) window.cancelAnimationFrame(frame);
+      ownerWindow.removeEventListener("focus", onWindowFocus);
+      if (frame !== null) ownerWindow.cancelAnimationFrame(frame);
     };
   }, [
     activeThread?.id,
@@ -2371,6 +2381,8 @@ export default function ChatView(props: ChatViewProps) {
     focusComposerStable,
     isCoarsePointer,
     isMobileViewport,
+    ownerDocument,
+    ownerWindow,
     terminalUiState.terminalOpen,
   ]);
 
@@ -2940,23 +2952,27 @@ export default function ChatView(props: ChatViewProps) {
     setTerminalUiLaunchContext(null);
   }
 
-  const getShortcutContext = (eventTarget: EventTarget | null = document.activeElement) => ({
-    terminalFocus: getTerminalFocusOwner() !== null,
-    terminalOpen: Boolean(terminalUiState.terminalOpen),
-    previewFocus: isPreviewFocused(),
-    previewOpen: previewPanelOpen,
-    rightPanelOpen,
-    editableFocus: isEditableFocused(eventTarget),
-    modelPickerOpen: composerRef.current?.isModelPickerOpen() ?? false,
-    composerFocus:
-      document.activeElement?.getAttribute("data-testid") === "composer-editor" &&
-      isInSideChatPane(document.activeElement) === embedded,
-    draftThreadRoute: routeKind === "draft",
-    turnRunning: phase === "running" || phase === "connecting",
-    composerRequiresModifier: composerRequiresModifier(settings.sendShortcut, promptRef.current),
-    isWeb: !isElectron,
-    isDesktop: isElectron,
-  });
+  const getShortcutContext = (eventTarget?: EventTarget | null) => {
+    const resolvedEventTarget =
+      eventTarget === undefined ? ownerDocument.activeElement : eventTarget;
+    return {
+      terminalFocus: getTerminalFocusOwner() !== null,
+      terminalOpen: Boolean(terminalUiState.terminalOpen),
+      previewFocus: isPreviewFocused(),
+      previewOpen: previewPanelOpen,
+      rightPanelOpen,
+      editableFocus: isEditableFocused(resolvedEventTarget),
+      modelPickerOpen: composerRef.current?.isModelPickerOpen() ?? false,
+      composerFocus:
+        ownerDocument.activeElement?.getAttribute("data-testid") === "composer-editor" &&
+        isInSideChatPane(ownerDocument.activeElement) === embedded,
+      draftThreadRoute: routeKind === "draft",
+      turnRunning: phase === "running" || phase === "connecting",
+      composerRequiresModifier: composerRequiresModifier(settings.sendShortcut, promptRef.current),
+      isWeb: !isElectron,
+      isDesktop: isElectron,
+    };
+  };
   const getShortcutContextStable = useStableCallback(getShortcutContext);
   const timelineSkills = activeProviderStatus
     ? resolveProviderSkillsForCwd(activeProviderStatus, gitCwd)
@@ -3045,7 +3061,7 @@ export default function ChatView(props: ChatViewProps) {
     closeActiveRightPanelSurfaceStable,
   ]);
 
-  usePasteToFocusComposer(embedded ? null : activeThreadId, composerRef);
+  usePasteToFocusComposer(embedded || backgroundThread ? null : activeThreadId, composerRef);
   // A delegated task is a remote thread's subagent.
   const isSubagentThread =
     activeThread?.lineage.relationshipToParent === "subagent" || delegatedFrom !== null;
@@ -3439,12 +3455,12 @@ export default function ChatView(props: ChatViewProps) {
     }
     if (!activeThread) return;
     if (!composerRef.current) {
-      const raf = window.requestAnimationFrame(() => {
+      const raf = ownerWindow.requestAnimationFrame(() => {
         if (!composerRef.current || typeof composerDraftTarget === "string") return;
         const files = consumePendingFileDrop(composerDraftTarget);
         if (files !== null) composerRef.current?.addDroppedFiles(files);
       });
-      return () => window.cancelAnimationFrame(raf);
+      return () => ownerWindow.cancelAnimationFrame(raf);
     }
     const files = consumePendingFileDrop(composerDraftTarget);
     if (files !== null) composerRef.current.addDroppedFiles(files);
@@ -3453,6 +3469,7 @@ export default function ChatView(props: ChatViewProps) {
     composerDraftTarget,
     composerRef,
     consumePendingFileDrop,
+    ownerWindow,
     pendingSidebarFileDrops,
   ]);
 

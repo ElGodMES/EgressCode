@@ -68,6 +68,7 @@ import {
   CopyIcon,
   CornerLeftUpIcon,
   DownloadIcon,
+  ExternalLinkIcon,
   FileSearchIcon,
   FolderGit2Icon,
   FolderIcon,
@@ -88,6 +89,11 @@ import {
   UserPlusIcon,
 } from "lucide-react";
 import { openThreadFind } from "./chat/threadFindStore";
+import {
+  canOpenThreadPopouts,
+  openThreadPopout,
+  threadPopoutDenialDescription,
+} from "../lib/threadPopout";
 import { dispatchPreviewAction } from "./preview/previewActionBus";
 import { previewBridge } from "./preview/previewBridge";
 import {
@@ -1591,6 +1597,29 @@ function OpenCommandPaletteDialog(props: {
   if (activeThreadRef !== null && activeThread !== null) {
     const { title } = activeThread;
     actionItems.push(
+      ...(activeThread.deletedAt == null && canOpenThreadPopouts()
+        ? [
+            {
+              kind: "action" as const,
+              value: "action:open-thread-in-new-window",
+              title: gt("Open in new window"),
+              icon: <ExternalLinkIcon className={ITEM_ICON_CLASS} />,
+              searchTerms: ["open", "popout", "pop out", "new window", "window", "thread"],
+              run: async () => {
+                const result = openThreadPopout(activeThreadRef);
+                if (result.status === "denied") {
+                  toastManager.add(
+                    stackedThreadToast({
+                      type: "error",
+                      title: gt("Could not open thread window"),
+                      description: threadPopoutDenialDescription(result.reason),
+                    }),
+                  );
+                }
+              },
+            },
+          ]
+        : []),
       {
         kind: "action",
         value: "action:verify-this-diff",

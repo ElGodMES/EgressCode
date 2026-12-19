@@ -62,6 +62,17 @@ and worktree while you stay in the new thread composer. This requires a Git proj
 
 Pin a thread from its menu to keep it above your active work.
 
+### Open a thread in its own window
+
+In the desktop app, choose **Open in new window** from a saved thread's menu or
+the command palette to work on it alongside the main window. Opening the same
+thread again focuses its existing window, and different threads can stay open
+side by side. Closing the window or selecting **Return to main window** restores
+control to the main window without stopping any running turn or discarding
+drafts. Window titles stay generic and broadcast mode applies inside thread
+windows as well. This action is unavailable for unsent drafts, on web, on
+mobile, and in older desktop builds.
+
 On web and desktop, unpinning, settling, snoozing, and archiving a thread each show
 a notification with **Undo** for five seconds. Undo restores the thread's previous
 state, including its pinned position, and reopens an archived thread you were

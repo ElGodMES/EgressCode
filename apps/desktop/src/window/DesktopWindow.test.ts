@@ -106,6 +106,9 @@ function makeFakeBrowserWindow() {
 
   const window = {
     close: vi.fn(),
+    destroy: vi.fn(() => {
+      window.isDestroyed.mockReturnValue(true);
+    }),
     focus: vi.fn(),
     getBounds: vi.fn(() => ({ x: 0, y: 0, width: 1100, height: 780 })),
     getNormalBounds: vi.fn(() => ({ x: 0, y: 0, width: 1100, height: 780 })),
@@ -136,6 +139,8 @@ function makeFakeBrowserWindow() {
 
   return {
     window: window as unknown as Electron.BrowserWindow,
+    destroy: window.destroy,
+    focus: window.focus,
     getBounds: window.getBounds,
     getNormalBounds: window.getNormalBounds,
     isDestroyed: window.isDestroyed,
@@ -144,12 +149,15 @@ function makeFakeBrowserWindow() {
     isMinimized: window.isMinimized,
     loadURL: window.loadURL,
     maximize: window.maximize,
+    restore: window.restore,
+    show: window.show,
     openDevTools: webContents.openDevTools,
     reload: webContents.reload,
     reloadIgnoringCache: webContents.reloadIgnoringCache,
     toggleDevTools: webContents.toggleDevTools,
     navigationHistory: webContents.navigationHistory,
     setIgnoreMenuShortcuts: webContents.setIgnoreMenuShortcuts,
+    setWindowOpenHandler: webContents.setWindowOpenHandler,
     send: webContents.send,
     setZoomLevel: webContents.setZoomLevel,
     setWindowButtonPosition: window.setWindowButtonPosition,
@@ -245,6 +253,7 @@ function layerTest(input: {
   readonly onPopupTemplate?: (input: ElectronMenu.ElectronMenuTemplateInput) => Effect.Effect<void>;
   readonly previewZoomReapplies?: number[];
   readonly onReveal?: (window: Electron.BrowserWindow) => void;
+  readonly markAuxiliary?: (window: Electron.BrowserWindow) => void;
   readonly focusedWindow?: Electron.BrowserWindow;
   readonly fallbackWindow?: Electron.BrowserWindow;
   readonly platform?: NodeJS.Platform;
@@ -299,6 +308,7 @@ function layerTest(input: {
         Effect.andThen(input.onWindowCreate ?? Effect.void),
         Effect.as(input.window),
       ),
+    markAuxiliary: (window) => Effect.sync(() => input.markAuxiliary?.(window)),
     main: Ref.get(input.mainWindow),
     currentMainOrFirst: Ref.get(input.mainWindow).pipe(
       Effect.map(Option.orElse(() => Option.fromNullishOr(input.fallbackWindow ?? null))),
@@ -1675,5 +1685,243 @@ describe("DesktopWindow", () => {
         assert.equal(onReveal.mock.calls.length, 0);
       }).pipe(Effect.provide(layer));
     }),
+  );
+
+  it.effect(
+    "authorizes one independent thread popout per token, hardens it, and cleans up orphans",
+    () =>
+      Effect.gen(function* () {
+        const main = makeFakeBrowserWindow();
+        const popupOne = makeFakeBrowserWindow();
+        const popupTwo = makeFakeBrowserWindow();
+        const popupThree = makeFakeBrowserWindow();
+        const createCount = yield* Ref.make(0);
+        const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+        const openedExternalUrls: string[] = [];
+        const markedAuxiliary: Electron.BrowserWindow[] = [];
+        const layer = layerTest({
+          window: main.window,
+          createCount,
+          mainWindow,
+          openedExternalUrls,
+          markAuxiliary: (window) => {
+            markedAuxiliary.push(window);
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const desktopWindow = yield* DesktopWindow.DesktopWindow;
+          const state = yield* DesktopState.DesktopState;
+          assert.isNull(yield* desktopWindow.prepareThreadPopout!);
+
+          yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
+          const openHandler = main.setWindowOpenHandler.mock.calls.at(-1)?.[0] as
+            | ((details: Electron.HandlerDetails) => Electron.WindowOpenHandlerResponse)
+            | undefined;
+          const didCreateWindow = main.webContentsListeners.get("did-create-window");
+          const didStartNavigation = main.webContentsListeners.get("did-start-navigation");
+          const renderProcessGone = main.webContentsListeners.get("render-process-gone");
+          if (!openHandler || !didCreateWindow || !didStartNavigation || !renderProcessGone) {
+            return yield* Effect.die("window popout listeners were not registered");
+          }
+
+          const frameOne = yield* desktopWindow.prepareThreadPopout!;
+          assert.isString(frameOne);
+          assert.match(frameOne!, /^ec-thread-popout-[0-9a-f]{32}$/);
+
+          const allowed = openHandler({
+            url: "about:blank",
+            frameName: frameOne!,
+            features: "popup,width=900,height=700",
+            disposition: "new-window",
+            referrer: { url: "", policy: "default" },
+          });
+          assert.equal(allowed.action, "allow");
+          if (allowed.action === "allow") {
+            assert.equal(allowed.overrideBrowserWindowOptions?.frame, true);
+            assert.equal(allowed.overrideBrowserWindowOptions?.parent, undefined);
+            assert.equal(allowed.overrideBrowserWindowOptions?.webPreferences?.preload, undefined);
+            assert.equal(
+              allowed.overrideBrowserWindowOptions?.webPreferences?.contextIsolation,
+              true,
+            );
+            assert.equal(
+              allowed.overrideBrowserWindowOptions?.webPreferences?.nodeIntegration,
+              false,
+            );
+            assert.equal(allowed.overrideBrowserWindowOptions?.webPreferences?.sandbox, true);
+            assert.equal(allowed.overrideBrowserWindowOptions?.webPreferences?.webviewTag, false);
+          }
+
+          assert.deepEqual(
+            openHandler({
+              url: "about:blank",
+              frameName: frameOne!,
+              features: "popup,width=900,height=700",
+              disposition: "new-window",
+              referrer: { url: "", policy: "default" },
+            }),
+            { action: "deny" },
+          );
+          assert.deepEqual(
+            openHandler({
+              url: "about:blank",
+              frameName: "unprepared",
+              features: "popup,width=900,height=700",
+              disposition: "new-window",
+              referrer: { url: "", policy: "default" },
+            }),
+            { action: "deny" },
+          );
+
+          const poisoned = yield* desktopWindow.prepareThreadPopout!;
+          assert.deepEqual(
+            openHandler({
+              url: "https://attacker.example/",
+              frameName: poisoned!,
+              features: "popup",
+              disposition: "new-window",
+              referrer: { url: "", policy: "default" },
+            }),
+            { action: "deny" },
+          );
+          assert.deepEqual(openedExternalUrls, []);
+
+          assert.deepEqual(
+            openHandler({
+              url: "https://example.com/docs",
+              frameName: "_blank",
+              features: "",
+              disposition: "foreground-tab",
+              referrer: { url: "", policy: "default" },
+            }),
+            { action: "deny" },
+          );
+          yield* Effect.promise(() => Promise.resolve());
+          assert.deepEqual(openedExternalUrls, ["https://example.com/docs"]);
+
+          didCreateWindow(popupOne.window, { url: "about:blank", frameName: frameOne! });
+          assert.deepEqual(markedAuxiliary, [popupOne.window]);
+          let popupOneMinimized = true;
+          popupOne.isMinimized.mockImplementation(() => popupOneMinimized);
+          popupOne.restore.mockImplementation(() => {
+            popupOneMinimized = false;
+          });
+          assert.isTrue(yield* desktopWindow.revealThreadPopout!(frameOne!));
+          assert.equal(popupOne.restore.mock.calls.length, 1);
+          assert.equal(popupOne.show.mock.calls.length, 1);
+          assert.equal(popupOne.focus.mock.calls.length, 1);
+          assert.isFalse(popupOneMinimized);
+          assert.isFalse(yield* desktopWindow.revealThreadPopout!("unprepared"));
+          const childOpenHandler = popupOne.setWindowOpenHandler.mock.calls.at(-1)?.[0] as
+            | ((details: Electron.HandlerDetails) => Electron.WindowOpenHandlerResponse)
+            | undefined;
+          assert.isDefined(childOpenHandler);
+          assert.deepEqual(
+            childOpenHandler?.({
+              url: "https://example.com/child",
+              frameName: "_blank",
+              features: "",
+              disposition: "new-window",
+              referrer: { url: "", policy: "default" },
+            }),
+            { action: "deny" },
+          );
+          let navPrevented = false;
+          popupOne.webContentsListeners.get("will-navigate")?.(
+            {
+              preventDefault: () => {
+                navPrevented = true;
+              },
+            },
+            "https://example.com/navigate",
+          );
+          assert.isTrue(navPrevented);
+          let webviewPrevented = false;
+          popupOne.webContentsListeners.get("will-attach-webview")?.({
+            preventDefault: () => {
+              webviewPrevented = true;
+            },
+          });
+          assert.isTrue(webviewPrevented);
+          yield* Effect.promise(() => Promise.resolve());
+          assert.deepEqual(openedExternalUrls, [
+            "https://example.com/docs",
+            "https://example.com/child",
+            "https://example.com/navigate",
+          ]);
+
+          didStartNavigation({ isMainFrame: true, isSameDocument: true });
+          didStartNavigation({ isMainFrame: false, isSameDocument: false });
+          assert.equal(popupOne.destroy.mock.calls.length, 0);
+
+          const pendingAcrossReload = yield* desktopWindow.prepareThreadPopout!;
+          didStartNavigation({ isMainFrame: true, isSameDocument: false });
+          assert.equal(popupOne.destroy.mock.calls.length, 1);
+          assert.deepEqual(
+            openHandler({
+              url: "about:blank",
+              frameName: pendingAcrossReload!,
+              features: "popup",
+              disposition: "new-window",
+              referrer: { url: "", policy: "default" },
+            }),
+            { action: "deny" },
+          );
+
+          const frameTwo = yield* desktopWindow.prepareThreadPopout!;
+          assert.equal(
+            openHandler({
+              url: "about:blank",
+              frameName: frameTwo!,
+              features: "popup",
+              disposition: "new-window",
+              referrer: { url: "", policy: "default" },
+            }).action,
+            "allow",
+          );
+          didCreateWindow(popupTwo.window, { url: "about:blank", frameName: frameTwo! });
+          renderProcessGone({}, { reason: "crashed", exitCode: 1 });
+          assert.equal(popupTwo.destroy.mock.calls.length, 1);
+
+          const frameThree = yield* desktopWindow.prepareThreadPopout!;
+          assert.equal(
+            openHandler({
+              url: "about:blank",
+              frameName: frameThree!,
+              features: "popup",
+              disposition: "new-window",
+              referrer: { url: "", policy: "default" },
+            }).action,
+            "allow",
+          );
+          didCreateWindow(popupThree.window, { url: "about:blank", frameName: frameThree! });
+          const expiredPopup = makeFakeBrowserWindow();
+          const expiredFrame = yield* desktopWindow.prepareThreadPopout!;
+          assert.equal(
+            openHandler({
+              url: "about:blank",
+              frameName: expiredFrame!,
+              features: "popup",
+              disposition: "new-window",
+              referrer: { url: "", policy: "default" },
+            }).action,
+            "allow",
+          );
+          yield* TestClock.adjust("6 seconds");
+          didCreateWindow(expiredPopup.window, { url: "about:blank", frameName: expiredFrame! });
+          assert.equal(expiredPopup.destroy.mock.calls.length, 1);
+
+          yield* Ref.set(state.quitting, true);
+          assert.isNull(yield* desktopWindow.prepareThreadPopout!);
+          assert.isFalse(yield* desktopWindow.revealThreadPopout!(frameThree!));
+          yield* Ref.set(state.quitting, false);
+          assert.isTrue(yield* desktopWindow.revealThreadPopout!(frameThree!));
+
+          main.windowListeners.get("closed")?.();
+          assert.equal(popupThree.destroy.mock.calls.length, 1);
+          assert.isFalse(yield* desktopWindow.revealThreadPopout!(frameThree!));
+        }).pipe(Effect.provide(layer));
+      }),
   );
 });

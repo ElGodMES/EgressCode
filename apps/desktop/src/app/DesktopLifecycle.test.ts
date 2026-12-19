@@ -362,4 +362,87 @@ describe("DesktopLifecycle", () => {
       ).pipe(Effect.provide(layer));
     }),
   );
+
+  it.effect("destroys windows before waiting for shutdown on SIGTERM", () =>
+    Effect.gen(function* () {
+      const appListeners = new Map<string, (...args: readonly unknown[]) => void>();
+      const signalListeners = new Map<string, (...args: readonly unknown[]) => void>();
+      const shutdownRequested = yield* Deferred.make<void>();
+      const allowShutdown = yield* Deferred.make<void>();
+      const quitRequested = yield* Deferred.make<void>();
+      const events: string[] = [];
+
+      const originalOn = process.on.bind(process);
+      const originalRemoveListener = process.removeListener.bind(process);
+      process.on = ((event: string, listener: (...args: readonly unknown[]) => void) => {
+        if (event === "SIGINT" || event === "SIGTERM") {
+          signalListeners.set(event, listener);
+          return process;
+        }
+        return originalOn(event, listener);
+      }) as typeof process.on;
+      process.removeListener = ((
+        event: string,
+        listener: (...args: readonly unknown[]) => void,
+      ) => {
+        if (event === "SIGINT" || event === "SIGTERM") {
+          signalListeners.delete(event);
+          return process;
+        }
+        return originalRemoveListener(event, listener);
+      }) as typeof process.removeListener;
+
+      const quit = Effect.sync(() => {
+        events.push("quit");
+      }).pipe(Effect.andThen(Deferred.succeed(quitRequested, undefined)), Effect.asVoid);
+      const destroyAll = Effect.sync(() => {
+        events.push("destroy");
+      });
+      const layerDesktopShutdown = Layer.succeed(DesktopShutdown.DesktopShutdown, {
+        request: Effect.sync(() => {
+          events.push("request");
+        }).pipe(Effect.andThen(Deferred.succeed(shutdownRequested, undefined)), Effect.asVoid),
+        awaitRequest: Deferred.await(shutdownRequested),
+        markComplete: Deferred.succeed(allowShutdown, undefined).pipe(Effect.asVoid),
+        awaitComplete: Deferred.await(allowShutdown),
+        isComplete: Deferred.isDone(allowShutdown),
+      });
+      const layerEnvironment = Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
+        platform: "linux",
+        isDevelopment: false,
+        appImagePath: Option.none(),
+      } as DesktopEnvironment.DesktopEnvironment["Service"]);
+      const layer = DesktopLifecycle.layer.pipe(
+        Layer.provideMerge(layerElectronApp(appListeners, quit)),
+        Layer.provideMerge(layerElectronTheme),
+        Layer.provideMerge(layerElectronWindow(destroyAll)),
+        Layer.provideMerge(layerDesktopWindow()),
+        Layer.provideMerge(layerEnvironment),
+        Layer.provideMerge(layerDesktopShutdown),
+        Layer.provideMerge(DesktopState.layer),
+      );
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const lifecycle = yield* DesktopLifecycle.DesktopLifecycle;
+          yield* lifecycle.register;
+          signalListeners.get("SIGTERM")?.();
+          yield* Deferred.await(shutdownRequested);
+          const beforeComplete = [...events];
+          yield* Deferred.succeed(allowShutdown, undefined);
+          yield* Deferred.await(quitRequested);
+          assert.deepEqual(beforeComplete, ["destroy", "request"]);
+          assert.deepEqual(events, ["destroy", "request", "quit"]);
+        }),
+      ).pipe(
+        Effect.provide(layer),
+        Effect.ensuring(
+          Effect.sync(() => {
+            process.on = originalOn;
+            process.removeListener = originalRemoveListener;
+          }),
+        ),
+      );
+    }),
+  );
 });

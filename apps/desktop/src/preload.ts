@@ -312,6 +312,14 @@ contextBridge.exposeInMainWorld("desktopBridge", {
   getWindowFullscreenState: () =>
     ipcRenderer.sendSync(IpcChannels.GET_WINDOW_FULLSCREEN_STATE_CHANNEL) === true,
   getWindowZoomFactor: () => webFrame.getZoomFactor(),
+  prepareThreadPopout: () => {
+    const result: unknown = ipcRenderer.sendSync(IpcChannels.PREPARE_THREAD_POPOUT_CHANNEL);
+    return typeof result === "string" && result.length > 0 ? result : null;
+  },
+  revealThreadPopout: (frameName) => {
+    if (typeof frameName !== "string" || frameName.length === 0) return false;
+    return ipcRenderer.sendSync(IpcChannels.REVEAL_THREAD_POPOUT_CHANNEL, frameName) === true;
+  },
   onWindowFullscreenStateChange: (listener) => {
     const wrappedListener = (_event: Electron.IpcRendererEvent, fullscreen: unknown) => {
       if (typeof fullscreen !== "boolean") return;

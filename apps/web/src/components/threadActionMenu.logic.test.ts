@@ -99,4 +99,20 @@ describe("buildThreadActionMenuItems", () => {
     const items = buildThreadActionMenuItems({ ...baseState, canRename: false });
     expect(items.filter((item) => item.disabled).map((item) => item.id)).toEqual(["rename"]);
   });
+
+  it("exposes open-in-new-window only when supported and keeps it available to read-only viewers", () => {
+    const hidden = buildThreadActionMenuItems(baseState);
+    expect(hidden.some((item) => item.id === "open-in-new-window")).toBe(false);
+
+    const visible = buildThreadActionMenuItems({
+      ...baseState,
+      canOperate: false,
+      canOpenInNewWindow: true,
+    });
+    const entry = visible.find((item) => item.id === "open-in-new-window");
+    expect(entry).toEqual({
+      id: "open-in-new-window",
+      label: "Open in new window",
+    });
+  });
 });

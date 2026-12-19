@@ -44,6 +44,7 @@ import { m } from "../i18n/messages.ts";
 import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts";
 import { makeQuitShortcutHandler } from "./QuitHold.ts";
 import { copyContextMenuImage } from "./ContextMenuImage.ts";
+import { createThreadPopoutController, type ThreadPopoutController } from "./ThreadPopout.ts";
 
 const TITLEBAR_HEIGHT = 40;
 
@@ -145,6 +146,8 @@ export class DesktopWindow extends Context.Service<
     readonly zoomMain: (direction: MainWindowZoomDirection) => Effect.Effect<void>;
     readonly runMainContentsCommand: (command: MainWindowContentsCommand) => Effect.Effect<void>;
     readonly syncAppearance: Effect.Effect<void>;
+    readonly prepareThreadPopout?: Effect.Effect<string | null>;
+    readonly revealThreadPopout?: (frameName: string) => Effect.Effect<boolean>;
   }
 >()("@egresscode/desktop/window/DesktopWindow") {}
 
@@ -232,6 +235,14 @@ function normalBoundsOnWindowDisplay(
 function readDisplayBoundsOrEmpty(): readonly DisplayBounds[] {
   try {
     return Electron.screen.getAllDisplays().map((display) => display.bounds);
+  } catch {
+    return [];
+  }
+}
+
+function readDisplayWorkAreasOrEmpty(): readonly DisplayBounds[] {
+  try {
+    return Electron.screen.getAllDisplays().map((display) => display.workArea ?? display.bounds);
   } catch {
     return [];
   }
@@ -402,8 +413,10 @@ export const make = Effect.gen(function* () {
   const context = yield* Effect.context<DesktopWindowRuntimeServices>();
   const runFork = Effect.runForkWith(context);
   const runPromise = Effect.runPromiseWith(context);
+  const runSync = Effect.runSyncWith(context);
   const mainWindowMutex = yield* Semaphore.make(1);
   const pendingMainReveals = new WeakMap<Electron.BrowserWindow, Effect.Effect<void>>();
+  const popoutControllers = new WeakMap<Electron.BrowserWindow, ThreadPopoutController>();
   const revealMain = Effect.fn("desktop.window.revealMain")((window: Electron.BrowserWindow) =>
     Effect.suspend(() => pendingMainReveals.get(window) ?? electronWindow.reveal(window)),
   );
@@ -747,9 +760,11 @@ export const make = Effect.gen(function* () {
           }),
         );
       });
-      contents.on("did-create-window", (popup) => {
-        installContextMenu(popup, popup.webContents);
-      });
+      if (contents !== window.webContents) {
+        contents.on("did-create-window", (popup) => {
+          if (!popup.isDestroyed()) installContextMenu(popup, popup.webContents);
+        });
+      }
     };
     installContextMenu(window, window.webContents);
     window.webContents.on("did-attach-webview", (_event, contents) => {
@@ -757,11 +772,59 @@ export const make = Effect.gen(function* () {
       void runPromise(previewManager.prepareWebview(contents));
     });
 
-    window.webContents.setWindowOpenHandler(({ url }) => {
+    const openExternalIfSafe = (url: string) => {
       if (Option.isSome(ElectronShell.parseSafeExternalUrl(url))) {
         void runPromise(electronShell.openExternal(url));
       }
+    };
+    const popoutIcon = "icon" in iconOption ? iconOption.icon : undefined;
+    const popoutController = createThreadPopoutController({
+      displayName: environment.displayName,
+      ...(popoutIcon === undefined ? {} : { icon: popoutIcon }),
+      now: () => runSync(Clock.currentTimeMillis),
+      isAllowed: () => !window.isDestroyed() && !runSync(Ref.get(desktopState.quitting)),
+      getDisplays: readDisplayWorkAreasOrEmpty,
+      getOwnerBounds: () => {
+        if (window.isDestroyed() || window.isMinimized()) return undefined;
+        try {
+          return window.getBounds();
+        } catch {
+          return undefined;
+        }
+      },
+      getShouldUseDarkColors: () => {
+        try {
+          return runSync(electronTheme.shouldUseDarkColors);
+        } catch {
+          return shouldUseDarkColors;
+        }
+      },
+      markAuxiliary: (popup) => {
+        if (electronWindow.markAuxiliary !== undefined) {
+          runSync(electronWindow.markAuxiliary(popup));
+        }
+      },
+      openExternal: openExternalIfSafe,
+    });
+    popoutControllers.set(window, popoutController);
+    window.webContents.on("did-create-window", (popup, details) => {
+      if (!popoutController.attachChildWindow(popup, details)) {
+        return;
+      }
+      installContextMenu(popup, popup.webContents);
+    });
+    window.webContents.setWindowOpenHandler((details) => {
+      const popoutResponse = popoutController.handleWindowOpen(details);
+      if (popoutResponse !== null) {
+        return popoutResponse;
+      }
+      openExternalIfSafe(details.url);
       return { action: "deny" };
+    });
+    window.webContents.on("did-start-navigation", (event) => {
+      if (event.isMainFrame && !event.isSameDocument) {
+        popoutController.closeAll();
+      }
     });
     window.webContents.on("will-navigate", (event, url) => {
       if (
@@ -774,9 +837,7 @@ export const make = Effect.gen(function* () {
       }
 
       event.preventDefault();
-      if (Option.isSome(ElectronShell.parseSafeExternalUrl(url))) {
-        void runPromise(electronShell.openExternal(url));
-      }
+      openExternalIfSafe(url);
     });
 
     const quitShortcutHandler = makeQuitShortcutHandler({
@@ -948,6 +1009,7 @@ export const make = Effect.gen(function* () {
       },
     );
     window.webContents.on("render-process-gone", (_event, details) => {
+      popoutController.closeAll();
       const recoverable =
         details.reason === "crashed" ||
         details.reason === "oom" ||
@@ -1029,6 +1091,8 @@ export const make = Effect.gen(function* () {
     }
 
     window.on("closed", () => {
+      popoutController.closeAll();
+      popoutControllers.delete(window);
       if (!backendHasStarted) mainClosedDuringStartup = true;
       clearDevelopmentLoadRetry();
       clearBoundsPersist();
@@ -1238,6 +1302,18 @@ export const make = Effect.gen(function* () {
         syncWindowAppearance(window, titleBarOverlay, shouldUseDarkColors, environment.platform),
       );
     }).pipe(Effect.withSpan("desktop.window.syncAppearance")),
+    prepareThreadPopout: Effect.gen(function* () {
+      if (yield* Ref.get(desktopState.quitting)) return null;
+      const main = yield* electronWindow.main;
+      if (Option.isNone(main) || main.value.isDestroyed()) return null;
+      return popoutControllers.get(main.value)?.prepare() ?? null;
+    }).pipe(Effect.withSpan("desktop.window.prepareThreadPopout")),
+    revealThreadPopout: Effect.fn("desktop.window.revealThreadPopout")(function* (frameName) {
+      if (yield* Ref.get(desktopState.quitting)) return false;
+      const main = yield* electronWindow.main;
+      if (Option.isNone(main) || main.value.isDestroyed()) return false;
+      return popoutControllers.get(main.value)?.reveal(frameName) ?? false;
+    }),
   });
 });
 

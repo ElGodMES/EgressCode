@@ -27,6 +27,11 @@ import { titleRegenerationToast } from "../components/threadTitleRegenerationToa
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import { copyThreadReference } from "../lib/copyThreadReference";
 import {
+  canOpenThreadPopouts,
+  openThreadPopout,
+  threadPopoutDenialDescription,
+} from "../lib/threadPopout";
+import {
   isThreadExportInFlight,
   runThreadConversationExport,
 } from "../lib/exportThreadConversation";
@@ -145,6 +150,7 @@ export function useThreadActionMenu(input: {
       const items = buildThreadActionMenuItems({
         canOperate: readEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope),
         canFind: onFind !== undefined,
+        canOpenInNewWindow: thread.deletedAt == null && canOpenThreadPopouts(),
         branch: thread.branch ?? null,
         projectFilter: null,
         isPinned: thread.pinnedAt != null,
@@ -200,6 +206,19 @@ export function useThreadActionMenu(input: {
         }
       };
       switch (action) {
+        case "open-in-new-window": {
+          const result = openThreadPopout(threadRef);
+          if (result.status === "denied") {
+            toastManager.add(
+              stackedThreadToast({
+                type: "error",
+                title: m(msg("Could not open thread window")),
+                description: threadPopoutDenialDescription(result.reason),
+              }),
+            );
+          }
+          return;
+        }
         case "export-markdown":
         case "export-json":
         case "copy-markdown":
@@ -334,15 +353,15 @@ export function useThreadActionMenu(input: {
             );
             if (confirmed._tag === "Failure" || !confirmed.value) return;
           }
-          let didArchive = false;
+          const archiveState = { didArchive: false };
           const result = await archiveThread(threadRef, {
             onArchived: () => {
-              didArchive = true;
+              archiveState.didArchive = true;
             },
           });
           if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
             failureToast(
-              didArchive
+              archiveState.didArchive
                 ? m(msg("Thread archived, but navigation failed"))
                 : m(msg("Failed to archive thread")),
               squashAtomCommandFailure(result),

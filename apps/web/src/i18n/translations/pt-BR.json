@@ -10520,5 +10520,18 @@
       "v": "v"
     },
     " conectada neste host."
-  ]
+  ],
+  "48bccaea96346e35": "A janela foi bloqueada ou fechada antes de abrir.",
+  "09eb6163347cc63c": "Não foi possível inicializar a nova janela.",
+  "fdcb703500f11c1b": "Não é possível abrir uma nova janela agora.",
+  "59f2a40be2fb888c": "Não foi possível abrir a janela do thread",
+  "48b4155d7bacaa86": "Janela do thread",
+  "696885e9e5e92759": "Voltar para a janela principal",
+  "86a5571b250a1e7b": "Fechar janela",
+  "d09fbbf6088eee10": "Este thread está oculto pelo filtro atual.",
+  "255a537ab23ddd2d": "Este thread não está mais disponível.",
+  "53c7e9398ee47f79": "Aberto em outra janela",
+  "553de1323d785246": "Este thread está aberto em sua própria janela. Fechá-la devolve o controle para cá.",
+  "8d18028a1cafd516": "Focar janela",
+  "857c40e25a3162fd": "Abrir em nova janela"
 }
