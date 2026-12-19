@@ -518,6 +518,26 @@ function isLaterRead(a: CachedFile, b: CachedFile): boolean {
   return a.mtimeMs > b.mtimeMs || (a.mtimeMs === b.mtimeMs && a.size > b.size);
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+export function calculateRetainedSinceBounds(args: {
+  readonly startedAtMs: number;
+  readonly windowStartMs: number;
+  readonly usageHistoryRetentionDays: number | "unlimited";
+}): {
+  readonly retentionCutoffMs: number;
+  readonly retainedSinceMs: number;
+} {
+  const retentionCutoffMs =
+    args.usageHistoryRetentionDays === "unlimited"
+      ? 0
+      : Math.max(0, args.startedAtMs - args.usageHistoryRetentionDays * DAY_MS);
+  return {
+    retentionCutoffMs,
+    retainedSinceMs: Math.max(args.windowStartMs, retentionCutoffMs),
+  };
+}
+
 const sharedSessionProviders: ReadonlySet<UsageProviderKind> = new Set(
   transcriptReaders.flatMap(({ reader }) =>
     reader.format.sharedSessionsAcrossFiles ? [reader.provider] : [],
@@ -2114,11 +2134,11 @@ export const make = Effect.gen(function* () {
     const windowStartMs =
       (hourlyWindow?.sinceTimeMs ?? DateTime.toEpochMillis(windowStart.value)) - MTIME_SLACK_MS;
 
-    const retentionCutoffMs =
-      settings.usageHistoryRetentionDays === "unlimited"
-        ? 0
-        : Math.max(0, startedAtMs - settings.usageHistoryRetentionDays * 24 * 60 * 60 * 1000);
-    const retainedSinceMs = Math.max(windowStartMs, retentionCutoffMs);
+    const { retentionCutoffMs, retainedSinceMs } = calculateRetainedSinceBounds({
+      startedAtMs,
+      windowStartMs,
+      usageHistoryRetentionDays: settings.usageHistoryRetentionDays,
+    });
 
     const awaitRefresh = input.awaitRefresh === true;
     const isDaily = (input.resolution ?? "day") === "day";

@@ -6740,3 +6740,120 @@ describe("UsageService", () => {
       }),
   );
 });
+
+describe("retainedSinceMs", () => {
+  const dayMs = 24 * HOUR_MS;
+
+  it("keeps windowStartMs for unlimited retention and clamps negative starts to epoch", () => {
+    assert.deepStrictEqual(
+      UsageService.calculateRetainedSinceBounds({
+        startedAtMs: CURSOR_NOW,
+        windowStartMs: CURSOR_NOW - 14 * dayMs,
+        usageHistoryRetentionDays: "unlimited",
+      }),
+      {
+        retentionCutoffMs: 0,
+        retainedSinceMs: CURSOR_NOW - 14 * dayMs,
+      },
+    );
+    assert.deepStrictEqual(
+      UsageService.calculateRetainedSinceBounds({
+        startedAtMs: CURSOR_NOW,
+        windowStartMs: -36 * HOUR_MS,
+        usageHistoryRetentionDays: "unlimited",
+      }),
+      {
+        retentionCutoffMs: 0,
+        retainedSinceMs: 0,
+      },
+    );
+  });
+
+  it("uses finite retention cutoff when it is later than windowStartMs", () => {
+    const cutoff = CURSOR_NOW - 30 * dayMs;
+    assert.deepStrictEqual(
+      UsageService.calculateRetainedSinceBounds({
+        startedAtMs: CURSOR_NOW,
+        windowStartMs: CURSOR_NOW - 90 * dayMs,
+        usageHistoryRetentionDays: 30,
+      }),
+      {
+        retentionCutoffMs: cutoff,
+        retainedSinceMs: cutoff,
+      },
+    );
+    assert.deepStrictEqual(
+      UsageService.calculateRetainedSinceBounds({
+        startedAtMs: CURSOR_NOW,
+        windowStartMs: CURSOR_NOW - dayMs,
+        usageHistoryRetentionDays: 0,
+      }),
+      {
+        retentionCutoffMs: CURSOR_NOW,
+        retainedSinceMs: CURSOR_NOW,
+      },
+    );
+  });
+
+  it("keeps windowStartMs when the window is later than or equal to retention cutoff", () => {
+    const cutoff = CURSOR_NOW - 92 * dayMs;
+    assert.deepStrictEqual(
+      UsageService.calculateRetainedSinceBounds({
+        startedAtMs: CURSOR_NOW,
+        windowStartMs: CURSOR_NOW - 7 * dayMs,
+        usageHistoryRetentionDays: 92,
+      }),
+      {
+        retentionCutoffMs: cutoff,
+        retainedSinceMs: CURSOR_NOW - 7 * dayMs,
+      },
+    );
+    assert.deepStrictEqual(
+      UsageService.calculateRetainedSinceBounds({
+        startedAtMs: CURSOR_NOW,
+        windowStartMs: cutoff,
+        usageHistoryRetentionDays: 92,
+      }),
+      {
+        retentionCutoffMs: cutoff,
+        retainedSinceMs: cutoff,
+      },
+    );
+  });
+
+  it("clamps retention cutoff to epoch zero when retention exceeds startedAtMs", () => {
+    assert.deepStrictEqual(
+      UsageService.calculateRetainedSinceBounds({
+        startedAtMs: 10 * dayMs,
+        windowStartMs: -36 * HOUR_MS,
+        usageHistoryRetentionDays: 30,
+      }),
+      {
+        retentionCutoffMs: 0,
+        retainedSinceMs: 0,
+      },
+    );
+    assert.deepStrictEqual(
+      UsageService.calculateRetainedSinceBounds({
+        startedAtMs: 10 * dayMs,
+        windowStartMs: 5 * dayMs,
+        usageHistoryRetentionDays: 30,
+      }),
+      {
+        retentionCutoffMs: 0,
+        retainedSinceMs: 5 * dayMs,
+      },
+    );
+    assert.deepStrictEqual(
+      UsageService.calculateRetainedSinceBounds({
+        startedAtMs: CURSOR_NOW,
+        windowStartMs: 0,
+        usageHistoryRetentionDays: 36500,
+      }),
+      {
+        retentionCutoffMs: 0,
+        retainedSinceMs: 0,
+      },
+    );
+  });
+});
