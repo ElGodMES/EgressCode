@@ -6,12 +6,12 @@
   "acpReviewerPromptInstructionsBytes": 3269,
   "claudeSystemAppendBytes": 9810,
   "codexAdditionalContextBytes": 11208,
-  "defaultTeamLeadPromptBytes": 2811,
+  "defaultTeamLeadPromptBytes": 2751,
   "delegatedCoderTurn1WrapperBytes": 1860,
   "delegatedInspectorTurn1WrapperBytes": 2070,
   "delegatedPlannerTurn1WrapperBytes": 1946,
   "delegatedReviewerTurn1WrapperBytes": 2190,
   "hostEnvironmentGuidanceBytes": 219,
   "mcpToolListJsonBytes": 75312,
-  "mixedTeamLeadPromptBytes": 3636
+  "mixedTeamLeadPromptBytes": 3576
 }

@@ -775,19 +775,37 @@ describe("ServerSettings agentRoles across versions", () => {
     expect(orchestrator).not.toMatch(/\b(?:10|14)\b.*tool|tool.*(?:10|14)/i);
     expect(orchestrator).toMatch(/honor explicit choices and never switch providers/i);
     expect(orchestrator).toMatch(/no transcripts or history/i);
-    expect(orchestrator).toContain("Trivial 1-file fix");
+    expect(orchestrator).toContain("Trivial fix");
+    expect(orchestrator).toContain("co-located test");
+    expect(orchestrator).toContain(
+      "mandatory: shared interface/security/auth/concurrency/>2 files",
+    );
     expect(orchestrator).toContain("Known small change");
     expect(orchestrator).toContain("Multi-slice or unknown scope");
     expect(orchestrator).toContain(
       "plan directly with bounded ec_ws_* reads (<=3 disjoint items) -> Coder -> Reviewer.",
     );
     expect(orchestrator).not.toContain("1 upfront Planner pass");
+    expect(orchestrator.length).toBeLessThanOrEqual(2000);
+    const outgoingOrchestrator = orchestrator.replace(
+      "Routing: Trivial fix (known source file or + co-located test, <=30 lines, deterministic ec_verify, no shared interface/security/auth/concurrency): direct or Coder-only w/ ec_verify. Known small change (<=2 files, clear criteria): 1 checklist item -> Coder -> Reviewer (mandatory: shared interface/security/auth/concurrency/>2 files). Multi-slice or unknown scope: plan directly with bounded ec_ws_* reads (<=3 disjoint items) -> Coder -> Reviewer. Current branch unless isolated; no branching, recurse/replan; 1 recon slice/child; stop at 80% budget (200,000/250,000) or 50 tool calls, whichever comes first.",
+      "Routing: Trivial 1-file fix (known path, <=30 changed lines, covered by deterministic ec_verify, no shared interface changes): handle directly or use Coder only with ec_verify proof. Known small change (<=2 known files, clear acceptance criteria): 1 checklist item -> Coder -> Reviewer. Multi-slice or unknown scope (>2 files, unknown paths/callers, or shared interface/perf changes): plan directly with bounded ec_ws_* reads (<=3 disjoint items) -> Coder -> Reviewer. Work directly on main/current branch unless isolated; never create extra branches or recurse/replan; 1 recon slice/child; stop at 80% budget (200,000/250,000) or 50 tool calls, whichever comes first.",
+    );
     expect(
       normalizeAgentRoles([
         {
           id: "orchestrator",
           label: "Orchestrator",
-          prompt: orchestrator.replace(
+          prompt: outgoingOrchestrator,
+        },
+      ])[0]?.prompt,
+    ).toBe(orchestrator);
+    expect(
+      normalizeAgentRoles([
+        {
+          id: "orchestrator",
+          label: "Orchestrator",
+          prompt: outgoingOrchestrator.replace(
             "plan directly with bounded ec_ws_* reads (<=3 disjoint items) -> Coder -> Reviewer.",
             "1 upfront Planner pass (<=3 disjoint items) -> Coder -> Reviewer.",
           ),

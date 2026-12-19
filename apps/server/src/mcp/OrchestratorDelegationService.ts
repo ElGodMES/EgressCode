@@ -264,6 +264,108 @@ import {
   taskStatusForRun,
 } from "./OrchestratorTaskService.ts";
 
+const REVIEWER_HANDOFF_BRIEF_MAX_BYTES = 2_048;
+
+const isContainedWithinDiffRoot = (
+  pathService: Path.Path,
+  rootResolved: string,
+  candidateResolved: string,
+): boolean => {
+  const relative = pathService.relative(rootResolved, candidateResolved);
+  return (
+    relative === "" ||
+    (relative !== ".." &&
+      !relative.startsWith(`..${pathService.sep}`) &&
+      !relative.startsWith("../") &&
+      !relative.startsWith("..\\") &&
+      !pathService.isAbsolute(relative))
+  );
+};
+
+const listApplicableAgentsPaths = Effect.fn("OrchestratorMcpService.listApplicableAgentsPaths")(
+  function* (
+    fileSystem: FileSystem.FileSystem,
+    pathService: Path.Path,
+    diffRoot: string,
+    assignedPaths: ReadonlyArray<string>,
+  ) {
+    const rootResolved = pathService.resolve(diffRoot);
+    const rootStat = yield* fileSystem.stat(rootResolved).pipe(Effect.option);
+    if (Option.isNone(rootStat) || rootStat.value.type !== "Directory") return undefined;
+
+    const candidateRelDirs = new Map<string, string>([["", ""]]);
+    for (const rawEntry of assignedPaths) {
+      const trimmed = rawEntry.trim();
+      if (trimmed.length === 0) continue;
+      if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) continue;
+      if (
+        pathService.sep === "/" &&
+        (/^[a-zA-Z]:[/\\]/.test(trimmed) || trimmed.startsWith("\\\\"))
+      ) {
+        continue;
+      }
+      const normalized = trimmed.replaceAll("\\", "/");
+      const endsWithSlash = normalized.endsWith("/");
+      const isUnc = normalized.startsWith("//");
+      const isPosixRooted = !isUnc && normalized.startsWith("/");
+      const bodySegments = (
+        isUnc ? normalized.slice(2) : isPosixRooted ? normalized.slice(1) : normalized
+      ).split("/");
+      const prefixSegments: Array<string> = [];
+      let hadGlob = false;
+      for (const segment of bodySegments) {
+        if (/[*?[\]]/.test(segment)) {
+          hadGlob = true;
+          break;
+        }
+        if (segment.length > 0) prefixSegments.push(segment);
+      }
+      const prefixPath = (isUnc ? "//" : isPosixRooted ? "/" : "") + prefixSegments.join("/");
+      const resolved = pathService.resolve(rootResolved, prefixPath);
+      if (!isContainedWithinDiffRoot(pathService, rootResolved, resolved)) continue;
+      let current =
+        hadGlob || endsWithSlash || resolved === rootResolved
+          ? resolved
+          : pathService.dirname(resolved);
+      while (isContainedWithinDiffRoot(pathService, rootResolved, current)) {
+        const relDir = pathService.relative(rootResolved, current).replaceAll("\\", "/");
+        const key = pathService.sep === "\\" ? relDir.toLowerCase() : relDir;
+        if (!candidateRelDirs.has(key)) candidateRelDirs.set(key, relDir);
+        if (relDir === "") break;
+        const parent = pathService.dirname(current);
+        if (parent === current) break;
+        current = parent;
+      }
+    }
+
+    const sortedRelDirs = [...candidateRelDirs.values()].toSorted((left, right) => {
+      const leftDepth = left === "" ? 0 : left.split("/").length;
+      const rightDepth = right === "" ? 0 : right.split("/").length;
+      if (leftDepth !== rightDepth) return leftDepth - rightDepth;
+      return left.localeCompare(right);
+    });
+    const realRootOpt = yield* fileSystem.realPath(rootResolved).pipe(Effect.option);
+    if (Option.isNone(realRootOpt)) return undefined;
+    const found: Array<string> = [];
+    for (const relDir of sortedRelDirs) {
+      const dirPath = relDir === "" ? rootResolved : pathService.join(rootResolved, relDir);
+      const candidatePath = pathService.join(dirPath, "AGENTS.md");
+      const info = yield* fileSystem.stat(candidatePath).pipe(Effect.option);
+      if (Option.isNone(info) || info.value.type !== "File") continue;
+      // Fail closed when realPath fails so symlinked AGENTS.md cannot escape diffRoot.
+      const realCandidateOpt = yield* fileSystem.realPath(candidatePath).pipe(Effect.option);
+      if (
+        Option.isNone(realCandidateOpt) ||
+        !isContainedWithinDiffRoot(pathService, realRootOpt.value, realCandidateOpt.value)
+      ) {
+        continue;
+      }
+      found.push(relDir === "" ? "AGENTS.md" : `${relDir}/AGENTS.md`);
+    }
+    return found as ReadonlyArray<string>;
+  },
+);
+
 export interface OrchestratorDelegationServiceShape {
   readonly delegateTask: (
     scope: McpInvocationScope,
@@ -406,6 +508,12 @@ const make = Effect.gen(function* () {
   ) {
     if (handoffTaskIds === undefined || handoffTaskIds.length === 0) return undefined;
     const independentReviewer = options?.independentReviewer === true;
+    const handoffFsOpt: Option.Option<FileSystem.FileSystem> = independentReviewer
+      ? Option.orElse(yield* Effect.serviceOption(FileSystem.FileSystem), () => layerFileSystem)
+      : Option.none();
+    const handoffPathOpt: Option.Option<Path.Path> = independentReviewer
+      ? Option.orElse(yield* Effect.serviceOption(Path.Path), () => layerPath)
+      : Option.none();
     const ids = [...new Set(handoffTaskIds)];
     const tasks = yield* loadTasks(scope.thread.threadId, ids);
     const receiptReadFailure = () =>
@@ -637,17 +745,41 @@ const make = Effect.gen(function* () {
           managedReceipt ? findOutOfScopeReceiptFiles : findOutOfScopeChangedFiles
         )(changedFiles, checklistItem?.files ?? [], diffRoot);
 
+        const specItem = checklistItem ?? (itemMatches ? requestedItem : undefined);
+        const dispatchBrief = options.dispatchTask.trim();
+        const reviewBriefSection =
+          dispatchBrief.length > 0
+            ? `#### Review Brief\n${truncateRecoveryUtf8(dispatchBrief, REVIEWER_HANDOFF_BRIEF_MAX_BYTES, "review brief")}`
+            : undefined;
+        const assignedInstructionPaths =
+          specItem?.files && specItem.files.length > 0 ? specItem.files : changedFiles;
+        const applicableAgentsPaths =
+          diffRoot !== undefined && Option.isSome(handoffFsOpt) && Option.isSome(handoffPathOpt)
+            ? yield* listApplicableAgentsPaths(
+                handoffFsOpt.value,
+                handoffPathOpt.value,
+                diffRoot,
+                assignedInstructionPaths,
+              )
+            : undefined;
         const plannerSpecLines = [
           "#### Planner Spec",
-          `- id: ${checklistItem?.id ?? linkedChecklistItemId ?? "(unlinked)"}`,
-          ...(checklistItem?.text ? [`- text: ${checklistItem.text}`] : []),
-          ...(checklistItem?.files && checklistItem.files.length > 0
-            ? [`- files: [${checklistItem.files.join(", ")}]`]
+          `- id: ${specItem?.id ?? linkedChecklistItemId ?? options.checklistItemId ?? "(unlinked)"}`,
+          ...(specItem?.text ? [`- text: ${specItem.text}`] : []),
+          ...(specItem?.files && specItem.files.length > 0
+            ? [`- files: [${specItem.files.join(", ")}]`]
             : []),
-          ...(checklistItem?.acceptanceCriteria
-            ? [`- acceptanceCriteria: ${checklistItem.acceptanceCriteria}`]
+          ...(specItem?.acceptanceCriteria
+            ? [`- acceptanceCriteria: ${specItem.acceptanceCriteria}`]
             : []),
-          ...(checklistItem?.verifyCmd ? [`- verifyCmd: ${checklistItem.verifyCmd}`] : []),
+          ...(specItem?.verifyCmd ? [`- verifyCmd: ${specItem.verifyCmd}`] : []),
+          ...(applicableAgentsPaths !== undefined
+            ? [
+                applicableAgentsPaths.length > 0
+                  ? `- applicableInstructions: [${applicableAgentsPaths.join(", ")}] (existing files only; do not probe missing AGENTS.md paths)`
+                  : "- applicableInstructions: [] (none verified; do not probe missing AGENTS.md paths)",
+              ]
+            : []),
           `- baseSha: ${fullBaseSha ?? "unpinned"}`,
         ];
 
@@ -750,7 +882,7 @@ const make = Effect.gen(function* () {
                 "- Passing checks are not review coverage. Report any unread paths or hunks as partial review and do not give a whole-change PASS.",
               ]
             : [
-                "- No saved diff is available. The file inventory and check results alone do not establish review coverage.",
+                "- No saved team patch is available (ec_diff receiptId requires a saved team patch). Use ec_diff with paths on shared checkouts; the file inventory and check results alone do not establish review coverage.",
               ]),
         ];
         const diffSectionLines =
@@ -764,7 +896,7 @@ const make = Effect.gen(function* () {
               ]
             : [
                 `#### Raw git diff${fullBaseSha !== null ? ` (vs ${fullBaseSha})` : ""}`,
-                "- No saved patch is available for this handoff.",
+                "- No saved patch is available for this handoff (ec_diff receiptId requires a saved team patch; use ec_diff with paths on shared checkouts).",
               ];
 
         const checkLines =
@@ -777,12 +909,13 @@ const make = Effect.gen(function* () {
                     `  - ${check.source}: exit=${check.exitCode}, errors=${check.errorCount}, warnings=${check.warningCount}${check.summary ? ` | ${check.summary}` : ""}`,
                 ),
               ];
+        const hasPassingVerifyEvidence =
+          specItem?.verificationEvidence?.some((ev) => ev.passed) === true;
         const evidenceLines =
-          checklistItem?.verificationEvidence !== undefined &&
-          checklistItem.verificationEvidence.length > 0
+          specItem?.verificationEvidence !== undefined && specItem.verificationEvidence.length > 0
             ? [
                 "- verificationEvidence:",
-                ...checklistItem.verificationEvidence
+                ...specItem.verificationEvidence
                   .slice(-5)
                   .map(
                     (ev) =>
@@ -803,11 +936,25 @@ const make = Effect.gen(function* () {
             : []),
           ...checkLines,
           ...evidenceLines,
-          ...(ecDiffCall ? [`- verify independently via ${ecDiffCall} and ec_verify.`] : []),
+          ...(hasPassingVerifyEvidence
+            ? [
+                "- Passing verificationEvidence is recorded above; skip identical ec_verify checks unless the diff changed or an unverified gap remains.",
+              ]
+            : []),
+          ...(ecDiffCall
+            ? [
+                hasPassingVerifyEvidence
+                  ? `- inspect the saved patch via ${ecDiffCall} (receiptId requires a saved team patch; use ec_diff with paths on shared checkouts).`
+                  : `- verify independently via ${ecDiffCall} and ec_verify (receiptId requires a saved team patch; use ec_diff with paths on shared checkouts).`,
+              ]
+            : [
+                "- No saved team patch receiptId is available here (ec_diff receiptId requires a saved team patch; use ec_diff with paths on shared checkouts).",
+              ]),
         ];
 
         const reviewerSections = [
           `Task ${id} (${task?.status ?? "completed"}): strict zero-chat-context review packet (Coder prose and scratchpad omitted).`,
+          ...(reviewBriefSection !== undefined ? [reviewBriefSection] : []),
           plannerSpecLines.join("\n"),
           inventoryLines.join("\n"),
           diffSectionLines.join("\n"),

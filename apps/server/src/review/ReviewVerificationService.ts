@@ -368,6 +368,51 @@ const encodeVerifyEvidenceKey = Schema.encodeSync(UnknownJsonString);
 const decodeUnknownJson = Schema.decodeUnknownOption(UnknownJsonString);
 const encodeUnknownJson = Schema.encodeOption(UnknownJsonString);
 
+const MAX_CONCURRENT_SCOPED_VERIFY = 3;
+
+function scopedVerifyCacheKeys(
+  mode: ScopedVerifyInput["mode"],
+  workspaceRoot: string,
+  platform: NodeJS.Platform,
+): ReadonlyArray<string> {
+  const normalizedRoot = (
+    platform === "win32" ? workspaceRoot.replace(/\//g, "\\").toLowerCase() : workspaceRoot
+  ).replace(/[\\/]+$/, "");
+  if (mode === "check_changed") {
+    return [`lint:${normalizedRoot}`, `test:${normalizedRoot}`, `typecheck:${normalizedRoot}`];
+  }
+  return [`${mode}:${normalizedRoot}`];
+}
+
+function prependWindowsPathEntry(
+  env: Record<string, string>,
+  entry: string,
+): Record<string, string> {
+  const normalizedEntry = entry.replace(/[\\/]+$/, "").toLowerCase();
+  const next: Record<string, string> = {};
+  let pathKey = "PATH";
+  let sawPathKey = false;
+  const existingEntries: Array<string> = [];
+  for (const [key, value] of Object.entries(env)) {
+    if (/^path$/i.test(key)) {
+      if (!sawPathKey) {
+        pathKey = key;
+        sawPathKey = true;
+      }
+      for (const part of value.split(";")) {
+        const trimmed = part.trim();
+        if (trimmed.length === 0) continue;
+        if (trimmed.replace(/[\\/]+$/, "").toLowerCase() === normalizedEntry) continue;
+        existingEntries.push(trimmed);
+      }
+      continue;
+    }
+    next[key] = value;
+  }
+  next[pathKey] = [entry, ...existingEntries].join(";");
+  return next;
+}
+
 function buildSanitizedVerificationEnv(sourceEnv: NodeJS.ProcessEnv): Record<string, string> {
   const base: Record<string, string> = {};
   for (const [key, value] of Object.entries(sourceEnv)) {
@@ -2115,6 +2160,45 @@ export const make = Effect.gen(function* () {
   const activeRuns = new Map<string, ActiveVerificationRun>();
   // Bounded page-0 results that continuation cursors read without re-running or re-counting.
   const verifyPageSnapshots = new Map<string, VerifyPageSnapshot>();
+  const verifyConcurrencyGate = yield* Semaphore.make(MAX_CONCURRENT_SCOPED_VERIFY);
+  const verifyCacheLocks = new Map<
+    string,
+    { readonly semaphore: Semaphore.Semaphore; waiters: number }
+  >();
+
+  const withVerifyCacheLock = <A, E, R>(
+    key: string,
+    effect: Effect.Effect<A, E, R>,
+  ): Effect.Effect<A, E, R> =>
+    Effect.acquireUseRelease(
+      Effect.gen(function* () {
+        const fresh = yield* Semaphore.make(1);
+        let entry = verifyCacheLocks.get(key);
+        if (entry === undefined) {
+          entry = { semaphore: fresh, waiters: 0 };
+          verifyCacheLocks.set(key, entry);
+        }
+        entry.waiters += 1;
+        return entry;
+      }),
+      (entry) => entry.semaphore.withPermits(1)(effect),
+      (entry) =>
+        Effect.sync(() => {
+          entry.waiters -= 1;
+          if (entry.waiters === 0 && verifyCacheLocks.get(key) === entry) {
+            verifyCacheLocks.delete(key);
+          }
+        }),
+    );
+
+  const withVerifyExecutionSlot = <A, E, R>(
+    keys: ReadonlyArray<string>,
+    effect: Effect.Effect<A, E, R>,
+  ): Effect.Effect<A, E, R> => {
+    const sortedUnique = [...new Set(keys)].sort();
+    const bounded = verifyConcurrencyGate.withPermits(1)(effect);
+    return sortedUnique.reduceRight((acc, key) => withVerifyCacheLock(key, acc), bounded);
+  };
 
   yield* Effect.addFinalizer(() =>
     Effect.gen(function* () {
@@ -3914,6 +3998,25 @@ export const make = Effect.gen(function* () {
         currentSource = "verify_cmd";
         currentStepStartMs = yield* Clock.currentTimeMillis;
         const isWin32 = (yield* HostProcess.Platform) === "win32";
+        let verifyCmdEnv = sanitizedEnv;
+        if (isWin32) {
+          let current = effectiveRoot;
+          while (current.length > 0) {
+            const binDir = path.join(current, "node_modules", ".bin");
+            if (
+              !binDir.includes(";") &&
+              (yield* fileSystem
+                .exists(path.join(binDir, "vp.cmd"))
+                .pipe(Effect.orElseSucceed(() => false)))
+            ) {
+              verifyCmdEnv = prependWindowsPathEntry(sanitizedEnv, binDir);
+              break;
+            }
+            const parent = path.dirname(current);
+            if (parent === current || !(yield* isAllowedWorkspacePath(parent))) break;
+            current = parent;
+          }
+        }
         const shellStep = isWin32
           ? usesWindowsCmdChainShell(command)
             ? yield* runSpawnedStep({
@@ -3921,7 +4024,7 @@ export const make = Effect.gen(function* () {
                 command: `chcp 65001 >nul 2>nul & ${command}`,
                 args: [],
                 cwd: effectiveRoot,
-                env: sanitizedEnv,
+                env: verifyCmdEnv,
                 verbatimWindowsShell: true,
               })
             : yield* runSpawnedStep({
@@ -3935,7 +4038,7 @@ export const make = Effect.gen(function* () {
                   `${WINDOWS_POWERSHELL_UTF8_PREFIX}${command}`,
                 ],
                 cwd: effectiveRoot,
-                env: sanitizedEnv,
+                env: verifyCmdEnv,
               })
           : yield* runSpawnedStep({
               source: "verify_cmd",
@@ -4686,6 +4789,10 @@ export const make = Effect.gen(function* () {
       return target.length > 0 ? ` for ${target.join(" and ")}` : "";
     };
 
+    const verifyPlatform = yield* HostProcess.Platform;
+    const verifyCacheRoot = (yield* resolveEnclosingWorkspaceRoot(candidateCwd)) ?? candidateCwd;
+    const verifyCacheKeys = scopedVerifyCacheKeys(input.mode, verifyCacheRoot, verifyPlatform);
+
     if (input.mode === "test") {
       const args: Array<string> = ["test", "run"];
       if (input.testName !== undefined) {
@@ -4695,14 +4802,17 @@ export const make = Effect.gen(function* () {
         args.push(...files);
       }
       const spec: ScopedVerifyCommandSpec = { stepCwd: candidateCwd, command: "vp", args };
-      const outcome = yield* runVpStepOrSkip({
-        source: "test",
-        args: spec.args,
-        cwd: spec.stepCwd,
-        workspaceRoot: candidateCwd,
-        env: sanitizedEnv,
-        requirePackageManifest: false,
-      });
+      const outcome = yield* withVerifyExecutionSlot(
+        verifyCacheKeys,
+        runVpStepOrSkip({
+          source: "test",
+          args: spec.args,
+          cwd: spec.stepCwd,
+          workspaceRoot: candidateCwd,
+          env: sanitizedEnv,
+          requirePackageManifest: false,
+        }),
+      );
       if (outcome.kind === "skipped") {
         const skippedCommand = formatScopedVerifyCommand([spec], candidateCwd);
         if (!hasTestTarget) return yield* finishSkippedVpVerify(skippedCommand);
@@ -4818,43 +4928,55 @@ export const make = Effect.gen(function* () {
       let rawOutputTruncated = false;
       let unexplainedStepFailure = false;
 
-      for (const spec of commands) {
-        const outcome =
-          spec.command === "vp"
-            ? yield* runVpStepOrSkip({
-                source: "typecheck",
-                args: spec.args,
-                cwd: spec.stepCwd,
-                workspaceRoot: candidateCwd,
-                env: sanitizedEnv,
-                requirePackageManifest: false,
-              })
-            : yield* runSpawnedStep({
-                source: "typecheck",
-                command: spec.command,
-                args: spec.args,
-                cwd: spec.stepCwd,
-                env: sanitizedEnv,
-              }).pipe(Effect.map((step) => ({ kind: "executed" as const, step })));
-        if (outcome.kind === "skipped") continue;
-        executedStepCwds.push(spec.stepCwd);
-        const step = outcome.step;
-        if (step.exitCode !== 0 && worstExitCode === 0) {
-          worstExitCode = step.exitCode;
-        }
-        if (step.outputTruncated) {
-          rawOutputTruncated = true;
-        }
-        stdoutLogs.push(step.stdoutText);
-        stderrLogs.push(step.stderrText);
-        const combined = [step.stdoutText, step.stderrText]
-          .filter((part) => part.length > 0)
-          .join("\n");
-        const rewritten = rewriteTypeScriptSubdirPaths(path, candidateCwd, spec.stepCwd, combined);
-        if (isUnexplainedTypecheckStep(step.exitCode, rewritten, candidateCwd)) {
-          unexplainedStepFailure = true;
-        }
-        rewrittenChunks.push(rewritten);
+      if (commands.length > 0) {
+        yield* withVerifyExecutionSlot(
+          verifyCacheKeys,
+          Effect.gen(function* () {
+            for (const spec of commands) {
+              const outcome =
+                spec.command === "vp"
+                  ? yield* runVpStepOrSkip({
+                      source: "typecheck",
+                      args: spec.args,
+                      cwd: spec.stepCwd,
+                      workspaceRoot: candidateCwd,
+                      env: sanitizedEnv,
+                      requirePackageManifest: false,
+                    })
+                  : yield* runSpawnedStep({
+                      source: "typecheck",
+                      command: spec.command,
+                      args: spec.args,
+                      cwd: spec.stepCwd,
+                      env: sanitizedEnv,
+                    }).pipe(Effect.map((step) => ({ kind: "executed" as const, step })));
+              if (outcome.kind === "skipped") continue;
+              executedStepCwds.push(spec.stepCwd);
+              const step = outcome.step;
+              if (step.exitCode !== 0 && worstExitCode === 0) {
+                worstExitCode = step.exitCode;
+              }
+              if (step.outputTruncated) {
+                rawOutputTruncated = true;
+              }
+              stdoutLogs.push(step.stdoutText);
+              stderrLogs.push(step.stderrText);
+              const combined = [step.stdoutText, step.stderrText]
+                .filter((part) => part.length > 0)
+                .join("\n");
+              const rewritten = rewriteTypeScriptSubdirPaths(
+                path,
+                candidateCwd,
+                spec.stepCwd,
+                combined,
+              );
+              if (isUnexplainedTypecheckStep(step.exitCode, rewritten, candidateCwd)) {
+                unexplainedStepFailure = true;
+              }
+              rewrittenChunks.push(rewritten);
+            }
+          }),
+        );
       }
 
       if (commands.length > 0 && executedStepCwds.length === 0) {
@@ -4986,14 +5108,17 @@ export const make = Effect.gen(function* () {
         args.push(...files);
       }
       const spec: ScopedVerifyCommandSpec = { stepCwd: candidateCwd, command: "vp", args };
-      const outcome = yield* runVpStepOrSkip({
-        source: "lint",
-        args: spec.args,
-        cwd: spec.stepCwd,
-        workspaceRoot: candidateCwd,
-        env: sanitizedEnv,
-        requirePackageManifest: false,
-      });
+      const outcome = yield* withVerifyExecutionSlot(
+        verifyCacheKeys,
+        runVpStepOrSkip({
+          source: "lint",
+          args: spec.args,
+          cwd: spec.stepCwd,
+          workspaceRoot: candidateCwd,
+          env: sanitizedEnv,
+          requirePackageManifest: false,
+        }),
+      );
       if (outcome.kind === "skipped") {
         return yield* finishSkippedVpVerify(formatScopedVerifyCommand([spec], candidateCwd));
       }
@@ -5025,14 +5150,17 @@ export const make = Effect.gen(function* () {
       command: "vp",
       args: ["run", "check:changed"],
     };
-    const outcome = yield* runVpStepOrSkip({
-      source: "verify_cmd",
-      args: spec.args,
-      cwd: spec.stepCwd,
-      workspaceRoot: candidateCwd,
-      env: sanitizedEnv,
-      requirePackageManifest: false,
-    });
+    const outcome = yield* withVerifyExecutionSlot(
+      verifyCacheKeys,
+      runVpStepOrSkip({
+        source: "verify_cmd",
+        args: spec.args,
+        cwd: spec.stepCwd,
+        workspaceRoot: candidateCwd,
+        env: sanitizedEnv,
+        requirePackageManifest: false,
+      }),
+    );
     if (outcome.kind === "skipped") {
       return yield* finishSkippedVpVerify(formatScopedVerifyCommand([spec], candidateCwd));
     }

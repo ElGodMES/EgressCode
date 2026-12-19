@@ -1157,7 +1157,10 @@ User request:`;
     );
     expect(leadPrompt).not.toMatch(/\b(?:10|14)\b.*(?:Planner|Coder|Reviewer|tool)/i);
     expect(leadPrompt).toMatch(/never switch providers/i);
-    expect(leadPrompt).toMatch(/Trivial 1-file fix/i);
+    expect(leadPrompt).toMatch(/Trivial fix.*co-located test/i);
+    expect(leadPrompt).toMatch(
+      /mandatory: shared interface\/security\/auth\/concurrency\/>2 files/i,
+    );
     expect(leadPrompt).toMatch(/redact sensitive data/i);
 
     const roster = leadPrompt.split("\n\nTeammates:\n")[1]?.split("\n\n")[0]?.split("\n") ?? [];

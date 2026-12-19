@@ -2579,8 +2579,8 @@ const ROLE_PREINJECTED_TOOL_NAMES: Readonly<
 > = {
   orchestrator: ORCHESTRATOR_PREINJECTED_TOOL_NAMES,
   solo: ["ec_ws_read", "ec_ws_replace", "ec_diff", "ec_verify", "ec_verify_diff"],
-  planner: ["ec_ws_map", "ec_ws_read", "ec_checklist", "delegate_task"],
-  coder: ["ec_ws_read", "ec_ws_replace", "ec_diff", "ec_verify"],
+  planner: ["ec_ws_map", "ec_ws_read", "ec_checklist", "ec_scratchpad", "delegate_task"],
+  coder: ["ec_ws_read", "ec_ws_replace", "ec_diff", "ec_verify", "ec_scratchpad"],
   reviewer: ["ec_ws_read", "ec_diff", "ec_verify", "ec_verify_diff"],
   inspector: ["ec_ws_map", "ec_ws_search", "ec_ws_read", "ec_ws_recent"],
 };
@@ -2628,6 +2628,19 @@ function resolveRoleToolSignatureLane(
   }
 }
 
+const COMPACT_ROLE_TOOL_SIGNATURES: Readonly<
+  Partial<
+    Record<RoleToolSignatureLane, Readonly<Partial<Record<keyof typeof SIGNATURE_TOOLS, string>>>>
+  >
+> = {
+  planner: {
+    ec_scratchpad: "ec_scratchpad(action:'append',note,checklistItemId)",
+  },
+  coder: {
+    ec_scratchpad: "ec_scratchpad(action:'append',note,checklistItemId)",
+  },
+};
+
 const cachedRoleToolSignaturesSections = new Map<RoleToolSignatureLane, string>();
 
 export function buildRoleToolSignaturesSection(
@@ -2638,10 +2651,13 @@ export function buildRoleToolSignaturesSection(
   const cached = cachedRoleToolSignaturesSections.get(lane);
   if (cached !== undefined) return cached;
   const toolNames = ROLE_PREINJECTED_TOOL_NAMES[lane];
-  const lines = toolNames.map(
-    (name) =>
-      `- \`${formatCompactToolSignature(name, advertisedJsonSchema(SIGNATURE_TOOLS[name]!))}\``,
-  );
+  const compactOverrides = COMPACT_ROLE_TOOL_SIGNATURES[lane];
+  const lines = toolNames.map((name) => {
+    const signature =
+      compactOverrides?.[name] ??
+      formatCompactToolSignature(name, advertisedJsonSchema(SIGNATURE_TOOLS[name]!));
+    return `- \`${signature}\``;
+  });
   const rendered = [
     "### eccode Tool Signatures",
     "Required params omit `?`; optional params end with `?`.",
@@ -3139,9 +3155,16 @@ function formatChecklistItemLine(
   ) {
     const evidenceSummary = item.verificationEvidence
       .slice(-3)
-      .map((ev) => `${ev.kind}:${ev.passed ? "pass" : "fail"}`)
-      .join(",");
+      .map((ev) => {
+        const command = ev.command ? ` (${ev.command})` : "";
+        const summary = ev.summary ? ` ${ev.summary.slice(0, 120)}` : "";
+        return `${ev.kind}:${ev.passed ? "pass" : "fail"}${command}${summary}`;
+      })
+      .join(", ");
     details.push(`evidence=[${evidenceSummary}]`);
+    if (item.verificationEvidence.some((ev) => ev.passed)) {
+      details.push("skip identical passing ec_verify unless diff changed or gap remains");
+    }
   }
   const detailText = details.join("; ");
   const files = item.files ?? [];

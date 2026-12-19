@@ -1336,6 +1336,332 @@ describe("ReviewVerificationService", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect(
+    "verify overlaps independent modes with bounded concurrency, serializes conflicting caches, and stays cancellation safe",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const parentRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-conc-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-conc-base-" });
+        const wsA = path.join(parentRoot, "ws-a");
+        const wsB = path.join(parentRoot, "ws-b");
+        for (const ws of [wsA, wsB]) {
+          yield* fs.makeDirectory(ws, { recursive: true });
+          yield* fs.writeFileString(
+            path.join(ws, "package.json"),
+            JSON.stringify({ name: "fixture", scripts: { typecheck: "echo ok" } }),
+          );
+          yield* fs.writeFileString(path.join(ws, "pnpm-workspace.yaml"), "");
+        }
+
+        const makeMilestonedFs = (
+          onExists: (target: string) => Effect.Effect<void>,
+        ): FileSystem.FileSystem => ({
+          ...fs,
+          exists: (target) => fs.exists(target).pipe(Effect.tap(() => onExists(target))),
+        });
+        const outputForMode = (args: ReadonlyArray<string>) =>
+          args[0] === "test"
+            ? { exitCode: 0, stdout: " Test Files  1 passed (1)\n      Tests  1 passed (1)\n" }
+            : { exitCode: 0, stdout: "" };
+
+        // 1. Independent lint/typecheck/test overlap in wsA while a 4th independent call waits at cap 3.
+        let active = 0;
+        let maxActive = 0;
+        const enteredLabels: Array<string> = [];
+        const firstThreeEntered = yield* Deferred.make<void>();
+        const fourthPreChecked = yield* Deferred.make<void>();
+        const releaseAll = yield* Deferred.make<void>();
+        const wsBMarker = path.join(wsB, "pnpm-workspace.yaml");
+        const overlapSpawner = ChildProcessSpawner.make((command) => {
+          const inspected = ChildProcess.isStandardCommand(command)
+            ? inspectChildCommand(command)
+            : { command: "", args: [] };
+          const out = outputForMode(inspected.args);
+          return Effect.gen(function* () {
+            active += 1;
+            if (active > maxActive) maxActive = active;
+            enteredLabels.push(inspected.args.join(" "));
+            if (enteredLabels.length === 3) {
+              yield* Deferred.succeed(firstThreeEntered, undefined);
+            }
+            yield* Deferred.await(releaseAll);
+            return makeStaticHandle(out);
+          }).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                active -= 1;
+              }),
+            ),
+          );
+        });
+
+        const overlapLayer = makeTestLayer({
+          workspaceRoot: parentRoot,
+          baseDir,
+          spawner: overlapSpawner,
+          fileSystem: makeMilestonedFs((target) =>
+            target === wsBMarker
+              ? Deferred.succeed(fourthPreChecked, undefined).pipe(Effect.asVoid)
+              : Effect.void,
+          ),
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          const f1 = yield* Effect.forkChild(
+            service.verify({ mode: "lint", cwd: TrimmedNonEmptyString.make(wsA) }),
+          );
+          const f2 = yield* Effect.forkChild(
+            service.verify({ mode: "typecheck", cwd: TrimmedNonEmptyString.make(wsA) }),
+          );
+          const f3 = yield* Effect.forkChild(
+            service.verify({
+              mode: "test",
+              cwd: TrimmedNonEmptyString.make(wsA),
+              files: [TrimmedNonEmptyString.make("a.test.ts")],
+            }),
+          );
+          const f4 = yield* Effect.forkChild(
+            service.verify({ mode: "lint", cwd: TrimmedNonEmptyString.make(wsB) }),
+          );
+          yield* Deferred.await(firstThreeEntered);
+          yield* Deferred.await(fourthPreChecked);
+          yield* Effect.yieldNow;
+          assert.strictEqual(active, 3);
+          assert.strictEqual(maxActive, 3);
+          assert.strictEqual(enteredLabels.length, 3);
+          yield* Deferred.succeed(releaseAll, undefined);
+          const results = yield* Effect.forEach([f1, f2, f3, f4], Fiber.join);
+          for (const res of results) {
+            assert.strictEqual(res.passed, true);
+          }
+          assert.strictEqual(enteredLabels.length, 4);
+          assert.strictEqual(maxActive, 3);
+        }).pipe(Effect.provide(overlapLayer));
+
+        // 2. Conflicting caches serialize in the same workspace (same mode and check_changed vs each mode).
+        const wsAMarker = path.join(wsA, "pnpm-workspace.yaml");
+        for (const [modeA, modeB] of [
+          ["typecheck", "typecheck"],
+          ["lint", "lint"],
+          ["test", "test"],
+          ["check_changed", "lint"],
+          ["check_changed", "test"],
+          ["check_changed", "typecheck"],
+        ] as const) {
+          let pairActive = 0;
+          let pairMaxActive = 0;
+          let pairEntered = 0;
+          let pairSecondStarted = false;
+          let pairSecondChecks = 0;
+          const expectedSecondChecks = modeB === "test" ? 2 : 1;
+          const pairFirstEntered = yield* Deferred.make<void>();
+          const pairSecondPreChecked = yield* Deferred.make<void>();
+          const pairRelease = yield* Deferred.make<void>();
+          const pairSpawner = ChildProcessSpawner.make((command) => {
+            const inspected = ChildProcess.isStandardCommand(command)
+              ? inspectChildCommand(command)
+              : { command: "", args: [] };
+            const out = outputForMode(inspected.args);
+            return Effect.gen(function* () {
+              pairActive += 1;
+              if (pairActive > pairMaxActive) pairMaxActive = pairActive;
+              pairEntered += 1;
+              if (pairEntered === 1) {
+                yield* Deferred.succeed(pairFirstEntered, undefined);
+              }
+              yield* Deferred.await(pairRelease);
+              return makeStaticHandle(out);
+            }).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  pairActive -= 1;
+                }),
+              ),
+            );
+          });
+          const pairLayer = makeTestLayer({
+            workspaceRoot: parentRoot,
+            baseDir,
+            spawner: pairSpawner,
+            fileSystem: makeMilestonedFs((target) => {
+              if (!pairSecondStarted || target !== wsAMarker) return Effect.void;
+              pairSecondChecks += 1;
+              return pairSecondChecks >= expectedSecondChecks
+                ? Deferred.succeed(pairSecondPreChecked, undefined).pipe(Effect.asVoid)
+                : Effect.void;
+            }),
+          });
+          yield* Effect.gen(function* () {
+            const service = yield* ReviewVerificationService.ReviewVerificationService;
+            const fa = yield* Effect.forkChild(
+              service.verify({
+                mode: modeA,
+                cwd: TrimmedNonEmptyString.make(wsA),
+                ...(modeA === "test" ? { files: [TrimmedNonEmptyString.make("a.test.ts")] } : {}),
+              }),
+            );
+            yield* Deferred.await(pairFirstEntered);
+            pairSecondStarted = true;
+            const fb = yield* Effect.forkChild(
+              service.verify({
+                mode: modeB,
+                cwd: TrimmedNonEmptyString.make(wsA),
+                ...(modeB === "test" ? { files: [TrimmedNonEmptyString.make("b.test.ts")] } : {}),
+              }),
+            );
+            yield* Deferred.await(pairSecondPreChecked);
+            yield* Effect.yieldNow;
+            assert.strictEqual(pairEntered, 1, `${modeA}+${modeB} should serialize`);
+            assert.strictEqual(pairMaxActive, 1, `${modeA}+${modeB} maxActive`);
+            yield* Deferred.succeed(pairRelease, undefined);
+            const [ra, rb] = yield* Effect.all([Fiber.join(fa), Fiber.join(fb)]);
+            assert.strictEqual(ra.passed, true);
+            assert.strictEqual(rb.passed, true);
+            assert.strictEqual(pairEntered, 2);
+            assert.strictEqual(pairMaxActive, 1);
+          }).pipe(Effect.provide(pairLayer));
+        }
+
+        // 3. Interrupting an active or queued caller releases permits without stranding waiters.
+        let cancelEntered = 0;
+        let cancelWaitersStarted = false;
+        let cancelWaiterPreChecks = 0;
+        const cancelFirstEntered = yield* Deferred.make<void>();
+        const cancelWaitersPreChecked = yield* Deferred.make<void>();
+        const cancelFirstRelease = yield* Deferred.make<void>();
+        const cancelSpawner = ChildProcessSpawner.make(() =>
+          Effect.gen(function* () {
+            cancelEntered += 1;
+            if (cancelEntered === 1) {
+              yield* Deferred.succeed(cancelFirstEntered, undefined);
+              yield* Deferred.await(cancelFirstRelease);
+            }
+            return makeStaticHandle({ exitCode: 0, stdout: "" });
+          }),
+        );
+        const cancelLayer = makeTestLayer({
+          workspaceRoot: parentRoot,
+          baseDir,
+          spawner: cancelSpawner,
+          fileSystem: makeMilestonedFs((target) => {
+            if (!cancelWaitersStarted || target !== wsAMarker) return Effect.void;
+            cancelWaiterPreChecks += 1;
+            return cancelWaiterPreChecks >= 2
+              ? Deferred.succeed(cancelWaitersPreChecked, undefined).pipe(Effect.asVoid)
+              : Effect.void;
+          }),
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          const activeFiber = yield* Effect.forkChild(
+            service.verify({ mode: "typecheck", cwd: TrimmedNonEmptyString.make(wsA) }),
+          );
+          yield* Deferred.await(cancelFirstEntered);
+          cancelWaitersStarted = true;
+          const droppedWaiter = yield* Effect.forkChild(
+            service.verify({ mode: "typecheck", cwd: TrimmedNonEmptyString.make(wsA) }),
+          );
+          const survivingWaiter = yield* Effect.forkChild(
+            service.verify({ mode: "typecheck", cwd: TrimmedNonEmptyString.make(wsA) }),
+          );
+          yield* Deferred.await(cancelWaitersPreChecked);
+          yield* Effect.yieldNow;
+          assert.strictEqual(cancelEntered, 1);
+          yield* Fiber.interrupt(droppedWaiter);
+          yield* Fiber.interrupt(activeFiber);
+          const survivor = yield* Fiber.join(survivingWaiter);
+          assert.strictEqual(survivor.passed, true);
+          assert.strictEqual(cancelEntered, 2);
+        }).pipe(Effect.provide(cancelLayer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "verifyDiff prepends workspace node_modules/.bin to sanitized PATH on Windows verifyCmd when vp.cmd exists",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-win-verifycmd-" });
+        const emptyRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-win-verifycmd-empty-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-win-verifycmd-base-" });
+        const binDir = path.join(workspaceRoot, "node_modules", ".bin");
+        yield* fs.makeDirectory(binDir, { recursive: true });
+        yield* fs.writeFileString(path.join(binDir, "vp.cmd"), "@echo off\r\n");
+        yield* fs.writeFileString(path.join(workspaceRoot, "logo.svg"), "<svg/>\n");
+        yield* fs.writeFileString(path.join(emptyRoot, "logo.svg"), "<svg/>\n");
+
+        const runVerifyCmd = (
+          root: string,
+          platform: "win32" | "linux",
+          verifyCmd: string,
+          hostEnv: NodeJS.ProcessEnv,
+        ) =>
+          Effect.gen(function* () {
+            const capturedEnvs: Array<Record<string, string | undefined>> = [];
+            const spawner = ChildProcessSpawner.make((command) => {
+              if (ChildProcess.isStandardCommand(command)) {
+                const raw = command as unknown as {
+                  readonly env?: Record<string, string | undefined>;
+                  readonly options?: { readonly env?: Record<string, string | undefined> };
+                };
+                capturedEnvs.push({ ...(raw.options?.env ?? raw.env) });
+              }
+              return Effect.succeed(makeStaticHandle({ exitCode: 0, stdout: "ok\n" }));
+            });
+            const layer = makeTestLayer({
+              workspaceRoot: root,
+              baseDir,
+              spawner,
+              changedFiles: ["logo.svg"],
+              hostEnv,
+            });
+            const result = yield* Effect.gen(function* () {
+              const service = yield* ReviewVerificationService.ReviewVerificationService;
+              return yield* service.verifyDiff({
+                runId: TrimmedNonEmptyString.make("run-win-vp-path"),
+                cwd: TrimmedNonEmptyString.make(root),
+                verifyCmd: TrimmedNonEmptyString.make(verifyCmd),
+              });
+            }).pipe(
+              Effect.provide(layer),
+              Effect.provideService(HostProcess.Platform, platform),
+              Effect.provideService(HostProcess.Environment, hostEnv),
+            );
+            return { result, capturedEnvs };
+          });
+
+        for (const cmd of ["vp test run ok.test.ts", "vp test run ok.test.ts && vp lint"]) {
+          const { result, capturedEnvs } = yield* runVerifyCmd(workspaceRoot, "win32", cmd, {
+            Path: "C:\\Windows\\System32",
+            SECRET_TOKEN: "must-be-stripped",
+          });
+          assert.strictEqual(result.status, "passed");
+          assert.strictEqual(capturedEnvs.length, 1);
+          const env = capturedEnvs[0]!;
+          const pathKeys = Object.keys(env).filter((key) => /^path$/i.test(key));
+          assert.strictEqual(pathKeys.length, 1);
+          assert.strictEqual(env[pathKeys[0]!], `${binDir};C:\\Windows\\System32`);
+          assert.isUndefined(env.SECRET_TOKEN);
+        }
+
+        const missingShim = yield* runVerifyCmd(emptyRoot, "win32", "vp test run ok.test.ts", {
+          PATH: "C:\\Windows\\System32",
+        });
+        assert.strictEqual(missingShim.result.status, "passed");
+        assert.strictEqual(missingShim.capturedEnvs[0]!.PATH, "C:\\Windows\\System32");
+
+        const linuxRun = yield* runVerifyCmd(workspaceRoot, "linux", "vp test run ok.test.ts", {
+          PATH: "/usr/bin",
+        });
+        assert.strictEqual(linuxRun.result.status, "passed");
+        assert.strictEqual(linuxRun.capturedEnvs[0]!.PATH, "/usr/bin");
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   const zeroCounts = { total: 0, passed: 0, failed: 0, skipped: 0, errors: 1, warnings: 0 };
   const inconclusiveCounts = { ...zeroCounts, errors: 0, warnings: 1 };
   const passingFooter =
