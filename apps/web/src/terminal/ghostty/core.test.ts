@@ -621,4 +621,75 @@ describe("GhosttyTerminalCore mouse encoding", () => {
       core.dispose();
     }
   });
+
+  it("reads retained offscreen wrapped rows, wide glyphs, long graphemes, and reflow via the Ghostty grid ABI", async () => {
+    const ptyWrites: string[] = [];
+    const core = await GhosttyTerminalCore.create(
+      6,
+      3,
+      8,
+      16,
+      {
+        foreground: { r: 255, g: 255, b: 255 },
+        background: { r: 0, g: 0, b: 0 },
+        cursor: { r: 255, g: 255, b: 255 },
+      },
+      (data) => ptyWrites.push(data),
+    );
+    try {
+      const longGrapheme = `e${"\u0301".repeat(20)}`;
+      core.write(`hello world again\r\n中文ab\r\n${longGrapheme}\r\nrow4\r\nrow5\r\nrow6\r\n`);
+      core.setSelection({ x: 0, y: 0, tag: 2 }, { x: 4, y: 0, tag: 2 });
+      const selectedBefore = core.selectionText();
+
+      const scrollbar = core.scrollbarState();
+      expect(scrollbar).not.toBeNull();
+      expect(scrollbar!.total).toBeGreaterThan(scrollbar!.len);
+
+      const rows = core.readScreenRows();
+      expect(rows.length).toBe(scrollbar!.total);
+      expect(rows[0]!.wrapsToNext).toBe(true);
+      expect(rows[0]!.isWrapContinuation).toBe(false);
+      expect(rows[1]!.isWrapContinuation).toBe(true);
+      expect(rows[1]!.wrapsToNext).toBe(true);
+      expect(rows[2]!.isWrapContinuation).toBe(true);
+      expect(rows[2]!.wrapsToNext).toBe(false);
+
+      const row0Text = rows[0]!.cells.map((cell) => cell.text).join("");
+      const row1Text = rows[1]!.cells.map((cell) => cell.text).join("");
+      const row2Text = rows[2]!.cells.map((cell) => cell.text).join("");
+      expect(`${row0Text}${row1Text}${row2Text}`).toBe("hello world again");
+
+      const wideRow = rows[3]!;
+      expect(wideRow.cells[0]).toEqual({ text: "中", wide: GHOSTTY_CELL_WIDE.wide });
+      expect(wideRow.cells[1]).toEqual({ text: "", wide: GHOSTTY_CELL_WIDE.spacerTail });
+      expect(wideRow.cells[2]).toEqual({ text: "文", wide: GHOSTTY_CELL_WIDE.wide });
+      expect(wideRow.cells[3]).toEqual({ text: "", wide: GHOSTTY_CELL_WIDE.spacerTail });
+      expect(wideRow.cells[4]).toEqual({ text: "a", wide: GHOSTTY_CELL_WIDE.narrow });
+      expect(wideRow.cells[5]).toEqual({ text: "b", wide: GHOSTTY_CELL_WIDE.narrow });
+
+      expect(rows[4]!.cells[0]!.text).toBe(longGrapheme);
+
+      // Screen coordinates stay anchored to row 0 while the viewport is scrolled up.
+      core.scroll(-3);
+      const scrolledRows = core.readScreenRows();
+      expect(scrolledRows.slice(0, 5)).toEqual(rows.slice(0, 5));
+      expect(core.selectionText()).toBe(selectedBefore);
+      expect(ptyWrites).toEqual([]);
+
+      // Resizing reflows wrapped lines and updates gridCols used by readScreenRows.
+      core.resize(20, 3, 8, 16);
+      const reflowedRows = core.readScreenRows();
+      expect(reflowedRows[0]!.cols).toBe(20);
+      expect(reflowedRows[0]!.wrapsToNext).toBe(false);
+      expect(
+        reflowedRows[0]!.cells
+          .map((cell) => cell.text)
+          .join("")
+          .trimEnd(),
+      ).toBe("hello world again");
+    } finally {
+      core.dispose();
+    }
+  });
 });

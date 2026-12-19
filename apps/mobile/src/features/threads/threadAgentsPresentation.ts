@@ -5,21 +5,37 @@ import {
   subagentDetailPreview,
 } from "@egresscode/client-runtime/state/subagent-display";
 import {
+  classifySubagentStatus,
+  formatShellExecutionDetails,
+  formatSubagentStatusSummary,
   isActiveSubagentStatus,
+  shellTimingForSubagent,
   type RuntimeSubagent,
+  type RuntimeSubagentStatus,
   type SubagentWorkflowGroup,
 } from "@egresscode/client-runtime/state/subagentRuntime";
+import type { ThreadStructure } from "@egresscode/client-runtime/state/models";
+import {
+  deriveNestedSubagentTree,
+  deriveThreadRelationshipGraph,
+  indexNestedSubagentNodes,
+  sumNestedSubagentCounts,
+  type NestedSubagentNode,
+  type ThreadRelationshipGraph,
+} from "@egresscode/client-runtime/state/thread-relationships";
 import { REASONING_EFFORT_OPTION_IDS } from "@egresscode/client-runtime/state/thread-execution";
-import type {
-  EnvironmentId,
-  OrchestrationV2Subagent,
-  ServerProvider,
+import {
+  type EnvironmentId,
+  type OrchestrationV2Subagent,
+  type OrchestrationV2ThreadShell,
+  type ServerProvider,
   ThreadId,
 } from "@egresscode/contracts";
 import { resolveSelectableModel } from "@egresscode/shared/model";
 import { msg } from "gt-react-native";
 
 import { m, type MessageResolver } from "../../i18n/messages";
+import { scopedThreadKey } from "../../lib/scopedEntities";
 
 const PROMPT_TITLE_LIMIT = 80;
 
@@ -267,4 +283,188 @@ export function resolveSubagentStopTarget(
     };
   }
   return null;
+}
+
+export interface NestedSubagentRowPresentation {
+  readonly title: string;
+  readonly statusLabel: string;
+  readonly tone: SubagentRowTone;
+  readonly detail: string | null;
+  readonly nestedSummary: string | null;
+  readonly live: boolean;
+  readonly timing: {
+    readonly status: RuntimeSubagentStatus;
+    readonly startedAt: string | null;
+    readonly completedAt: string | null;
+  } | null;
+  readonly canOpenThread: boolean;
+}
+
+function shellStatusLabel(status: string | null, resolve: MessageResolver): string {
+  switch (status) {
+    case "preparing":
+    case "starting":
+    case "queued":
+    case "pending":
+    case "running":
+    case "in_progress":
+      return resolve(msg("Working", { $context: "agent status" }));
+    case "waiting":
+    case "blocked":
+      return resolve(msg("Waiting", { $context: "agent status" }));
+    case "idle":
+      return resolve(msg("Idle", { $context: "agent status" }));
+    case "completed":
+      return resolve(msg("Completed", { $context: "agent status" }));
+    case "failed":
+    case "error":
+      return resolve(msg("Failed", { $context: "agent status" }));
+    case "cancelled":
+      return resolve(msg("Cancelled", { $context: "agent status" }));
+    case "interrupted":
+    case "rolled_back":
+      return resolve(msg("Interrupted", { $context: "agent status" }));
+    default:
+      return resolve(msg("Unknown", { $context: "agent status" }));
+  }
+}
+
+function shellRowTone(status: string | null): SubagentRowTone {
+  if (
+    status === "preparing" ||
+    status === "starting" ||
+    status === "queued" ||
+    status === "pending" ||
+    status === "running" ||
+    status === "in_progress" ||
+    status === "waiting" ||
+    status === "blocked"
+  ) {
+    return "working";
+  }
+  if (status === "completed") return "completed";
+  if (status === "failed" || status === "error") return "failed";
+  return "stopped";
+}
+
+export function resolveNestedSubagentRowPresentation(
+  node: Pick<NestedSubagentNode, "threadId" | "status" | "descendantCounts">,
+  thread: OrchestrationV2ThreadShell | null,
+  resolve: MessageResolver = m,
+): NestedSubagentRowPresentation {
+  const title = thread?.title?.trim()
+    ? formatSubagentDisplayTitle(thread.title.trim())
+    : resolve(msg("Subagent"));
+  const status = node.status ?? (thread ? (thread.activityRunStatus ?? thread.status) : null);
+  const timing = thread ? shellTimingForSubagent(thread) : null;
+  return {
+    title,
+    statusLabel: shellStatusLabel(status, resolve),
+    tone: shellRowTone(status),
+    detail: thread ? formatShellExecutionDetails(thread, resolve) : null,
+    nestedSummary: formatSubagentStatusSummary(node.descendantCounts, resolve),
+    live: timing !== null && isActiveSubagentStatus(timing.status),
+    timing,
+    canOpenThread: thread !== null,
+  };
+}
+
+export interface MobileNestedSubagentsState {
+  readonly graph: ThreadRelationshipGraph;
+  readonly nestedNodesByThreadId: ReadonlyMap<ThreadId, NestedSubagentNode>;
+  readonly workflowMemberThreadIds: ReadonlySet<ThreadId>;
+  readonly nestedTreeSummary: string | null;
+  readonly hasLiveNested: boolean;
+}
+
+export function filterVisibleNestedChildren(
+  node: Pick<NestedSubagentNode, "children"> | undefined,
+  excludedThreadIds: ReadonlySet<ThreadId>,
+): ReadonlyArray<NestedSubagentNode> {
+  if (!node) return [];
+  return excludedThreadIds.size === 0
+    ? node.children
+    : node.children.filter((child) => !excludedThreadIds.has(child.threadId));
+}
+
+function collectDisplayedRoots(
+  nodes: ReadonlyArray<NestedSubagentNode>,
+  displayedThreadIds: ReadonlySet<ThreadId>,
+): ReadonlyArray<NestedSubagentNode> {
+  const roots: NestedSubagentNode[] = [];
+  for (const node of nodes) {
+    if (displayedThreadIds.has(node.threadId)) {
+      roots.push(node);
+    } else {
+      roots.push(...collectDisplayedRoots(node.children, displayedThreadIds));
+    }
+  }
+  return roots;
+}
+
+export function deriveMobileNestedSubagents(input: {
+  readonly environmentId: EnvironmentId;
+  readonly rootThreadId: ThreadId;
+  readonly subagents: ReadonlyArray<Pick<OrchestrationV2Subagent, "childThreadId">>;
+  readonly workflowGroups: ReadonlyMap<string, SubagentWorkflowGroup>;
+  readonly environmentShells: ReadonlyArray<OrchestrationV2ThreadShell>;
+  readonly hiddenKeys: ReadonlySet<string>;
+  readonly projection: ThreadStructure | null;
+  readonly resolve?: MessageResolver;
+}): MobileNestedSubagentsState {
+  const resolve = input.resolve ?? m;
+  const workflowMemberThreadIds = new Set<ThreadId>();
+  for (const group of input.workflowGroups.values()) {
+    for (const phase of group.phases) {
+      for (const member of phase.members) {
+        if (member.childThreadId !== null) {
+          workflowMemberThreadIds.add(ThreadId.make(member.childThreadId));
+        }
+      }
+    }
+    for (const member of group.unphasedMembers) {
+      if (member.childThreadId !== null) {
+        workflowMemberThreadIds.add(ThreadId.make(member.childThreadId));
+      }
+    }
+  }
+  const displayedThreadIds = new Set<ThreadId>(workflowMemberThreadIds);
+  for (const subagent of input.subagents) {
+    if (subagent.childThreadId !== null) {
+      displayedThreadIds.add(subagent.childThreadId);
+    }
+  }
+  const graph = deriveThreadRelationshipGraph({
+    threads: input.environmentShells,
+    projection: input.projection,
+  });
+  // Keep workflow members in traversal so their exclusive non-workflow descendants stay reachable.
+  const tree = deriveNestedSubagentTree({
+    graph,
+    rootThreadId: input.rootThreadId,
+    includeThread: (threadId) =>
+      !input.hiddenKeys.has(scopedThreadKey(input.environmentId, threadId)),
+  });
+  const nestedNodesByThreadId = indexNestedSubagentNodes(tree);
+  const displayedRoots = collectDisplayedRoots(tree, displayedThreadIds);
+  const displayedIndex = indexNestedSubagentNodes(displayedRoots);
+  let anyNested = false;
+  let hasLiveNested = false;
+  for (const node of displayedIndex.values()) {
+    if (node.depth >= 2 && !workflowMemberThreadIds.has(node.threadId)) {
+      anyNested = true;
+      if (classifySubagentStatus(node.status) === "working") {
+        hasLiveNested = true;
+      }
+    }
+  }
+  return {
+    graph,
+    nestedNodesByThreadId,
+    workflowMemberThreadIds,
+    nestedTreeSummary: anyNested
+      ? formatSubagentStatusSummary(sumNestedSubagentCounts(displayedRoots), resolve)
+      : null,
+    hasLiveNested,
+  };
 }

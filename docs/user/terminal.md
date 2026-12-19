@@ -49,6 +49,17 @@ Jump to latest in the context menu returns to the current output.
 On iPhone and iPad, long-press the terminal to paste or to choose Select Text.
 Select Text shows the visible output, where you can copy text or tap a link.
 
+## Find in terminal
+
+Press Ctrl+F (Cmd+F on macOS) while a terminal is focused to open the find bar
+for that pane. Search is literal and case-insensitive across visible output and
+retained scrollback history, including soft-wrapped lines.
+
+Press Enter to jump to the next match and Shift+Enter for the previous match.
+Press Escape or choose Close find to close the bar and return focus to that
+terminal. In split layouts, each pane keeps its own search bar, query, and match
+selection.
+
 ## fish
 
 Egress Code starts fish with `no-query-term`, avoiding startup waits for terminal

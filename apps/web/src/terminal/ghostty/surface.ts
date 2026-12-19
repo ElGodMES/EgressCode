@@ -18,6 +18,15 @@ import {
   type GhosttyCellRange,
   type GhosttyCellMetrics,
 } from "./renderer";
+import {
+  projectMatchesToViewport,
+  resolveUpdatedActiveIndex,
+  searchScreenRows,
+  stepSearchIndex,
+  targetOffsetForScreenRow,
+  type TerminalSearchMatch,
+  type TerminalSearchSnapshot,
+} from "./search";
 import symbolsFontUrl from "./fonts/SymbolsNerdFontMono-Regular.woff2?url";
 import { isMonospaceFamily } from "../../appearanceFonts";
 import { observeResize } from "../../lib/observeResize";
@@ -42,6 +51,7 @@ const CURSOR_BLINK_INTERVAL_MS = 500;
 const TERMINAL_LINK_HOVER_DELAY_MS = 250;
 /** End an unterminated synchronized update instead of freezing the last frame. */
 const SYNCHRONIZED_OUTPUT_RENDER_TIMEOUT_MS = 500;
+const SEARCH_REFRESH_DEBOUNCE_MS = 100;
 const TERMINAL_FONT_LOAD_TEXT = "iMW0@# .";
 const TERMINAL_FONT_LOAD_VARIANTS = [
   "normal 400",
@@ -542,6 +552,7 @@ export interface GhosttyTerminalSurfaceOptions {
   readonly validateLink?: (text: string) => Promise<boolean>;
   /** Reports hovered candidates once their rendered text is stable for 250 ms; null cancels. */
   readonly onLinkHover?: (text: string | null) => void;
+  readonly onSearchChange?: (snapshot: TerminalSearchSnapshot) => void;
   /** The host must prevent the default menu; native Paste cannot reach a canvas terminal. */
   readonly onContextMenu?: (event: MouseEvent) => void;
 }
@@ -655,6 +666,12 @@ export class GhosttyTerminalSurface {
   private readonly reducedMotionMedia = window.matchMedia?.("(prefers-reduced-motion: reduce)");
   private inputLeft = -1;
   private inputTop = -1;
+  private searchOpen = false;
+  private searchQuery = "";
+  private searchMatches: TerminalSearchMatch[] = [];
+  private searchActiveIndex = -1;
+  private searchRefreshTimer: number | null = null;
+  private searchDirty = false;
 
   private constructor(
     mount: HTMLElement,
@@ -788,6 +805,7 @@ export class GhosttyTerminalSurface {
     this.synchronizeMouseTrackingState();
     this.cursorOn = true;
     this.scrollbarDirty = true;
+    this.scheduleSearchRefresh();
     this.requestRender();
   }
 
@@ -800,6 +818,7 @@ export class GhosttyTerminalSurface {
     this.cursorOn = true;
     this.forceFullRender = true;
     this.scrollbarDirty = true;
+    this.scheduleSearchRefresh();
     this.requestRender();
   }
 
@@ -953,6 +972,7 @@ export class GhosttyTerminalSurface {
     this.core.resize(cols, rows, this.metrics.width, this.metrics.height);
     this.forceFullRender = true;
     this.scrollbarDirty = true;
+    this.scheduleSearchRefresh();
     return true;
   }
 
@@ -1070,9 +1090,145 @@ export class GhosttyTerminalSurface {
     return this.core.isViewportActive();
   }
 
+  setSearchOpen(open: boolean): void {
+    if (this.disposed || this.searchOpen === open) return;
+    this.searchOpen = open;
+    if (!open) {
+      this.cancelSearchRefresh();
+      const hadMatches = this.searchMatches.length > 0;
+      this.searchMatches = [];
+      this.searchActiveIndex = -1;
+      if (hadMatches) {
+        this.forceFullRender = true;
+        this.requestRender();
+      }
+      this.emitSearchChange();
+      return;
+    }
+    if (this.searchQuery.length > 0) {
+      this.refreshSearch({ preserveActive: false, scrollToActive: true });
+    }
+  }
+
+  search(query: string): TerminalSearchSnapshot {
+    if (this.disposed) return this.getSearchSnapshot();
+    this.searchQuery = query;
+    this.cancelSearchRefresh();
+    if (!this.searchOpen || query.length === 0) {
+      const hadMatches = this.searchMatches.length > 0;
+      this.searchMatches = [];
+      this.searchActiveIndex = -1;
+      if (hadMatches) {
+        this.forceFullRender = true;
+        this.requestRender();
+      }
+      this.emitSearchChange();
+      return this.getSearchSnapshot();
+    }
+    this.refreshSearch({ preserveActive: false, scrollToActive: true });
+    return this.getSearchSnapshot();
+  }
+
+  findNext(): TerminalSearchSnapshot {
+    return this.stepSearch(1);
+  }
+
+  findPrevious(): TerminalSearchSnapshot {
+    return this.stepSearch(-1);
+  }
+
+  getSearchSnapshot(): TerminalSearchSnapshot {
+    return {
+      query: this.searchQuery,
+      matchCount: this.searchMatches.length,
+      activeIndex: this.searchActiveIndex,
+    };
+  }
+
+  private stepSearch(direction: 1 | -1): TerminalSearchSnapshot {
+    if (this.disposed || !this.searchOpen || this.searchQuery.length === 0) {
+      return this.getSearchSnapshot();
+    }
+    if (this.searchDirty) {
+      this.cancelSearchRefresh();
+      this.refreshSearch({ preserveActive: true, scrollToActive: false });
+    }
+    if (this.searchMatches.length === 0) return this.getSearchSnapshot();
+    this.searchActiveIndex = stepSearchIndex(
+      this.searchActiveIndex,
+      this.searchMatches.length,
+      direction,
+    );
+    const activeMatch = this.searchMatches[this.searchActiveIndex];
+    if (activeMatch) this.scrollToSearchMatch(activeMatch);
+    this.forceFullRender = true;
+    this.requestRender();
+    this.emitSearchChange();
+    return this.getSearchSnapshot();
+  }
+
+  private refreshSearch(options: {
+    readonly preserveActive: boolean;
+    readonly scrollToActive: boolean;
+  }): void {
+    this.searchDirty = false;
+    if (this.disposed || !this.searchOpen || this.searchQuery.length === 0) return;
+    const rows = this.core.readScreenRows();
+    const nextMatches = searchScreenRows(rows, this.searchQuery);
+    const nextActiveIndex = options.preserveActive
+      ? resolveUpdatedActiveIndex(this.searchMatches, nextMatches, this.searchActiveIndex)
+      : nextMatches.length > 0
+        ? 0
+        : -1;
+    this.searchMatches = nextMatches;
+    this.searchActiveIndex = nextActiveIndex;
+    if (options.scrollToActive && nextActiveIndex >= 0) {
+      const match = nextMatches[nextActiveIndex];
+      if (match) this.scrollToSearchMatch(match);
+    }
+    this.forceFullRender = true;
+    this.requestRender();
+    this.emitSearchChange();
+  }
+
+  private scrollToSearchMatch(match: TerminalSearchMatch): void {
+    const state = this.readScrollbarState();
+    if (state === null) return;
+    const targetOffset = targetOffsetForScreenRow(
+      match.start.y,
+      state.offset,
+      state.len,
+      state.total,
+    );
+    this.scrollViewport(targetOffset - state.offset);
+  }
+
+  private scheduleSearchRefresh(): void {
+    if (this.disposed || !this.searchOpen || this.searchQuery.length === 0) return;
+    this.searchDirty = true;
+    if (this.searchRefreshTimer !== null) return;
+    this.searchRefreshTimer = window.setTimeout(() => {
+      this.searchRefreshTimer = null;
+      if (this.disposed || !this.searchOpen || !this.searchDirty) return;
+      this.refreshSearch({ preserveActive: true, scrollToActive: false });
+    }, SEARCH_REFRESH_DEBOUNCE_MS);
+  }
+
+  private cancelSearchRefresh(): void {
+    this.searchDirty = false;
+    if (this.searchRefreshTimer === null) return;
+    window.clearTimeout(this.searchRefreshTimer);
+    this.searchRefreshTimer = null;
+  }
+
+  private emitSearchChange(): void {
+    this.options.onSearchChange?.(this.getSearchSnapshot());
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.cancelSearchRefresh();
     this.clearHoveredLink();
     this.stopObservingResize();
     document.fonts.removeEventListener("loadingdone", this.onFontsLoaded);
@@ -2079,6 +2235,16 @@ export class GhosttyTerminalSurface {
     }
     this.updateLinkRowStability(geometryChanged);
     this.refreshHoveredLink();
+    const searchProjection =
+      this.searchOpen && this.searchMatches.length > 0 && scrollState !== null
+        ? projectMatchesToViewport(
+            this.searchMatches,
+            this.searchActiveIndex,
+            scrollState.offset,
+            this.rows,
+            this.cols,
+          )
+        : null;
     renderGhosttySnapshot({
       context: this.context,
       snapshot: this.snapshot,
@@ -2092,6 +2258,12 @@ export class GhosttyTerminalSurface {
       previousCursorY: this.renderedCursorY,
       focused: this.focused,
       hoveredLinkRange: this.hoveredLink?.range ?? null,
+      ...(searchProjection !== null
+        ? {
+            searchMatchRanges: searchProjection.ranges,
+            activeSearchMatchRange: searchProjection.activeRange,
+          }
+        : {}),
       ...(this.theme.selectionBackground !== undefined
         ? { selectionBackground: this.theme.selectionBackground }
         : {}),

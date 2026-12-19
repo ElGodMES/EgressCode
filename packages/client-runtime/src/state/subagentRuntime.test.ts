@@ -10,9 +10,13 @@ import * as DateTime from "effect/DateTime";
 
 import {
   deriveWorkflowGroups,
+  formatShellExecutionDetails,
+  formatSubagentStatusSummary,
   isWorkflowScriptMessage,
   projectedSubagentsToRuntime,
   resolveWorkflowOpening,
+  shellTimingForSubagent,
+  summarizeSubagentStatuses,
   workflowMemberModelSelection,
 } from "./subagentRuntime.ts";
 import { resolveSubagentMetadata } from "./subagentDisplay.ts";
@@ -400,5 +404,70 @@ describe("resolveWorkflowOpening", () => {
     expect(
       isWorkflowScriptMessage({ role: "user", text: `${"/**/".repeat(200)}const x = 1;` }),
     ).toBe(false);
+  });
+});
+
+describe("subagent status counts and shell execution details", () => {
+  it("counts known statuses without guessing unknown ones or percentages", () => {
+    const counts = summarizeSubagentStatuses([
+      "running",
+      "preparing",
+      "completed",
+      "failed",
+      "interrupted",
+      "custom_state",
+      null,
+    ]);
+    expect(counts).toEqual({
+      total: 7,
+      working: 2,
+      completed: 1,
+      failed: 1,
+      stopped: 1,
+    });
+    expect(formatSubagentStatusSummary(counts)).toBe("2 working · 1 done · 1 failed · 1 stopped");
+    expect(formatSubagentStatusSummary(summarizeSubagentStatuses([null]))).toBe("1 agent");
+    expect(formatSubagentStatusSummary(summarizeSubagentStatuses([]))).toBeNull();
+  });
+
+  it("normalizes shell timing and surfaces only real execution details", () => {
+    const started = at("2026-08-01T10:00:00.000Z");
+    const completed = at("2026-08-01T10:00:30.000Z");
+
+    expect(
+      shellTimingForSubagent({
+        status: "completed",
+        activityRunStatus: "preparing",
+        activityRunStartedAt: started,
+        latestRunStartedAt: null,
+        latestRunCompletedAt: completed,
+      }),
+    ).toEqual({
+      status: "pending",
+      startedAt: "2026-08-01T10:00:00.000Z",
+      completedAt: null,
+    });
+
+    expect(
+      formatShellExecutionDetails({
+        status: "completed",
+        activityRunStatus: null,
+        lastError: "Old error",
+        pendingRuntimeRequest: null,
+        blockedOnThreadWait: false,
+        pendingBackgroundTasks: [],
+      }),
+    ).toBeNull();
+
+    expect(
+      formatShellExecutionDetails({
+        status: "failed",
+        activityRunStatus: null,
+        lastError: "Build failed",
+        pendingRuntimeRequest: { requestId: "req-1" } as never,
+        blockedOnThreadWait: true,
+        pendingBackgroundTasks: [{ id: "bg-1" } as never, { id: "bg-2" } as never],
+      }),
+    ).toBe("Build failed · Waiting for input · 2 background tasks");
   });
 });

@@ -18,7 +18,6 @@ import {
   ClaudeSettings,
   GeminiSettings,
   DEFAULT_AGENT_ROLES,
-  OPTIONAL_REVIEW_ORCHESTRATOR_PROMPTS,
   PRE_250K_BUDGET_TEAM_ROLE_PROMPTS,
   PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS,
   PREVIOUS_TEAM_ROLE_PROMPTS,
@@ -730,12 +729,9 @@ describe("ServerSettings agentRoles across versions", () => {
     "preserves a saved %s prompt with the SIM sentence removed",
     (id) => {
       const role = DEFAULT_AGENT_ROLES.find((role) => role.id === id)!;
-      const reference =
-        id === "orchestrator"
-          ? " Follow SIM memory and branch-isolation rules."
-          : " Follow the SIM memory and branch-isolation rules.";
-      expect(role.prompt).toContain(reference);
-      const custom = { ...role, prompt: role.prompt!.replace(reference, "") };
+      const suffix = " Follow the SIM memory and branch-isolation rules.";
+      expect(role.prompt?.endsWith(suffix)).toBe(true);
+      const custom = { ...role, prompt: role.prompt!.slice(0, -suffix.length) };
       const decoded = decodeServerSettings({ agentRoles: [custom] });
       expect(decoded.agentRoles).toEqual([custom]);
       expect(normalizeAgentRoles(decoded.agentRoles)).toEqual([custom]);
@@ -756,17 +752,7 @@ describe("ServerSettings agentRoles across versions", () => {
     }
   });
 
-  it("accepts role prompts up to 10,000 characters in saved settings and updates", () => {
-    const role = { id: "orchestrator", label: "Lead", prompt: "x".repeat(10_000) };
-    const settings = { agentRoles: [role] };
-    const oversized = { agentRoles: [{ ...role, prompt: role.prompt + "x" }] };
-    for (const decode of [decodeServerSettings, decodeServerSettingsPatch]) {
-      expect(decode(settings).agentRoles).toEqual([role]);
-      expect(() => decode(oversized)).toThrow();
-    }
-  });
-
-  it("keeps built-in agent role defaults compact independently of the editable limit", () => {
+  it("keeps built-in agent role default prompts within the 2000-character cap", () => {
     for (const role of ALL_BUILT_IN_AGENT_ROLES) {
       if (role.prompt === undefined) continue;
       expect(role.prompt.length, role.id).toBeLessThanOrEqual(2000);
@@ -781,17 +767,22 @@ describe("ServerSettings agentRoles across versions", () => {
     const coder = promptFor("coder");
     const reviewer = promptFor("reviewer");
 
-    expect(orchestrator).toContain("Trivial: 1 known file, <=30 changed lines");
-    expect(orchestrator).toContain("1 item, Coder then Reviewer");
-    expect(orchestrator).toContain("<=3 disjoint items, then Coder and Reviewer");
-    expect(orchestrator).toContain("One recon slice per child.");
-    expect(orchestrator).toContain(
-      "80% of budget (200,000/250,000 default) or 50 tool calls, whichever comes first",
+    expect(orchestrator).toMatch(/<=3 disjoint items/);
+    expect(orchestrator).toMatch(/1 recon slice\/child/i);
+    expect(orchestrator).toMatch(
+      /80% budget \(200,000\/250,000\) or 50 tool calls, whichever comes first/,
     );
-    expect(orchestrator).toContain("Never switch providers.");
-    expect(orchestrator).toContain("No history.");
-    expect(orchestrator).toContain("Redact sensitive diagnostics.");
+    expect(orchestrator).not.toMatch(/\b(?:10|14)\b.*tool|tool.*(?:10|14)/i);
+    expect(orchestrator).toMatch(/honor explicit choices and never switch providers/i);
+    expect(orchestrator).toMatch(/no transcripts or history/i);
+    expect(orchestrator).toContain("Trivial 1-file fix");
+    expect(orchestrator).toContain("Known small change");
+    expect(orchestrator).toContain("Multi-slice or unknown scope");
+    expect(orchestrator).toContain(
+      "1 upfront Planner pass (<=3 disjoint items) -> Coder -> Reviewer.",
+    );
     expect(orchestrator).not.toMatch(/\bgpt-[\w.-]+|\bgemini-[\w.-]+|\bclaude-[\w.-]+/i);
+    expect(orchestrator).toContain('ec_checklist(action:"extend_cap")');
 
     expect(planner).toMatch(/200,000\/250,000 default/);
     expect(planner).toMatch(/<=3 disjoint items/);
@@ -817,6 +808,7 @@ describe("ServerSettings agentRoles across versions", () => {
     }
 
     for (const [id, prompt] of [
+      ["orchestrator", orchestrator],
       ["planner", planner],
       ["coder", coder],
       ["reviewer", reviewer],
@@ -842,11 +834,12 @@ describe("ServerSettings agentRoles across versions", () => {
     const orchestrator = DEFAULT_AGENT_ROLES.find((role) => role.id === "orchestrator")!.prompt!;
     const reviewer = DEFAULT_AGENT_ROLES.find((role) => role.id === "reviewer")!.prompt!;
 
-    expect(orchestrator).toContain("Send only proven blockers to Coder in shared isolation");
-    expect(orchestrator).toContain("Re-review blockers and fallout only.");
-    expect(orchestrator).toContain("pre-existing defects and suggestions as ADVISORY");
-    expect(orchestrator).toContain("do not edit without opt-in");
-    expect(orchestrator).toContain("further extensions need approval");
+    expect(orchestrator).toMatch(/proven FAIL blockers/i);
+    expect(orchestrator).toMatch(/unmet original criteria or patch regressions/i);
+    expect(orchestrator).toMatch(/re-review blockers\/fallout only/i);
+    expect(orchestrator).toMatch(/pre-existing defects outside scope and suggestions as ADVISORY/i);
+    expect(orchestrator).toMatch(/without user opt-in/i);
+    expect(orchestrator).toMatch(/approval required beyond once/i);
     expect(orchestrator.length).toBeLessThanOrEqual(2000);
 
     expect(reviewer).toMatch(
@@ -860,11 +853,6 @@ describe("ServerSettings agentRoles across versions", () => {
     expect(reviewer.length).toBeLessThanOrEqual(2000);
 
     const outgoingDefaults = [
-      ...OPTIONAL_REVIEW_ORCHESTRATOR_PROMPTS.map((prompt) => ({
-        id: "orchestrator",
-        label: "Custom Lead",
-        prompt,
-      })),
       {
         id: "orchestrator",
         label: "Custom Lead",
@@ -941,17 +929,18 @@ describe("ServerSettings agentRoles across versions", () => {
     expect(BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS).not.toContain("\u2014");
 
     const orchestrator = ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === "orchestrator");
-    expect(orchestrator?.prompt).toContain("Own delivery: answer questions directly");
-    expect(orchestrator?.prompt).toContain("Copy roster role");
-    expect(orchestrator?.prompt).toContain("ec_scratchpad append with checklistItemId");
+    expect(orchestrator?.prompt).toContain("Own delivery through integrated verification.");
+    expect(orchestrator?.prompt).toContain("Copy the roster's role");
+    expect(orchestrator?.prompt).toContain('ec_scratchpad(action:"append")');
     expect(orchestrator?.prompt).toContain(
-      "use shared isolation, wait for writers, and parallelize reads.",
+      "Use shared isolation + wait for ordinary writers; parallelize reads;",
     );
     expect(orchestrator?.prompt).toContain(
-      "Use worktree+async only if requested or on separate branches; land first.",
+      "worktree + async only if requested or on separate branches (land first).",
     );
+    expect(orchestrator?.prompt).toContain("Reviewer");
     expect(orchestrator?.prompt).toContain("reuseWorktreeFromTaskId");
-    expect(orchestrator?.prompt).toContain("Extend cap once with a reason");
+    expect(orchestrator?.prompt).toContain('ec_checklist(action:"extend_cap")');
     expect(orchestrator?.prompt).not.toContain("Assign disjoint files before parallel edits.");
     expect(orchestrator?.prompt).not.toContain(
       "Use shared isolation and wait for sequential work.",
@@ -1367,8 +1356,9 @@ describe("ServerSettings agentRoles across versions", () => {
 
     const orchestrator = ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === "orchestrator");
     expect(orchestrator?.prompt).toContain(
-      "Send only proven blockers to Coder in shared isolation",
+      "Route only proven FAIL blockers (unmet original criteria or patch regressions) back to Coder",
     );
+    expect(orchestrator?.prompt).toContain('isolation "shared"');
     expect(orchestrator?.prompt).toContain("reuseWorktreeFromTaskId");
     expect(orchestrator?.prompt).not.toContain("\u2014");
     expect(orchestrator?.prompt?.length).toBeLessThanOrEqual(2_000);

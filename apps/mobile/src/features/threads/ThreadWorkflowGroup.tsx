@@ -49,6 +49,7 @@ export function ThreadWorkflowGroup(props: {
   readonly subagent: OrchestrationV2Subagent;
   readonly group: SubagentWorkflowGroup;
   readonly onOpen: (threadId: ThreadId) => void;
+  readonly renderMemberNested?: ((member: RuntimeSubagent) => ReactNode) | undefined;
 }) {
   const { group } = props;
   const gt = useGT();
@@ -145,15 +146,28 @@ export function ThreadWorkflowGroup(props: {
             <T>No agents yet</T>
           </Text>
         ) : (
-          open.members.map((member) => (
-            <WorkflowMemberRow
-              key={member.id}
-              environmentId={props.environmentId}
-              member={member}
-              provider={provider}
-              onOpen={props.onOpen}
-            />
-          ))
+          open.members.map((member) => {
+            const nested = props.renderMemberNested?.(member) ?? null;
+            return nested ? (
+              <View key={member.id}>
+                <WorkflowMemberRow
+                  environmentId={props.environmentId}
+                  member={member}
+                  provider={provider}
+                  onOpen={props.onOpen}
+                />
+                {nested}
+              </View>
+            ) : (
+              <WorkflowMemberRow
+                key={member.id}
+                environmentId={props.environmentId}
+                member={member}
+                provider={provider}
+                onOpen={props.onOpen}
+              />
+            );
+          })
         )}
       </ListSection>
     </View>

@@ -123,7 +123,7 @@ describe("Agent Team Send Plan", () => {
     expect(plan).not.toBeNull();
     expect(plan?.selection.instanceId).toBe(claudeInstanceId);
     expect(plan?.leadPrompt).toContain("Orchestrator brief\n\nYou are leading an agent team.");
-    expect(plan?.leadPrompt).toContain("Own delivery: answer questions directly");
+    expect(plan?.leadPrompt).toContain("Own delivery through integrated verification.");
     expect(isAgentTeamThread([{ text: plan!.leadPrompt }])).toBe(true);
     expect(plan?.leadPrompt).toContain(
       '- Coder (Codex): providerInstanceId "codex-inst", model "gpt-4o". role "implementation". Use for: scoped edits, debugging, integration and targeted tests.',
@@ -158,7 +158,7 @@ describe("Agent Team Send Plan", () => {
     expect(plan?.leadPrompt).toContain("Teammates:");
     expect(plan?.leadPrompt).toContain("Orchestrator brief");
     expect(plan?.leadPrompt).not.toContain("You are leading an agent team.");
-    expect(plan?.leadPrompt).not.toContain("Own delivery: answer questions directly");
+    expect(plan?.leadPrompt).not.toContain("Own delivery through integrated verification.");
     expect(plan?.leadPrompt).not.toContain("Rules 1-12");
     expect(plan?.leadPrompt).not.toContain("1. Tools & Init");
     expect(plan?.leadPrompt).not.toContain("Execution loop");
@@ -264,10 +264,10 @@ describe("Agent Team Send Plan", () => {
     expect(plan?.leadPrompt).toContain(
       'Reviewer (Reviewer Prov): providerInstanceId "reviewer-inst", model "o3-mini", options [{"id":"reasoningEffort","value":"medium"}]',
     );
-    expect(plan?.leadPrompt).toContain(
-      "Copy roster role, target.providerInstanceId, target.model, target.options, and teammateId exactly.",
+    expect(plan?.leadPrompt).toMatch(
+      /Copy the roster's role, target\.providerInstanceId, target\.model, target\.options and teammateId verbatim/i,
     );
-    expect(plan?.leadPrompt).toContain("Never switch providers.");
+    expect(plan?.leadPrompt).toMatch(/honor explicit choices and never switch providers/i);
   });
 
   it("keeps each role's effort when roles share a model, including the orchestrator's", () => {
@@ -429,7 +429,7 @@ describe("Agent Team Send Plan", () => {
     const coderAcpEmpty = createModelSelection(acpEmptyId, "devin-smart", [
       { id: "mode", value: "smart" },
     ]);
-    const researcherAcpRegistryEmpty = createModelSelection(acpRegistryEmptyId, "default", [
+    const plannerAcpRegistryEmpty = createModelSelection(acpRegistryEmptyId, "default", [
       { id: "mode", value: "smart" },
     ]);
     const designerAcpTyped = createModelSelection(acpTypedId, "devin-typed", [
@@ -446,7 +446,7 @@ describe("Agent Team Send Plan", () => {
     const plan = buildAgentTeamSendPlan({
       selections: [
         mockSelections[0]!,
-        researcherAcpRegistryEmpty,
+        plannerAcpRegistryEmpty,
         coderAcpEmpty,
         designerAcpTyped,
         reviewerAcpUndef,
@@ -457,7 +457,7 @@ describe("Agent Team Send Plan", () => {
       messageText: "Review the PR",
       roleAssignments: new Map([
         ["orchestrator", mockSelections[0]!],
-        ["researcher", researcherAcpRegistryEmpty],
+        ["planner", plannerAcpRegistryEmpty],
         ["coder", coderAcpEmpty],
         ["designer", designerAcpTyped],
         ["reviewer", reviewerAcpUndef],
@@ -474,7 +474,7 @@ describe("Agent Team Send Plan", () => {
       '- Coder (ACP Empty): providerInstanceId "acp-empty-inst", model "devin-smart", options [{"id":"mode","value":"smart"}].',
     );
     expect(plan?.leadPrompt).toContain(
-      '- Researcher (Devin): providerInstanceId "acp-registry-empty-inst", model "default", options [{"id":"mode","value":"smart"}].',
+      '- Planner (Devin): providerInstanceId "acp-registry-empty-inst", model "default", options [{"id":"mode","value":"smart"}].',
     );
     expect(plan?.leadPrompt).toContain(
       '- Designer (ACP Typed): providerInstanceId "acp-typed-inst", model "devin-typed", options [{"id":"mode","value":"smart"}].',
@@ -489,7 +489,7 @@ describe("Agent Team Send Plan", () => {
     expect(plan?.leadPrompt).not.toContain("drop-me");
   });
 
-  it("keeps recon with the lead when a legacy assignment includes a Planner", () => {
+  it("routes read-only probes to the assigned Planner", () => {
     const plan = buildAgentTeamSendPlan({
       selections: [mockSelections[0]!, mockSelections[1]!],
       providerInstanceEntries: mockEntries,
@@ -500,10 +500,13 @@ describe("Agent Team Send Plan", () => {
       ]),
       roles: DEFAULT_AGENT_ROLES,
     });
-    expect(plan?.leadPrompt).toContain("Larger/unclear: one read-only recon pass");
+    expect(plan?.leadPrompt).toMatch(
+      /Multi-slice or unknown scope.*1 upfront Planner pass \(<=3 disjoint items\)/i,
+    );
     expect(plan?.leadPrompt).not.toContain('role "inspector".');
-    expect(plan?.leadPrompt).not.toContain('role "planner".');
-    expect(plan?.leadPrompt).not.toContain('providerInstanceId "codex-inst"');
+    expect(plan?.leadPrompt).toContain(
+      'Delegate read-only surveys to the assigned Planner with role "planner".',
+    );
   });
 
   it("syncs known legacy prompts without appending Inspector", () => {
@@ -592,10 +595,10 @@ describe("Agent Team Send Plan", () => {
     });
     expect(
       plan?.leadPrompt.startsWith(
-        "You are leading an agent team.\n\nOwn delivery: answer questions directly",
+        "You are leading an agent team.\n\nOwn delivery through integrated verification.",
       ),
     ).toBe(true);
-    expect(plan?.leadPrompt.split("Own delivery: answer questions directly")).toHaveLength(2);
+    expect(plan?.leadPrompt.split("Own delivery through integrated verification.")).toHaveLength(2);
     expect(isAgentTeamThread([{ text: plan!.leadPrompt }])).toBe(true);
     expect(plan?.leadPrompt).toContain(
       'role "implementation". Use for: scoped edits, debugging, integration and targeted tests.',

@@ -9,18 +9,25 @@ import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
 import { scopedThreadKey, scopeThreadRef } from "@egresscode/client-runtime/environment";
 import {
   deriveWorkflowGroups,
+  formatShellExecutionDetails,
+  formatSubagentStatusSummary,
   projectedSubagentsToRuntime,
+  shellTimingForSubagent,
   type RuntimeSubagent,
 } from "@egresscode/client-runtime/state/subagentRuntime";
 import { formatSubagentDisplayTitle } from "@egresscode/client-runtime/state/subagent-display";
 import { deriveProviderSubagentStatus } from "@egresscode/client-runtime/state/thread-execution";
 import {
+  deriveNestedSubagentTree,
   deriveThreadRelationshipGraph,
   immediateThreadRelationships,
+  indexNestedSubagentNodes,
   isParentThreadRelationship,
   threadRelationshipRowStatus,
   orderWebThreadLineageRows,
   resolveMergeBackTargetThreadId,
+  sumNestedSubagentCounts,
+  type NestedSubagentNode,
   type ThreadRelationshipEdge,
   type ThreadRelationshipWalkRow,
 } from "@egresscode/client-runtime/state/thread-relationships";
@@ -38,7 +45,7 @@ import {
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadShell,
   type ServerProvider,
-  type ThreadId,
+  ThreadId,
 } from "@egresscode/contracts";
 import { deriveSubagentElapsedMs } from "@egresscode/shared/orchestrationTiming";
 import { groupBy } from "effect/Array";
@@ -57,7 +64,7 @@ import {
   UnplugIcon,
 } from "lucide-react";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
-import { useRef, useState, type ReactNode } from "react";
+import { Fragment, useRef, useState, type ReactNode } from "react";
 import type { MessageResolver } from "~/i18n/messages";
 
 import { useArchivedThreadSnapshots } from "../../lib/archivedThreadsState";
@@ -76,8 +83,9 @@ import {
   applyProviderInstanceSettings,
   deriveProviderInstanceEntries,
   hasInstanceBadge,
+  type ProviderInstanceEntry,
 } from "../../providerInstances";
-import { threadEnvironment } from "../../state/threads";
+import { environmentThreadShells, threadEnvironment } from "../../state/threads";
 import { orchestrationEnvironment, threadTitlesRead } from "../../state/orchestration";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useEnvironmentQuery } from "../../state/query";
@@ -238,12 +246,249 @@ function relationshipThreadTitle(input: {
 }
 
 /** The full title, since the row truncates it, with what a click does. */
-function LineageTooltipContent(props: { readonly title: string; readonly hint: string }) {
+function LineageTooltipContent(props: {
+  readonly title: string;
+  readonly hint: string;
+  readonly detail?: string | null | undefined;
+  readonly nestedSummary?: string | null | undefined;
+}) {
   return (
     <>
       <span className="block font-medium">{props.title}</span>
+      {props.detail ? <span className="block text-foreground/75">{props.detail}</span> : null}
+      {props.nestedSummary ? (
+        <span className="block text-muted-foreground">{props.nestedSummary}</span>
+      ) : null}
       <span className="block text-muted-foreground">{props.hint}</span>
     </>
+  );
+}
+
+function visibleNestedChildren(
+  children: ReadonlyArray<NestedSubagentNode>,
+  excludedThreadIds: ReadonlySet<string>,
+): ReadonlyArray<NestedSubagentNode> {
+  return excludedThreadIds.size === 0
+    ? children
+    : children.filter((child) => !excludedThreadIds.has(child.threadId));
+}
+
+function NestedSubagentRow(props: {
+  readonly node: NestedSubagentNode;
+  readonly graph: ReturnType<typeof deriveThreadRelationshipGraph>;
+  readonly providers: ReadonlyArray<ServerProvider> | undefined;
+  readonly providerEntries: ReadonlyArray<ProviderInstanceEntry>;
+  readonly resolvedThreadTitles: Readonly<Record<string, string>>;
+  readonly excludedThreadIds: ReadonlySet<string>;
+  readonly onOpenThread: (threadId: ThreadId) => void;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const [expanded, setExpanded] = useState(false);
+  const { node } = props;
+  const thread = props.graph.nodes.get(node.threadId)?.thread ?? null;
+  const title = relationshipThreadTitle({
+    title:
+      (Object.hasOwn(props.resolvedThreadTitles, node.threadId)
+        ? props.resolvedThreadTitles[node.threadId]
+        : undefined) ??
+      thread?.title ??
+      node.threadId,
+    isSubagent: true,
+  });
+  const provider = props.providers?.find(
+    (entry) => entry.instanceId === thread?.providerInstanceId,
+  );
+  const failed = node.status === "failed" || node.status === "error";
+  const children = visibleNestedChildren(node.children, props.excludedThreadIds);
+  const hasChildren = children.length > 0;
+  const timing = thread ? shellTimingForSubagent(thread) : null;
+  const executionDetail = thread ? formatShellExecutionDetails(thread, m) : null;
+  const nestedSummary = formatSubagentStatusSummary(
+    props.excludedThreadIds.size === 0 ? node.descendantCounts : sumNestedSubagentCounts(children),
+    m,
+  );
+  const statusLabel = threadRelationshipStatusLabel(node.status, m);
+  const hint = gt("Open subagent in this chat");
+  const rowButton = (
+    <Tooltip>
+      <TooltipTrigger
+        delay={200}
+        render={
+          <ThreadDetailsControl
+            size="sm"
+            variant="ghost"
+            part={hasChildren ? "primary" : "row"}
+            onClick={() => props.onOpenThread(node.threadId)}
+          />
+        }
+      >
+        <ThreadRelationshipIcon
+          driver={provider?.driver}
+          provider={provider}
+          providerEntries={props.providerEntries}
+          fallbackIcon={BotIcon}
+          status={node.status}
+        />
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-left text-sm font-medium leading-4 text-foreground/85">
+            {title}
+          </span>
+        </span>
+        {timing?.startedAt && !failed ? (
+          <span className="shrink-0 text-2xs font-normal tabular-nums text-muted-foreground">
+            <AgentElapsed agent={timing} compact />
+          </span>
+        ) : (
+          <span
+            className={`shrink-0 text-2xs ${failed ? "text-destructive" : "text-muted-foreground"}`}
+          >
+            {statusLabel}
+          </span>
+        )}
+      </TooltipTrigger>
+      <TooltipPopup side="left">
+        <LineageTooltipContent
+          title={title}
+          hint={hint}
+          detail={executionDetail}
+          nestedSummary={nestedSummary}
+        />
+      </TooltipPopup>
+    </Tooltip>
+  );
+
+  return (
+    <li className="group" data-workflow-expanded={expanded ? "" : undefined}>
+      {hasChildren ? (
+        <div className={cn("relative", THREAD_DETAILS_PANEL_SPLIT_GROUP_CLASS)}>
+          {rowButton}
+          <span aria-hidden="true" className={THREAD_DETAILS_PANEL_SPLIT_SEPARATOR_CLASS} />
+          <ThreadDetailsControl
+            size="sm"
+            variant="ghost"
+            part="secondary"
+            aria-expanded={expanded}
+            aria-label={
+              expanded
+                ? gt("Collapse {title} subagents", { title })
+                : gt("Expand {title} subagents", { title })
+            }
+            onClick={() => setExpanded((value) => !value)}
+          >
+            <ChevronDownIcon
+              aria-hidden
+              className={cn(
+                "size-3.5 text-muted-foreground transition-transform",
+                expanded && "rotate-180",
+              )}
+            />
+          </ThreadDetailsControl>
+        </div>
+      ) : (
+        <div className="relative flex h-8 items-center rounded-lg">{rowButton}</div>
+      )}
+      {executionDetail || nestedSummary ? (
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 px-2.5 pb-1 ps-7 text-2xs text-muted-foreground">
+          {executionDetail ? (
+            <span className={cn("min-w-0 truncate", failed && "text-destructive")}>
+              {executionDetail}
+            </span>
+          ) : null}
+          {nestedSummary ? <span className="shrink-0 tabular-nums">{nestedSummary}</span> : null}
+        </div>
+      ) : null}
+      {hasChildren && expanded ? (
+        <ul aria-label={gt("Nested subagents")} className="m-0 list-none p-0 ps-5">
+          {children.map((child) => (
+            <NestedSubagentRow
+              key={child.threadId}
+              node={child}
+              graph={props.graph}
+              providers={props.providers}
+              providerEntries={props.providerEntries}
+              resolvedThreadTitles={props.resolvedThreadTitles}
+              excludedThreadIds={props.excludedThreadIds}
+              onOpenThread={props.onOpenThread}
+            />
+          ))}
+        </ul>
+      ) : null}
+    </li>
+  );
+}
+
+function ExpandableNestedSubagentBranch(props: {
+  readonly header: ReactNode;
+  readonly stopControl: ReactNode;
+  readonly title: string;
+  readonly nestedNode: NestedSubagentNode;
+  readonly graph: ReturnType<typeof deriveThreadRelationshipGraph>;
+  readonly providers: ReadonlyArray<ServerProvider> | undefined;
+  readonly providerEntries: ReadonlyArray<ProviderInstanceEntry>;
+  readonly resolvedThreadTitles: Readonly<Record<string, string>>;
+  readonly excludedThreadIds: ReadonlySet<string>;
+  readonly onOpenThread: (threadId: ThreadId) => void;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const [expanded, setExpanded] = useState(false);
+  const children = visibleNestedChildren(props.nestedNode.children, props.excludedThreadIds);
+  const nestedSummary = formatSubagentStatusSummary(
+    props.excludedThreadIds.size === 0
+      ? props.nestedNode.descendantCounts
+      : sumNestedSubagentCounts(children),
+    m,
+  );
+  return (
+    <li className="group" data-workflow-expanded={expanded ? "" : undefined}>
+      <div className={cn("relative", THREAD_DETAILS_PANEL_SPLIT_GROUP_CLASS)}>
+        {props.header}
+        {props.stopControl}
+        <span aria-hidden="true" className={THREAD_DETAILS_PANEL_SPLIT_SEPARATOR_CLASS} />
+        <ThreadDetailsControl
+          size="sm"
+          variant="ghost"
+          part="secondary"
+          aria-expanded={expanded}
+          aria-label={
+            expanded
+              ? gt("Collapse {title} subagents", { title: props.title })
+              : gt("Expand {title} subagents", { title: props.title })
+          }
+          onClick={() => setExpanded((value) => !value)}
+        >
+          <ChevronDownIcon
+            aria-hidden
+            className={cn(
+              "size-3.5 text-muted-foreground transition-transform",
+              expanded && "rotate-180",
+            )}
+          />
+        </ThreadDetailsControl>
+      </div>
+      {nestedSummary ? (
+        <div className="px-2.5 pb-1 ps-7 text-2xs tabular-nums text-muted-foreground">
+          {nestedSummary}
+        </div>
+      ) : null}
+      {expanded ? (
+        <ul aria-label={gt("Nested subagents")} className="m-0 list-none p-0 ps-5">
+          {children.map((child) => (
+            <NestedSubagentRow
+              key={child.threadId}
+              node={child}
+              graph={props.graph}
+              providers={props.providers}
+              providerEntries={props.providerEntries}
+              resolvedThreadTitles={props.resolvedThreadTitles}
+              excludedThreadIds={props.excludedThreadIds}
+              onOpenThread={props.onOpenThread}
+            />
+          ))}
+        </ul>
+      ) : null}
+    </li>
   );
 }
 
@@ -480,6 +725,9 @@ export function ThreadRelationshipsPanel(props: {
   const providersByEnvironment = useEnvironmentProviders();
   const settings = useAtomValue(serverEnvironment.settingsValueAtom(props.environmentId));
   const relationshipShells = useThreadRelationshipShells(ref);
+  const environmentShells = useAtomValue(
+    environmentThreadShells.environmentThreadsAtom(props.environmentId),
+  );
   const hiddenKeys = useHiddenThreadKeys();
   const hidingAnywhere = useAnyEnvironmentHiding();
   const allProjects = useProjects();
@@ -557,6 +805,7 @@ export function ThreadRelationshipsPanel(props: {
   );
   const shells: ReadonlyArray<OrchestrationV2ThreadShell> = [
     ...relationshipShells,
+    ...environmentShells,
     ...(archivedShells ?? []),
   ];
   const graph = deriveThreadRelationshipGraph({ threads: shells, projection });
@@ -568,6 +817,21 @@ export function ThreadRelationshipsPanel(props: {
     hidingAnywhere &&
     graph.nodes.get(row.threadId)?.missing === true &&
     (row.edge.kind !== "subagent" || isParentThreadRelationship(row.edge, props.threadId));
+  // Keep workflow members in traversal so their exclusive non-workflow descendants stay reachable.
+  const nestedSubagentTree = deriveNestedSubagentTree({
+    graph,
+    rootThreadId: props.threadId,
+    includeThread: (threadId, edge) =>
+      !isHiddenRelation(threadId) && !isHiddenUnloadedRelation({ threadId, edge }),
+    getStatus: (threadId, edge) => {
+      const agent = subagentsByThreadId.get(threadId);
+      const workflowGroup = agent === undefined ? undefined : workflowGroupsById.get(agent.id);
+      return workflowGroup !== undefined
+        ? workflowGroup.workflow.status
+        : threadRelationshipRowStatus(graph, { threadId, edge });
+    },
+  });
+  const nestedNodesByThreadId = indexNestedSubagentNodes(nestedSubagentTree);
   const currentProject = projects.find((project) => project.id === currentThread?.projectId);
   const latestMergeBackRun = projection === null ? null : resolveLatestMergeBackRun(projection);
   const mergeTargetThreadId = resolveMergeBackTargetThreadId(projection);
@@ -589,6 +853,27 @@ export function ThreadRelationshipsPanel(props: {
         ? row
         : { ...row, edge: { ...row.edge, status: workflowGroup.workflow.status } };
     });
+  const renderedWorkflowMemberThreadIds = new Set<string>();
+  for (const row of relationshipRows) {
+    if (row.edge.kind !== "subagent" || isParentThreadRelationship(row.edge, props.threadId)) {
+      continue;
+    }
+    const agent = subagentsByThreadId.get(row.threadId);
+    const workflowGroup = agent === undefined ? undefined : workflowGroupsById.get(agent.id);
+    if (!workflowGroup) continue;
+    for (const phase of workflowGroup.phases) {
+      for (const member of phase.members) {
+        if (member.childThreadId !== null) {
+          renderedWorkflowMemberThreadIds.add(member.childThreadId);
+        }
+      }
+    }
+    for (const member of workflowGroup.unphasedMembers) {
+      if (member.childThreadId !== null) {
+        renderedWorkflowMemberThreadIds.add(member.childThreadId);
+      }
+    }
+  }
   const canMerge = mergeTargetThreadId !== null && latestMergeBackRun !== null;
   const unlistedThreadIds = relationshipRows
     .filter(
@@ -609,11 +894,17 @@ export function ThreadRelationshipsPanel(props: {
   // Omitted and archived threads remain reachable; only a settled lookup proves one is gone.
   const visibleRelationships = relationshipRows.filter(
     ({ threadId, edge }) =>
-      edge.kind === "subagent" ||
-      !unlistedThreadIds.includes(threadId) ||
-      !threadTitles.isSuccess ||
-      threadTitles.isPending ||
-      Object.hasOwn(resolvedThreadTitles, threadId),
+      !(
+        edge.kind === "subagent" &&
+        !isParentThreadRelationship(edge, props.threadId) &&
+        threadId !== mergeTargetThreadId &&
+        renderedWorkflowMemberThreadIds.has(threadId)
+      ) &&
+      (edge.kind === "subagent" ||
+        !unlistedThreadIds.includes(threadId) ||
+        !threadTitles.isSuccess ||
+        threadTitles.isPending ||
+        Object.hasOwn(resolvedThreadTitles, threadId)),
   );
   const canDetach = projection ? canDetachThreadProviderSession(projection) : false;
 
@@ -627,7 +918,23 @@ export function ThreadRelationshipsPanel(props: {
     if (!isParent && graph.nodes.get(threadId)?.thread?.lineage.sideChat === true)
       return "sideChats";
     if (edge.kind !== "subagent" || isParent) return "related";
-    return isFinishedAgentStatus(edge.status) ? "previous" : "active";
+    const nestedNode = nestedNodesByThreadId.get(threadId);
+    const agent = subagentsByThreadId.get(threadId);
+    const workflowGroup = agent === undefined ? undefined : workflowGroupsById.get(agent.id);
+    const workflowMemberWorking =
+      workflowGroup !== undefined &&
+      [
+        ...workflowGroup.phases.flatMap((phase) => phase.members),
+        ...workflowGroup.unphasedMembers,
+      ].some(
+        (member) =>
+          member.childThreadId !== null &&
+          (nestedNodesByThreadId.get(ThreadId.make(member.childThreadId))?.descendantCounts
+            .working ?? 0) > 0,
+      );
+    const hasWorkingDescendant =
+      (nestedNode?.descendantCounts.working ?? 0) > 0 || workflowMemberWorking;
+    return isFinishedAgentStatus(edge.status) && !hasWorkingDescendant ? "previous" : "active";
   });
   const { remoteActive = [], remotePrevious = [] } = groupBy(
     (projection?.subagents ?? [])
@@ -650,10 +957,22 @@ export function ThreadRelationshipsPanel(props: {
       expanded: false,
     },
   ];
+  let nestedRunningCount = 0;
+  for (const node of nestedNodesByThreadId.values()) {
+    if (
+      node.depth >= 2 &&
+      node.status === "running" &&
+      !renderedWorkflowMemberThreadIds.has(node.threadId)
+    ) {
+      nestedRunningCount += 1;
+    }
+  }
   const runningCount =
     (projection?.subagents.filter(
       (agent) => agent.childThreadId === null && agent.status === "running",
-    ).length ?? 0) + active.filter(({ edge }) => edge.status === "running").length;
+    ).length ?? 0) +
+    active.filter(({ edge }) => edge.status === "running").length +
+    nestedRunningCount;
 
   // A linked environment's agent may have delegated this thread from there.
   const delegatedFrom = currentThread?.delegatedFrom;
@@ -792,6 +1111,16 @@ export function ThreadRelationshipsPanel(props: {
     const workflowGroup =
       projectedAgent === undefined ? undefined : workflowGroupsById.get(projectedAgent.id);
     const agent = workflowGroup ? projectedAgent : currentSubagent(projectedAgent, node?.thread);
+    const nestedNode = isSubagent && !isParent ? nestedNodesByThreadId.get(threadId) : undefined;
+    const directNestedChildren = nestedNode
+      ? visibleNestedChildren(nestedNode.children, renderedWorkflowMemberThreadIds)
+      : [];
+    const hasNestedChildren = directNestedChildren.length > 0;
+    const nestedSummary =
+      nestedNode && nestedNode.descendantCounts.total > 0
+        ? formatSubagentStatusSummary(nestedNode.descendantCounts, m)
+        : null;
+    const executionDetail = node?.thread ? formatShellExecutionDetails(node.thread, m) : null;
     const failed = rowStatus === "failed" || rowStatus === "error";
     const canStop =
       agent &&
@@ -851,13 +1180,20 @@ export function ThreadRelationshipsPanel(props: {
         status={agent.status}
         result={agent.result}
         progress={agent.progress}
+        executionDetail={executionDetail}
+        nestedSummary={nestedSummary}
         parentThread={currentThread ?? undefined}
         childThread={node?.thread ?? undefined}
         parentProject={currentProject}
         childProject={project}
       />
     ) : (
-      <LineageTooltipContent title={threadTitle} hint={hint} />
+      <LineageTooltipContent
+        title={threadTitle}
+        hint={hint}
+        detail={executionDetail}
+        nestedSummary={nestedSummary}
+      />
     );
     const relationshipContent = (
       <>
@@ -903,7 +1239,7 @@ export function ThreadRelationshipsPanel(props: {
             <ThreadDetailsControl
               size="sm"
               variant="ghost"
-              part={workflowGroup ? "primary" : "row"}
+              part={workflowGroup || hasNestedChildren ? "primary" : "row"}
               onClick={() => openThread(threadId)}
             />
           }
@@ -913,21 +1249,117 @@ export function ThreadRelationshipsPanel(props: {
         <RelationshipPopup side="left">{relationshipTooltip}</RelationshipPopup>
       </Tooltip>
     );
+    const stopControl =
+      canStop && agent ? (
+        <div
+          className={`pointer-events-none absolute ${hasNestedChildren ? "right-9" : "right-1"} top-1/2 -translate-y-1/2 opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100`}
+        >
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <ThreadDetailsControl
+                  size="icon-xs"
+                  variant="ghost"
+                  part="icon"
+                  tone="destructive"
+                  aria-label={gt("Stop subagent {threadTitle}", { threadTitle })}
+                  disabled={stoppingId !== null}
+                  onClick={() => void stopSubagent(threadId, agent)}
+                />
+              }
+            >
+              {stoppingId === threadId ? (
+                <Spinner aria-hidden size="xs" />
+              ) : (
+                <SquareIcon aria-hidden className="size-3 fill-current" />
+              )}
+            </TooltipTrigger>
+            <TooltipPopup side="left">
+              <T>Stop subagent</T>
+            </TooltipPopup>
+          </Tooltip>
+        </div>
+      ) : null;
     if (workflowGroup && agent) {
       return (
-        <ThreadLineageWorkflowRow
+        <Fragment key={threadId}>
+          <ThreadLineageWorkflowRow
+            group={workflowGroup}
+            providerInstanceId={agent.providerInstanceId}
+            provider={provider}
+            providers={providers}
+            providerEntries={providerEntries}
+            driver={providerDriver}
+            onOpenThread={(memberThreadId) => openThread(memberThreadId as ThreadId)}
+            onStop={canStopWorkflow ? () => void stopWorkflow(agent.id) : undefined}
+            stopping={stoppingId === agent.id}
+            stopDisabled={stoppingId !== null}
+            header={relationshipLink}
+            renderMemberNested={(member) => {
+              const memberNode =
+                member.childThreadId !== null
+                  ? nestedNodesByThreadId.get(ThreadId.make(member.childThreadId))
+                  : undefined;
+              const memberChildren = memberNode
+                ? visibleNestedChildren(memberNode.children, renderedWorkflowMemberThreadIds)
+                : [];
+              if (memberChildren.length === 0) return null;
+              return {
+                summary: formatSubagentStatusSummary(sumNestedSubagentCounts(memberChildren), m),
+                content: (
+                  <ul aria-label={gt("Nested subagents")} className="m-0 list-none p-0 ps-5">
+                    {memberChildren.map((child) => (
+                      <NestedSubagentRow
+                        key={child.threadId}
+                        node={child}
+                        graph={graph}
+                        providers={providers}
+                        providerEntries={providerEntries}
+                        resolvedThreadTitles={resolvedThreadTitles}
+                        excludedThreadIds={renderedWorkflowMemberThreadIds}
+                        onOpenThread={openThread}
+                      />
+                    ))}
+                  </ul>
+                ),
+              };
+            }}
+          />
+          {hasNestedChildren ? (
+            <li className="ps-6.5">
+              <ul aria-label={gt("Nested subagents")} className="m-0 list-none p-0">
+                {directNestedChildren.map((child) => (
+                  <NestedSubagentRow
+                    key={child.threadId}
+                    node={child}
+                    graph={graph}
+                    providers={providers}
+                    providerEntries={providerEntries}
+                    resolvedThreadTitles={resolvedThreadTitles}
+                    excludedThreadIds={renderedWorkflowMemberThreadIds}
+                    onOpenThread={openThread}
+                  />
+                ))}
+              </ul>
+            </li>
+          ) : null}
+        </Fragment>
+      );
+    }
+    if (hasNestedChildren && nestedNode && !isMergeTarget) {
+      return (
+        <ExpandableNestedSubagentBranch
           key={threadId}
-          group={workflowGroup}
-          providerInstanceId={agent.providerInstanceId}
-          provider={provider}
+          header={relationshipLink}
+          stopControl={stopControl}
+          title={threadTitle}
+          nestedNode={nestedNode}
+          graph={graph}
           providers={providers}
           providerEntries={providerEntries}
-          driver={providerDriver}
-          onOpenThread={(memberThreadId) => openThread(memberThreadId as ThreadId)}
-          onStop={canStopWorkflow ? () => void stopWorkflow(agent.id) : undefined}
-          stopping={stoppingId === agent.id}
-          stopDisabled={stoppingId !== null}
-          header={relationshipLink}
+          resolvedThreadTitles={resolvedThreadTitles}
+          excludedThreadIds={renderedWorkflowMemberThreadIds}
+          onOpenThread={openThread}
         />
       );
     }
@@ -991,34 +1423,7 @@ export function ThreadRelationshipsPanel(props: {
         ) : (
           relationshipLink
         )}
-        {canStop && agent ? (
-          <div className="pointer-events-none absolute right-1 top-1/2 -translate-y-1/2 opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <ThreadDetailsControl
-                    size="icon-xs"
-                    variant="ghost"
-                    part="icon"
-                    tone="destructive"
-                    aria-label={gt("Stop subagent {threadTitle}", { threadTitle })}
-                    disabled={stoppingId !== null}
-                    onClick={() => void stopSubagent(threadId, agent)}
-                  />
-                }
-              >
-                {stoppingId === threadId ? (
-                  <Spinner aria-hidden size="xs" />
-                ) : (
-                  <SquareIcon aria-hidden className="size-3 fill-current" />
-                )}
-              </TooltipTrigger>
-              <TooltipPopup side="left">
-                <T>Stop subagent</T>
-              </TooltipPopup>
-            </Tooltip>
-          </div>
-        ) : null}
+        {stopControl}
       </li>
     );
   };

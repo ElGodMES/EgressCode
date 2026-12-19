@@ -54,6 +54,8 @@ export function SubagentRow(props: {
   readonly elapsed: ReactNode;
   /** The task runs in a linked environment this app is connected to. */
   readonly canOpenRemote?: boolean;
+  readonly executionDetail?: string | null;
+  readonly nestedSummary?: string | null;
 }) {
   const messages = useMessages();
   const presentation = resolveSubagentRowPresentation(
@@ -105,6 +107,22 @@ export function SubagentRow(props: {
           ) : null}
         </View>
         <SubagentMetadata environmentId={props.environmentId} subagent={props.subagent} />
+        {props.executionDetail ? (
+          <Text
+            numberOfLines={2}
+            className={cn(
+              "text-xs text-foreground-muted",
+              presentation.tone === "failed" && SUBAGENT_TONE_TEXT_CLASS.failed,
+            )}
+          >
+            {props.executionDetail}
+          </Text>
+        ) : null}
+        {props.nestedSummary ? (
+          <Text numberOfLines={1} className="text-xs tabular-nums text-foreground-muted">
+            {props.nestedSummary}
+          </Text>
+        ) : null}
         {detail ? (
           <Text
             numberOfLines={3}

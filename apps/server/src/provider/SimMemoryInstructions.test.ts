@@ -62,7 +62,7 @@ describe("SIM memory instruction propagation", () => {
     expect(EC_CODE_ORCHESTRATION_INSTRUCTIONS).toContain(BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS);
   });
 
-  it("keeps built-in role prompts compact while pointing at the shared rules", () => {
+  it("keeps built-in role prompts within their schema budget while pointing at the shared rules", () => {
     expect(DEFAULT_AGENT_ROLES.length).toBeGreaterThan(0);
     expect(SPECIALIST_AGENT_ROLES.length).toBeGreaterThan(0);
     for (const role of ALL_BUILT_IN_AGENT_ROLES) {
@@ -122,7 +122,7 @@ describe("SIM memory instruction propagation", () => {
     expect(lead?.leadPrompt).toContain("SIM memory:");
     expect(lead?.leadPrompt).toContain("cause/rationale/prediction/observation/model/domain");
     expect(lead?.leadPrompt).toContain("Manual global promotion");
-    expect(lead?.leadPrompt).toContain("use shared isolation, wait for writers");
+    expect(lead?.leadPrompt).toContain("Use shared isolation + wait for ordinary writers");
     expect(lead?.leadPrompt).toMatch(/parallelize reads/i);
     expect(lead?.leadPrompt).toContain(BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS);
     expect(lead?.leadPrompt).not.toContain("never edit master/main in shared checkouts");

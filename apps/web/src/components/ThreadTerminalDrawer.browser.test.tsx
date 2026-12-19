@@ -49,6 +49,11 @@ const fixture = vi.hoisted(() => ({
     string,
     Atom.Writable<AsyncResult.AsyncResult<FilesystemEntryMetadata | null>>
   >(),
+  searchOpen: [] as boolean[],
+  searchQueries: [] as string[],
+  searchStep: 0,
+  searchState: { query: "", matchCount: 0, activeIndex: -1 },
+  focusCount: 0,
 }));
 
 // Every other surface method is a no-op; `then` stays undefined so awaiting the surface resolves to it.
@@ -56,6 +61,56 @@ const fakeSurface: object = new Proxy(
   {
     input: document.createElement("textarea"),
     write: (data: string) => fixture.messages.push(data),
+    focus: () => {
+      fixture.focusCount += 1;
+    },
+    setSearchOpen: (open: boolean) => {
+      fixture.searchOpen.push(open);
+      if (!open) {
+        fixture.searchState = { ...fixture.searchState, matchCount: 0, activeIndex: -1 };
+        fixture.surfaceOptions.at(-1)?.onSearchChange?.(fixture.searchState);
+        return;
+      }
+      if (fixture.searchState.query.length > 0) {
+        fixture.searchState = {
+          query: fixture.searchState.query,
+          matchCount: 2,
+          activeIndex: 0,
+        };
+        fixture.surfaceOptions.at(-1)?.onSearchChange?.(fixture.searchState);
+      }
+    },
+    search: (query: string) => {
+      fixture.searchQueries.push(query);
+      fixture.searchState =
+        query.length > 0
+          ? { query, matchCount: 2, activeIndex: 0 }
+          : { query, matchCount: 0, activeIndex: -1 };
+      return fixture.searchState;
+    },
+    findNext: () => {
+      fixture.searchStep += 1;
+      fixture.searchState = {
+        ...fixture.searchState,
+        activeIndex:
+          fixture.searchState.matchCount === 0
+            ? -1
+            : (fixture.searchState.activeIndex + 1) % fixture.searchState.matchCount,
+      };
+      return fixture.searchState;
+    },
+    findPrevious: () => {
+      fixture.searchStep -= 1;
+      fixture.searchState = {
+        ...fixture.searchState,
+        activeIndex:
+          fixture.searchState.matchCount === 0
+            ? -1
+            : (fixture.searchState.activeIndex - 1 + fixture.searchState.matchCount) %
+              fixture.searchState.matchCount,
+      };
+      return fixture.searchState;
+    },
     // The real surface re-reports its measured grid.
     resendSize: () => {
       const size = fixture.reportedSize;
@@ -556,4 +611,197 @@ it("resends a failed resize once in each writable session", async () => {
     input: { threadId: threadRef.threadId, terminalId: "term-1", cols: 57, rows: 41 },
   };
   expect(resizes).toEqual([resize, resize, resize]);
+});
+
+it("opens pane-local find on Ctrl/Cmd+F, navigates with Enter/Shift+Enter, and restores focus on Escape", async () => {
+  const { other: threadRef } = setup();
+  fixture.searchOpen = [];
+  fixture.searchQueries = [];
+  fixture.searchStep = 0;
+  fixture.searchState = { query: "", matchCount: 0, activeIndex: -1 };
+  fixture.focusCount = 0;
+  await using screen = await render(<Drawer threadRef={threadRef} onCloseTerminal={() => {}} />);
+  await act(async () => {
+    fixture.pendingSurfaces.shift()?.();
+  });
+  const isMac = /mac/i.test(navigator.platform);
+  const findEvent = new KeyboardEvent("keydown", {
+    key: "f",
+    code: "KeyF",
+    ctrlKey: !isMac,
+    metaKey: isMac,
+    cancelable: true,
+    bubbles: true,
+  });
+  let passToPty = true;
+  await act(async () => {
+    passToPty = fixture.pressKey?.(findEvent) ?? true;
+  });
+  expect(passToPty).toBe(false);
+  expect(fixture.searchOpen).toEqual([true]);
+  expect(fixture.writes).toEqual([]);
+
+  const input = screen.container.querySelector<HTMLInputElement>(
+    "[data-terminal-find-bar] input[type='search']",
+  );
+  expect(input).not.toBeNull();
+  await act(async () => {
+    // React's controlled input tracks value changes via the native setter + input event.
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+      input!,
+      "needle",
+    );
+    input!.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await expect.element(screen.getByText("1/2")).toBeVisible();
+
+  await act(async () => {
+    input!.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+    );
+  });
+  await expect.element(screen.getByText("2/2")).toBeVisible();
+
+  await act(async () => {
+    input!.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Enter",
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  });
+  await expect.element(screen.getByText("1/2")).toBeVisible();
+
+  await act(async () => {
+    input!.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+    );
+  });
+  expect(screen.container.querySelector("[data-terminal-find-bar]")).toBeNull();
+  expect(fixture.searchOpen).toEqual([true, false]);
+  expect(fixture.focusCount).toBeGreaterThanOrEqual(1);
+  expect(fixture.writes).toEqual([]);
+});
+
+it("retains the pane query across close and reopen while clearing matches while closed", async () => {
+  const { other: threadRef } = setup();
+  fixture.searchOpen = [];
+  fixture.searchQueries = [];
+  fixture.searchStep = 0;
+  fixture.searchState = { query: "", matchCount: 0, activeIndex: -1 };
+  fixture.focusCount = 0;
+  await using screen = await render(<Drawer threadRef={threadRef} onCloseTerminal={() => {}} />);
+  await act(async () => {
+    fixture.pendingSurfaces.shift()?.();
+  });
+  const isMac = /mac/i.test(navigator.platform);
+  const openFind = async () => {
+    await act(async () => {
+      fixture.pressKey?.(
+        new KeyboardEvent("keydown", {
+          key: "f",
+          code: "KeyF",
+          ctrlKey: !isMac,
+          metaKey: isMac,
+          cancelable: true,
+          bubbles: true,
+        }),
+      );
+    });
+  };
+
+  await openFind();
+  const input = screen.container.querySelector<HTMLInputElement>(
+    "[data-terminal-find-bar] input[type='search']",
+  );
+  expect(input).not.toBeNull();
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+      input!,
+      "needle",
+    );
+    input!.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await expect.element(screen.getByText("1/2")).toBeVisible();
+
+  await act(async () => {
+    input!.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+    );
+  });
+  expect(screen.container.querySelector("[data-terminal-find-bar]")).toBeNull();
+  expect(fixture.searchOpen).toEqual([true, false]);
+  expect(fixture.searchState).toEqual({ query: "needle", matchCount: 0, activeIndex: -1 });
+
+  await openFind();
+  const reopenedInput = screen.container.querySelector<HTMLInputElement>(
+    "[data-terminal-find-bar] input[type='search']",
+  );
+  expect(reopenedInput).not.toBeNull();
+  expect(reopenedInput!.value).toBe("needle");
+  await expect.element(screen.getByText("1/2")).toBeVisible();
+  expect(fixture.searchOpen).toEqual([true, false, true]);
+  expect(fixture.writes).toEqual([]);
+});
+
+it("closes the find bar and restores terminal focus when Escape is pressed on find bar buttons", async () => {
+  const { other: threadRef } = setup();
+  fixture.searchOpen = [];
+  fixture.searchQueries = [];
+  fixture.searchStep = 0;
+  fixture.searchState = { query: "", matchCount: 0, activeIndex: -1 };
+  fixture.focusCount = 0;
+  await using screen = await render(<Drawer threadRef={threadRef} onCloseTerminal={() => {}} />);
+  await act(async () => {
+    fixture.pendingSurfaces.shift()?.();
+  });
+  const isMac = /mac/i.test(navigator.platform);
+  const openFind = async () => {
+    await act(async () => {
+      fixture.pressKey?.(
+        new KeyboardEvent("keydown", {
+          key: "f",
+          code: "KeyF",
+          ctrlKey: !isMac,
+          metaKey: isMac,
+          cancelable: true,
+          bubbles: true,
+        }),
+      );
+    });
+  };
+
+  for (const label of ["Previous match", "Next match", "Close find"]) {
+    await openFind();
+    const input = screen.container.querySelector<HTMLInputElement>(
+      "[data-terminal-find-bar] input[type='search']",
+    );
+    expect(input).not.toBeNull();
+    if (input!.value !== "needle") {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+          input!,
+          "needle",
+        );
+        input!.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    }
+    const button = screen.container.querySelector<HTMLButtonElement>(
+      `[data-terminal-find-bar] button[aria-label='${label}']`,
+    );
+    expect(button).not.toBeNull();
+    expect(button!.disabled).toBe(false);
+    const focusBefore = fixture.focusCount;
+    await act(async () => {
+      button!.focus();
+      button!.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
+    });
+    expect(screen.container.querySelector("[data-terminal-find-bar]")).toBeNull();
+    expect(fixture.focusCount).toBe(focusBefore + 1);
+  }
+  expect(fixture.writes).toEqual([]);
 });

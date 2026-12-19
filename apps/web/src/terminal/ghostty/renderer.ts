@@ -18,6 +18,8 @@ export interface GhosttyCellRange {
 }
 
 const DEFAULT_SELECTION_BACKGROUND = "rgba(72, 122, 191, 0.35)";
+const DEFAULT_SEARCH_MATCH_BACKGROUND = "rgba(234, 179, 8, 0.28)";
+const DEFAULT_ACTIVE_SEARCH_MATCH_BACKGROUND = "rgba(249, 115, 22, 0.55)";
 const POWERLINE_SOLID_RIGHT = "\ue0b0";
 const POWERLINE_SOLID_LEFT = "\ue0b2";
 const POWERLINE_ROUND_RIGHT = "\ue0b4";
@@ -215,6 +217,10 @@ export function renderGhosttySnapshot(options: {
   readonly previousCursorY?: number | null;
   readonly focused?: boolean;
   readonly selectionBackground?: string;
+  readonly searchMatchRanges?: readonly GhosttyCellRange[];
+  readonly activeSearchMatchRange?: GhosttyCellRange | null;
+  readonly searchMatchBackground?: string;
+  readonly activeSearchMatchBackground?: string;
   readonly hoveredLinkRange?: GhosttyCellRange | null;
   readonly originY?: number;
 }): void {
@@ -231,6 +237,11 @@ export function renderGhosttySnapshot(options: {
   } = options;
   const focused = options.focused ?? true;
   const selectionBackground = options.selectionBackground ?? DEFAULT_SELECTION_BACKGROUND;
+  const searchMatchRanges = options.searchMatchRanges ?? [];
+  const activeSearchMatchRange = options.activeSearchMatchRange ?? null;
+  const searchMatchBackground = options.searchMatchBackground ?? DEFAULT_SEARCH_MATCH_BACKGROUND;
+  const activeSearchMatchBackground =
+    options.activeSearchMatchBackground ?? DEFAULT_ACTIVE_SEARCH_MATCH_BACKGROUND;
   const hoveredLinkRange = options.hoveredLinkRange ?? null;
   const originY = options.originY ?? padding;
   // Rows start on whole device pixels and clear the full canvas width, so repainting
@@ -301,6 +312,29 @@ export function renderGhosttySnapshot(options: {
         }
       }
       backgroundStart = backgroundEnd;
+    }
+
+    const drawRangeBackground = (range: GhosttyCellRange, fillStyle: string) => {
+      if (rowIndex < range.start.y || rowIndex > range.end.y) return;
+      const startCol = Math.max(0, rowIndex === range.start.y ? range.start.x : 0);
+      const endCol = Math.min(
+        row.cells.length - 1,
+        rowIndex === range.end.y ? range.end.x : row.cells.length - 1,
+      );
+      if (endCol < startCol) return;
+      context.fillStyle = fillStyle;
+      context.fillRect(
+        padding + startCol * metrics.width,
+        top,
+        (endCol - startCol + 1) * metrics.width,
+        height,
+      );
+    };
+    for (const range of searchMatchRanges) {
+      drawRangeBackground(range, searchMatchBackground);
+    }
+    if (activeSearchMatchRange !== null) {
+      drawRangeBackground(activeSearchMatchRange, activeSearchMatchBackground);
     }
 
     let runStart = 0;

@@ -52,13 +52,16 @@ import { Button } from "~/components/ui/button";
 import { PanelTabCloseButton } from "~/components/ui/panel-tab-close-button";
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
 import { readTextFromClipboard, writeTextToClipboard } from "~/hooks/useCopyToClipboard";
-import { cn } from "~/lib/utils";
+import { resolveEventKeys } from "@egresscode/shared/keybindingMatching";
+import { cn, isMacPlatform } from "~/lib/utils";
 import { type TerminalContextSelection } from "~/lib/terminalContext";
 import {
   GhosttyTerminalSurface,
   type GhosttyTerminalSurfaceOptions,
 } from "~/terminal/ghostty/surface";
 import { type GhosttyColor, type GhosttyTheme } from "~/terminal/ghostty/core";
+import type { TerminalSearchSnapshot } from "~/terminal/ghostty/search";
+import { TerminalFindBar } from "./TerminalFindBar";
 import { useOpenInPreferredEditor } from "../editorPreferences";
 import { isTerminalUrl, resolveTerminalLinkTarget } from "../terminal-links";
 import {
@@ -467,6 +470,17 @@ export function shouldHandleTerminalExit(
   );
 }
 
+function isTerminalFindShortcut(
+  event: Pick<KeyboardEvent, "altKey" | "code" | "ctrlKey" | "key" | "metaKey" | "shiftKey">,
+  platform = navigator.platform,
+): boolean {
+  const keys = resolveEventKeys(event);
+  if (!keys.has("f") || event.altKey || event.shiftKey) return false;
+  return isMacPlatform(platform)
+    ? event.metaKey && !event.ctrlKey
+    : event.ctrlKey && !event.metaKey;
+}
+
 interface TerminalViewportProps {
   advancedTypography: boolean;
   threadRef: ScopedThreadRef;
@@ -531,6 +545,45 @@ function TerminalSessionViewport({
   const canOpenHostEditor = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const canReadFilesystem = useEnvironmentScope(environmentId, AuthFilesystemReadScope);
   const [linkPath, setLinkPath] = useState<string | null>(null);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findFocusRequestId, setFindFocusRequestId] = useState(0);
+  const [findState, setFindState] = useState<TerminalSearchSnapshot>({
+    query: "",
+    matchCount: 0,
+    activeIndex: -1,
+  });
+  const openFindBar = useEffectEvent(() => {
+    const activeTerminal = terminalRef.current;
+    if (!activeTerminal) return;
+    activeTerminal.setSearchOpen(true);
+    setFindOpen(true);
+    setFindFocusRequestId((id) => id + 1);
+  });
+  const closeFindBar = () => {
+    setFindOpen(false);
+    setFindState((previous) => ({ ...previous, matchCount: 0, activeIndex: -1 }));
+    const activeTerminal = terminalRef.current;
+    if (!activeTerminal) return;
+    activeTerminal.setSearchOpen(false);
+    activeTerminal.focus();
+  };
+  const handleFindQueryChange = (query: string) => {
+    setFindState((previous) => ({ ...previous, query }));
+    const activeTerminal = terminalRef.current;
+    if (!activeTerminal) return;
+    if (!findOpen) activeTerminal.setSearchOpen(true);
+    setFindState(activeTerminal.search(query));
+  };
+  const handleFindNext = () => {
+    const activeTerminal = terminalRef.current;
+    if (!activeTerminal) return;
+    setFindState(activeTerminal.findNext());
+  };
+  const handleFindPrevious = () => {
+    const activeTerminal = terminalRef.current;
+    if (!activeTerminal) return;
+    setFindState(activeTerminal.findPrevious());
+  };
   const metadataThreadRef = useContext(FileMetadataThreadContext);
   const serverConfig = useAtomValue(serverEnvironment.configValueAtom(environmentId));
   const hostname = serverConfig?.hostname;
@@ -720,10 +773,16 @@ function TerminalSessionViewport({
     if (!mount) return;
 
     const localApi = readLocalApi();
-    let cancelled = false;
-    let teardown: (() => void) | null = null;
-    let setupTerminal: GhosttyTerminalSurface | null = null;
-    let setupCleanups: Array<() => void> = [];
+    const lifecycle = new AbortController();
+    const setupState: {
+      teardown: (() => void) | null;
+      terminal: GhosttyTerminalSurface | null;
+      cleanups: Array<() => void>;
+    } = {
+      teardown: null,
+      terminal: null,
+      cleanups: [],
+    };
 
     const setup = async (): Promise<(() => void) | null> => {
       const setupFont = terminalFontRef.current;
@@ -740,20 +799,23 @@ function TerminalSessionViewport({
         canActivateLink: (text) => canActivateTerminalLink(text),
         validateLink: (text) => validateTerminalLink(text),
         onLinkHover: (text) => setLinkPath(text !== null && !isTerminalUrl(text) ? text : null),
+        onSearchChange: (snapshot) => {
+          if (!lifecycle.signal.aborted) setFindState(snapshot);
+        },
         // Surface listeners start before WASM loading finishes and the terminal handler exists.
         onContextMenu: (event) => {
           if (terminalRef.current) void showTerminalContextMenu(event);
         },
       });
       const terminal = await GhosttyTerminalSurface.create(mount, terminalOptions);
-      if (cancelled) {
+      if (lifecycle.signal.aborted) {
         terminal.dispose();
         return null;
       }
       terminal.setVisible(visibleRef.current);
       // Re-read theme changes during WASM loading, before the observer was installed.
       terminal.setTheme(terminalThemeFromApp(mount));
-      setupTerminal = terminal;
+      setupState.terminal = terminal;
       terminalRef.current = terminal;
       terminal.input.setAttribute("data-workspace-focus-default", "");
       terminal.input.readOnly = !hasTerminalWriteAccess();
@@ -776,19 +838,21 @@ function TerminalSessionViewport({
       synchronizedStatusRef.current = "closed";
       synchronizeTerminalStatus(terminal, latestSession.status, latestSession.version);
       // Read and subscribe in one synchronous step so no output lands between them.
-      let previousSession = latestSession;
-      let resizeGeneration = writableSessionGeneration(latestSession, hasTerminalWriteAccess());
-      setupCleanups.push(
+      const sessionState = { previous: latestSession };
+      const resizeState = {
+        generation: writableSessionGeneration(latestSession, hasTerminalWriteAccess()),
+      };
+      setupState.cleanups.push(
         subscribeTerminalSession((session) => {
           const nextResizeGeneration = writableSessionGeneration(session, hasTerminalWriteAccess());
-          if (nextResizeGeneration !== resizeGeneration) {
-            resizeGeneration = nextResizeGeneration;
+          if (nextResizeGeneration !== resizeState.generation) {
+            resizeState.generation = nextResizeGeneration;
             // The first fit can precede authorization/attach; replay the grid for each writable session, including
             // reconnects.
             if (nextResizeGeneration !== null) terminal.resendSize();
           }
-          const previous = previousSession;
-          previousSession = session;
+          const previous = sessionState.previous;
+          sessionState.previous = session;
           terminal.setSharedGrid(session.grid);
           synchronizeTerminalStatus(terminal, session.status, session.version);
           outputCursorRef.current = synchronizeTerminalSession(
@@ -810,7 +874,7 @@ function TerminalSessionViewport({
       const clearSelectionAction = () => {
         selectionActionRequestIdRef.current += 1;
       };
-      setupCleanups.push(clearSelectionAction);
+      setupState.cleanups.push(clearSelectionAction);
 
       const readSelectionAction = (): {
         clipboardText: string;
@@ -974,10 +1038,10 @@ function TerminalSessionViewport({
           JSON.stringify([environmentId, threadId, terminalId]),
           () => appAtomRegistry.mount(terminalSessionAtom),
         );
-        let reported = false;
+        const reportState = { reported: false };
         const report = (message: string) => {
-          if (reported || terminalRef.current !== terminal) return;
-          reported = true;
+          if (reportState.reported || terminalRef.current !== terminal) return;
+          reportState.reported = true;
           writeSystemMessage(terminal, message);
         };
         return writeInput(
@@ -1021,6 +1085,12 @@ function TerminalSessionViewport({
       };
 
       function handleBeforeKey(event: KeyboardEvent): boolean {
+        if (isTerminalFindShortcut(event)) {
+          event.preventDefault();
+          event.stopPropagation();
+          openFindBar();
+          return false;
+        }
         const currentKeybindings = readKeybindings();
         const options = { context: { terminalFocus: true, terminalOpen: true } };
         if (preventTerminalCloseShortcut(event, currentKeybindings)) {
@@ -1131,7 +1201,7 @@ function TerminalSessionViewport({
         attributes: true,
         attributeFilter: ["class", "style"],
       });
-      setupCleanups.push(() => themeObserver.disconnect());
+      setupState.cleanups.push(() => themeObserver.disconnect());
 
       const fitTimer = window.setTimeout(() => {
         const activeTerminal = terminalRef.current;
@@ -1142,11 +1212,11 @@ function TerminalSessionViewport({
           activeTerminal.scrollToBottom();
         }
       }, 30);
-      setupCleanups.push(() => window.clearTimeout(fitTimer));
+      setupState.cleanups.push(() => window.clearTimeout(fitTimer));
 
-      const cleanups = setupCleanups;
-      setupCleanups = [];
-      setupTerminal = null;
+      const cleanups = setupState.cleanups;
+      setupState.cleanups = [];
+      setupState.terminal = null;
       return () => {
         for (const cleanup of cleanups.toReversed()) cleanup();
         if (terminalRef.current === terminal) terminalRef.current = null;
@@ -1156,19 +1226,19 @@ function TerminalSessionViewport({
 
     void setup()
       .then((nextTeardown) => {
-        if (cancelled) {
+        if (lifecycle.signal.aborted) {
           nextTeardown?.();
           return;
         }
-        teardown = nextTeardown;
+        setupState.teardown = nextTeardown;
       })
       .catch((error: unknown) => {
-        for (const cleanup of setupCleanups.toReversed()) cleanup();
-        setupCleanups = [];
-        if (terminalRef.current === setupTerminal) terminalRef.current = null;
-        setupTerminal?.dispose();
-        setupTerminal = null;
-        if (cancelled) return;
+        for (const cleanup of setupState.cleanups.toReversed()) cleanup();
+        setupState.cleanups = [];
+        if (terminalRef.current === setupState.terminal) terminalRef.current = null;
+        setupState.terminal?.dispose();
+        setupState.terminal = null;
+        if (lifecycle.signal.aborted) return;
         const message =
           thrownErrorMessage(error, m) ?? m(msg("Unable to initialize libghostty-vt"));
         mount.textContent = m(
@@ -1177,9 +1247,9 @@ function TerminalSessionViewport({
       });
 
     return () => {
-      cancelled = true;
+      lifecycle.abort();
       const hadFocus = mount.contains(document.activeElement);
-      teardown?.();
+      setupState.teardown?.();
       if (hasTerminalWriteAccess() && hadFocus && mount.isConnected) {
         mount.focus({ preventScroll: true });
       }
@@ -1214,11 +1284,24 @@ function TerminalSessionViewport({
     };
   };
   return (
-    <div
-      ref={attachContainer}
-      tabIndex={-1}
-      className="relative h-full w-full overflow-hidden bg-(--terminal-background)"
-    />
+    <div className="relative h-full w-full overflow-hidden bg-(--terminal-background)">
+      <div
+        ref={attachContainer}
+        tabIndex={-1}
+        className="relative h-full w-full overflow-hidden bg-(--terminal-background)"
+      />
+      <TerminalFindBar
+        open={findOpen}
+        query={findState.query}
+        matchCount={findState.matchCount}
+        activeIndex={findState.activeIndex}
+        focusRequestId={findFocusRequestId}
+        onQueryChange={handleFindQueryChange}
+        onNext={handleFindNext}
+        onPrevious={handleFindPrevious}
+        onClose={closeFindBar}
+      />
+    </div>
   );
 }
 

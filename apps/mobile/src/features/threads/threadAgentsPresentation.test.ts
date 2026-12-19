@@ -5,6 +5,7 @@ import {
   projectedSubagentsToRuntime,
 } from "@egresscode/client-runtime/state/subagentRuntime";
 import {
+  EnvironmentId,
   NodeId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -19,7 +20,10 @@ import * as DateTime from "effect/DateTime";
 
 import { buildThreadFeed } from "../../lib/threadActivity";
 import {
+  deriveMobileNestedSubagents,
+  filterVisibleNestedChildren,
   nextWorkflowSelection,
+  resolveNestedSubagentRowPresentation,
   resolveSubagentRowPresentation,
   resolveSubagentStopTarget,
   workflowMemberDetail,
@@ -465,4 +469,226 @@ describe("mobile subagent delegation deduplication & option traits", () => {
       }),
     ).toEqual([{ id: "mode", label: "Mode", value: "Smart", text: "Mode: Smart" }]);
   });
+});
+
+describe("resolveNestedSubagentRowPresentation", () => {
+  it("surfaces real shell execution details and descendant status totals", () => {
+    const started = DateTime.makeUnsafe("2026-08-01T10:00:00.000Z");
+    const row = resolveNestedSubagentRowPresentation(
+      {
+        threadId: ThreadId.make("grand"),
+        status: "failed",
+        descendantCounts: { total: 2, working: 1, completed: 1, failed: 0, stopped: 0 },
+      },
+      {
+        title: "Subagent: /root/worker",
+        status: "failed",
+        activityRunStatus: null,
+        activityRunStartedAt: null,
+        latestRunStartedAt: started,
+        latestRunCompletedAt: null,
+        lastError: "Timed out",
+        pendingRuntimeRequest: null,
+        blockedOnThreadWait: true,
+        pendingBackgroundTasks: [{ id: "task-1" }],
+      } as never,
+    );
+    expect(row).toMatchObject({
+      title: "Worker",
+      statusLabel: "Failed",
+      tone: "failed",
+      detail: "Timed out · Waiting on subagent · 1 background task",
+      nestedSummary: "1 working · 1 done",
+      canOpenThread: true,
+      live: false,
+    });
+  });
+
+  it("handles missing shells safely without inventing details", () => {
+    const row = resolveNestedSubagentRowPresentation(
+      {
+        threadId: ThreadId.make("missing"),
+        status: null,
+        descendantCounts: { total: 0, working: 0, completed: 0, failed: 0, stopped: 0 },
+      },
+      null,
+    );
+    expect(row).toMatchObject({
+      title: "Subagent",
+      statusLabel: "Unknown",
+      tone: "stopped",
+      detail: null,
+      nestedSummary: null,
+      canOpenThread: false,
+      timing: null,
+    });
+  });
+});
+
+describe("deriveMobileNestedSubagents", () => {
+  const environmentId = EnvironmentId.make("env-1");
+  const rootThreadId = ThreadId.make("root");
+  const shell = (input: {
+    readonly id: ThreadId;
+    readonly parentThreadId: ThreadId;
+    readonly status: string;
+    readonly activityRunStatus?: string | null;
+  }) =>
+    ({
+      id: input.id,
+      title: input.id,
+      status: input.status,
+      activityRunStatus: input.activityRunStatus ?? null,
+      archivedAt: null,
+      forkedFrom: null,
+      createdAt: DateTime.makeUnsafe("2026-08-01T10:00:00.000Z"),
+      lineage: {
+        rootThreadId,
+        parentThreadId: input.parentThreadId,
+        relationshipToParent: "subagent",
+      },
+    }) as never;
+
+  it("excludes unrelated completed earlier turns from mobile summary totals and live ticking", () => {
+    const currentChild = ThreadId.make("current-child");
+    const currentGrand = ThreadId.make("current-grand");
+    const oldChild = ThreadId.make("old-child");
+    const oldGrand = ThreadId.make("old-grand");
+
+    const state = deriveMobileNestedSubagents({
+      environmentId,
+      rootThreadId,
+      subagents: [{ childThreadId: currentChild }],
+      workflowGroups: new Map(),
+      environmentShells: [
+        shell({ id: currentChild, parentThreadId: rootThreadId, status: "completed" }),
+        shell({
+          id: currentGrand,
+          parentThreadId: currentChild,
+          status: "running",
+          activityRunStatus: "running",
+        }),
+        shell({ id: oldChild, parentThreadId: rootThreadId, status: "completed" }),
+        shell({ id: oldGrand, parentThreadId: oldChild, status: "completed" }),
+      ],
+      hiddenKeys: new Set(),
+      projection: null,
+    });
+
+    expect(state.nestedTreeSummary).toBe("1 working · 1 done");
+    expect(state.hasLiveNested).toBe(true);
+
+    const noCurrentNested = deriveMobileNestedSubagents({
+      environmentId,
+      rootThreadId,
+      subagents: [{ childThreadId: currentChild }],
+      workflowGroups: new Map(),
+      environmentShells: [
+        shell({ id: currentChild, parentThreadId: rootThreadId, status: "completed" }),
+        shell({ id: oldChild, parentThreadId: rootThreadId, status: "completed" }),
+        shell({
+          id: oldGrand,
+          parentThreadId: oldChild,
+          status: "running",
+          activityRunStatus: "running",
+        }),
+      ],
+      hiddenKeys: new Set(),
+      projection: null,
+    });
+
+    expect(noCurrentNested.nestedTreeSummary).toBeNull();
+    expect(noCurrentNested.hasLiveNested).toBe(false);
+  });
+
+  it.each(["workflow", "root"] as const)(
+    "keeps exclusive descendants of workflow members reachable under the member when parented to %s without duplicating members or revealing hidden subtrees",
+    (memberParentKind) => {
+      const workflowThreadId = ThreadId.make("workflow-thread");
+      const memberId = ThreadId.make("member-thread");
+      const descendantId = ThreadId.make("member-descendant");
+      const hiddenMemberId = ThreadId.make("hidden-member");
+      const hiddenDescendantId = ThreadId.make("hidden-descendant");
+      const oldChild = ThreadId.make("old-child");
+      const memberParentId = memberParentKind === "workflow" ? workflowThreadId : rootThreadId;
+
+      const groups = new Map(
+        deriveWorkflowGroups(
+          projectedSubagentsToRuntime([
+            {
+              id: "workflow-node",
+              title: "Build workflow",
+              prompt: "",
+              model: null,
+              status: "completed",
+              result: null,
+              childThreadId: workflowThreadId,
+              startedAt: DateTime.makeUnsafe("2026-08-01T10:00:00.000Z"),
+              completedAt: DateTime.makeUnsafe("2026-08-01T10:05:00.000Z"),
+              updatedAt: DateTime.makeUnsafe("2026-08-01T10:05:00.000Z"),
+              workflow: {
+                phases: [{ index: 0, title: "Run" }],
+                agents: [
+                  {
+                    index: 1,
+                    phaseIndex: 0,
+                    label: "Member agent",
+                    state: "completed",
+                    childThreadId: memberId,
+                  },
+                  {
+                    index: 2,
+                    phaseIndex: 0,
+                    label: "Hidden member",
+                    state: "completed",
+                    childThreadId: hiddenMemberId,
+                  },
+                ],
+              },
+            },
+          ]),
+        ).map((group) => [group.workflow.id, group]),
+      );
+
+      const state = deriveMobileNestedSubagents({
+        environmentId,
+        rootThreadId,
+        subagents: [{ childThreadId: workflowThreadId }],
+        workflowGroups: groups,
+        environmentShells: [
+          shell({ id: workflowThreadId, parentThreadId: rootThreadId, status: "completed" }),
+          shell({ id: memberId, parentThreadId: memberParentId, status: "completed" }),
+          shell({
+            id: descendantId,
+            parentThreadId: memberId,
+            status: "running",
+            activityRunStatus: "running",
+          }),
+          shell({ id: hiddenMemberId, parentThreadId: memberParentId, status: "completed" }),
+          shell({
+            id: hiddenDescendantId,
+            parentThreadId: hiddenMemberId,
+            status: "running",
+            activityRunStatus: "running",
+          }),
+          shell({ id: oldChild, parentThreadId: rootThreadId, status: "completed" }),
+        ],
+        hiddenKeys: new Set([`${environmentId}:${hiddenMemberId}`]),
+        projection: null,
+      });
+
+      const workflowNode = state.nestedNodesByThreadId.get(workflowThreadId);
+      const memberNode = state.nestedNodesByThreadId.get(memberId);
+      expect(
+        filterVisibleNestedChildren(workflowNode, state.workflowMemberThreadIds).map(
+          (node) => node.threadId,
+        ),
+      ).toEqual([]);
+      expect(memberNode?.children.map((node) => node.threadId)).toEqual([descendantId]);
+      expect(state.nestedNodesByThreadId.has(hiddenMemberId)).toBe(false);
+      expect(state.nestedNodesByThreadId.has(hiddenDescendantId)).toBe(false);
+      expect(state.hasLiveNested).toBe(true);
+      expect(state.nestedTreeSummary).toBe("1 working · 2 done");
+    },
+  );
 });

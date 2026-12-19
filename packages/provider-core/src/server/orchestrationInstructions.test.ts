@@ -391,11 +391,8 @@ describe("EC orchestration instructions", () => {
       assert.include(text, "timeoutMs <= 150000");
       assert.include(
         text,
-        "Orchestrator alone plans and dispatches Team work (no Planner delegation)",
+        'send read-only surveys to the assigned Planner via `delegate_task` with `role:"planner"`',
       );
-      assert.include(text, "dispatch Coder followed by Reviewer");
-      assert.include(text, "Only a trivial fix may skip Reviewer");
-      assert.notInclude(text, "send read-only surveys to the assigned Planner");
       assert.notInclude(text, "route read-only codebase surveys to a leaf Inspector");
       assert.include(
         text,

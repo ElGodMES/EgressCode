@@ -139,6 +139,24 @@ export interface GhosttyScrollbar {
   readonly len: number;
 }
 
+export interface GhosttyScreenPoint {
+  readonly x: number;
+  readonly y: number;
+}
+
+export interface GhosttyScreenRowCell {
+  readonly text: string;
+  readonly wide: number;
+}
+
+export interface GhosttyScreenRow {
+  readonly y: number;
+  readonly cols: number;
+  readonly isWrapContinuation: boolean;
+  readonly wrapsToNext: boolean;
+  readonly cells: readonly GhosttyScreenRowCell[];
+}
+
 export interface GhosttyPointInput {
   readonly x: number;
   readonly y: number;
@@ -267,6 +285,8 @@ export class GhosttyTerminalCore {
   private style = 0;
   private cellQuery = 0;
   private scrollbar = 0;
+  private gridCols = 1;
+  private gridRows = 1;
   private rows: GhosttyRow[] = [];
   // Defaults the cached rows resolved; Ghostty marks no row dirty when OSC 10/11 change them.
   private rowColors: Pick<GhosttySnapshot, "foreground" | "background"> | null = null;
@@ -440,17 +460,21 @@ export class GhosttyTerminalCore {
 
   resize(cols: number, rows: number, cellWidth: number, cellHeight: number): void {
     this.ensureActive();
+    const clampedCols = Math.max(1, Math.min(65_535, cols));
+    const clampedRows = Math.max(1, Math.min(65_535, rows));
     this.assertSuccess(
       "ghostty_terminal_resize",
       this.runtime.call(
         "ghostty_terminal_resize",
         this.terminal,
-        Math.max(1, Math.min(65_535, cols)),
-        Math.max(1, Math.min(65_535, rows)),
+        clampedCols,
+        clampedRows,
         Math.max(1, Math.round(cellWidth)),
         Math.max(1, Math.round(cellHeight)),
       ),
     );
+    this.gridCols = clampedCols;
+    this.gridRows = clampedRows;
   }
 
   // Option 23 sets blink on startup and DECSCUSR reset; explicit DECSCUSR or DEC mode 12 still wins.
@@ -514,6 +538,130 @@ export class GhosttyTerminalCore {
       this.runtime.call("ghostty_terminal_get", this.terminal, 32, this.scratch) ===
         GHOSTTY_SUCCESS && this.runtime.bytes(this.scratch, 1)[0] !== 0
     );
+  }
+
+  screenRowCount(): number {
+    return this.scrollbarState()?.total ?? 0;
+  }
+
+  readScreenRows(): readonly GhosttyScreenRow[] {
+    this.ensureActive();
+    const scrollbar = this.scrollbarState();
+    const total = scrollbar?.total ?? 0;
+    const cols = this.gridCols;
+    if (total <= 0 || cols <= 0) return [];
+
+    if (this.graphemeCapacity < 64) {
+      const buffer = this.runtime.alloc(64);
+      if (this.graphemes) this.runtime.free(this.graphemes, this.graphemeCapacity);
+      this.graphemes = buffer;
+      this.graphemeCapacity = 64;
+    }
+
+    const pointLayout = this.runtime.layout("GhosttyPoint");
+    const pointValueOffset = pointLayout.fields.value!.offset;
+    const gridRefSize = this.runtime.layout("GhosttyGridRef").size;
+    const point = this.runtime.alloc(pointLayout.size);
+    const gridRef = this.runtime.alloc(gridRefSize);
+    const rawRowPtr = this.runtime.alloc(8);
+    const rawCellPtr = this.runtime.alloc(8);
+    const boolPtr = this.runtime.alloc(1);
+    const u32Ptr = this.runtime.alloc(4);
+    const written = this.runtime.call("ghostty_wasm_alloc_usize");
+    const resultRows: GhosttyScreenRow[] = [];
+
+    try {
+      const fnGridRef = this.runtime.fn("ghostty_terminal_grid_ref");
+      const fnGridRefRow = this.runtime.fn("ghostty_grid_ref_row");
+      const fnRowGet = this.runtime.fn("ghostty_row_get");
+      const fnGridRefCell = this.runtime.fn("ghostty_grid_ref_cell");
+      const fnCellGet = this.runtime.fn("ghostty_cell_get");
+      const fnGridRefGraphemes = this.runtime.fn("ghostty_grid_ref_graphemes");
+
+      for (let y = 0; y < total; y += 1) {
+        const cells: GhosttyScreenRowCell[] = new Array<GhosttyScreenRowCell>(cols);
+        let isWrapContinuation = false;
+        let wrapsToNext = false;
+        let rowMissing = false;
+
+        for (let x = 0; x < cols; x += 1) {
+          let view = this.runtime.memoryDataView();
+          view.setUint32(point, 2, true);
+          view.setUint16(point + pointValueOffset, x, true);
+          view.setUint32(point + pointValueOffset + 4, y, true);
+          view.setUint32(gridRef, gridRefSize, true);
+
+          if (fnGridRef(this.terminal, point, gridRef) !== GHOSTTY_SUCCESS) {
+            if (x === 0) {
+              rowMissing = true;
+              break;
+            }
+            cells[x] = { text: "", wide: GHOSTTY_CELL_WIDE.narrow };
+            continue;
+          }
+
+          if (x === 0) {
+            if (fnGridRefRow(gridRef, rawRowPtr) === GHOSTTY_SUCCESS) {
+              const rawRow = this.runtime.memoryDataView().getBigUint64(rawRowPtr, true);
+              this.runtime.memoryBytes()[boolPtr] = 0;
+              if (fnRowGet(rawRow, 1, boolPtr) === GHOSTTY_SUCCESS) {
+                wrapsToNext = this.runtime.memoryBytes()[boolPtr] !== 0;
+              }
+              this.runtime.memoryBytes()[boolPtr] = 0;
+              if (fnRowGet(rawRow, 2, boolPtr) === GHOSTTY_SUCCESS) {
+                isWrapContinuation = this.runtime.memoryBytes()[boolPtr] !== 0;
+              }
+            }
+          }
+
+          let wide: number = GHOSTTY_CELL_WIDE.narrow;
+          if (fnGridRefCell(gridRef, rawCellPtr) === GHOSTTY_SUCCESS) {
+            const rawCell = this.runtime.memoryDataView().getBigUint64(rawCellPtr, true);
+            this.runtime.memoryDataView().setUint32(u32Ptr, 0, true);
+            if (fnCellGet(rawCell, RAW_CELL_DATA.wide, u32Ptr) === GHOSTTY_SUCCESS) {
+              wide = this.runtime.memoryDataView().getUint32(u32Ptr, true);
+            }
+          }
+
+          let text = "";
+          let capCodepoints = Math.floor(this.graphemeCapacity / 4);
+          view = this.runtime.memoryDataView();
+          view.setUint32(written, 0, true);
+          let graphemeResult = fnGridRefGraphemes(gridRef, this.graphemes, capCodepoints, written);
+          let graphemeLength = this.runtime.memoryDataView().getUint32(written, true);
+          if (graphemeResult === GHOSTTY_OUT_OF_SPACE && graphemeLength > capCodepoints) {
+            const nextCapacity = Math.max(graphemeLength * 4, this.graphemeCapacity * 2);
+            const buffer = this.runtime.alloc(nextCapacity);
+            this.runtime.free(this.graphemes, this.graphemeCapacity);
+            this.graphemes = buffer;
+            this.graphemeCapacity = nextCapacity;
+            capCodepoints = Math.floor(this.graphemeCapacity / 4);
+            this.runtime.memoryDataView().setUint32(written, 0, true);
+            graphemeResult = fnGridRefGraphemes(gridRef, this.graphemes, capCodepoints, written);
+            graphemeLength = this.runtime.memoryDataView().getUint32(written, true);
+          }
+          if (graphemeResult === GHOSTTY_SUCCESS && graphemeLength > 0) {
+            text = ghosttyCellText(this.runtime.memoryDataView(), graphemeLength, this.graphemes);
+          }
+
+          cells[x] = { text, wide };
+        }
+
+        if (!rowMissing) {
+          resultRows.push({ y, cols, isWrapContinuation, wrapsToNext, cells });
+        }
+      }
+    } finally {
+      this.runtime.call("ghostty_wasm_free_usize", written);
+      this.runtime.free(u32Ptr, 4);
+      this.runtime.free(boolPtr, 1);
+      this.runtime.free(rawCellPtr, 8);
+      this.runtime.free(rawRowPtr, 8);
+      this.runtime.free(gridRef, gridRefSize);
+      this.runtime.free(point, pointLayout.size);
+    }
+
+    return resultRows;
   }
 
   scrollbarState(): GhosttyScrollbar | null {

@@ -5,6 +5,7 @@ import type {
   OrchestrationV2AppThread,
   OrchestrationV2Subagent,
   OrchestrationV2SubagentWorkflow,
+  OrchestrationV2ThreadShell,
   OrchestrationV2TurnItem,
 } from "@egresscode/contracts";
 import { isOrchestrationV2WorkActive, isProviderNativeSubagentThread } from "@egresscode/contracts";
@@ -436,6 +437,209 @@ export function workflowOpeningParentThreadId(input: {
     : null;
 }
 
+export type SubagentStatusBucket = "working" | "completed" | "failed" | "stopped";
+
+export interface SubagentStatusCounts {
+  readonly total: number;
+  readonly working: number;
+  readonly completed: number;
+  readonly failed: number;
+  readonly stopped: number;
+}
+
+export const EMPTY_SUBAGENT_STATUS_COUNTS: SubagentStatusCounts = {
+  total: 0,
+  working: 0,
+  completed: 0,
+  failed: 0,
+  stopped: 0,
+};
+
+const WORKING_SUBAGENT_STATUSES: ReadonlySet<string> = new Set([
+  "preparing",
+  "starting",
+  "queued",
+  "pending",
+  "running",
+  "in_progress",
+  "waiting",
+  "blocked",
+]);
+
+const STOPPED_SUBAGENT_STATUSES: ReadonlySet<string> = new Set([
+  "cancelled",
+  "interrupted",
+  "rolled_back",
+  "idle",
+]);
+
+export function classifySubagentStatus(
+  status: string | null | undefined,
+): SubagentStatusBucket | null {
+  if (status == null) return null;
+  if (status === "completed") return "completed";
+  if (status === "failed" || status === "error") return "failed";
+  if (WORKING_SUBAGENT_STATUSES.has(status)) return "working";
+  if (STOPPED_SUBAGENT_STATUSES.has(status)) return "stopped";
+  return null;
+}
+
+export function addSubagentStatusCounts(
+  left: SubagentStatusCounts,
+  right: SubagentStatusCounts,
+): SubagentStatusCounts {
+  return {
+    total: left.total + right.total,
+    working: left.working + right.working,
+    completed: left.completed + right.completed,
+    failed: left.failed + right.failed,
+    stopped: left.stopped + right.stopped,
+  };
+}
+
+export function summarizeSubagentStatuses(
+  statuses: ReadonlyArray<string | null | undefined>,
+): SubagentStatusCounts {
+  let working = 0;
+  let completed = 0;
+  let failed = 0;
+  let stopped = 0;
+  for (const status of statuses) {
+    const bucket = classifySubagentStatus(status);
+    if (bucket === "working") working += 1;
+    else if (bucket === "completed") completed += 1;
+    else if (bucket === "failed") failed += 1;
+    else if (bucket === "stopped") stopped += 1;
+  }
+  return {
+    total: statuses.length,
+    working,
+    completed,
+    failed,
+    stopped,
+  };
+}
+
+function normalizeShellStatusToRuntime(status: string | null | undefined): RuntimeSubagentStatus {
+  switch (status) {
+    case "preparing":
+    case "starting":
+    case "queued":
+    case "pending":
+      return "pending";
+    case "running":
+    case "in_progress":
+      return "running";
+    case "waiting":
+    case "blocked":
+      return "waiting";
+    case "idle":
+      return "idle";
+    case "completed":
+      return "completed";
+    case "failed":
+    case "error":
+      return "failed";
+    case "cancelled":
+      return "cancelled";
+    case "interrupted":
+    case "rolled_back":
+      return "interrupted";
+    default:
+      return "idle";
+  }
+}
+
+export function shellTimingForSubagent(
+  shell: Pick<
+    OrchestrationV2ThreadShell,
+    | "status"
+    | "activityRunStatus"
+    | "activityRunStartedAt"
+    | "latestRunStartedAt"
+    | "latestRunCompletedAt"
+  >,
+): {
+  readonly status: RuntimeSubagentStatus;
+  readonly startedAt: string | null;
+  readonly completedAt: string | null;
+} {
+  const status = normalizeShellStatusToRuntime(shell.activityRunStatus ?? shell.status);
+  const startedAt =
+    shell.activityRunStatus != null
+      ? (shell.activityRunStartedAt ?? shell.latestRunStartedAt ?? null)
+      : (shell.latestRunStartedAt ?? shell.activityRunStartedAt ?? null);
+  const completedAt = shell.activityRunStatus != null ? null : (shell.latestRunCompletedAt ?? null);
+  return {
+    status,
+    startedAt: startedAt ? DateTime.formatIso(startedAt) : null,
+    completedAt: completedAt ? DateTime.formatIso(completedAt) : null,
+  };
+}
+
+/**
+ * Surfaces real execution details available on a thread shell without guessing
+ * completion percentages. Returns null when no concrete detail is reported.
+ */
+export function formatShellExecutionDetails(
+  shell: Pick<
+    OrchestrationV2ThreadShell,
+    | "status"
+    | "activityRunStatus"
+    | "lastError"
+    | "pendingRuntimeRequest"
+    | "blockedOnThreadWait"
+    | "pendingBackgroundTasks"
+  >,
+  resolve: MFunctionType = mFallback,
+): string | null {
+  const parts: string[] = [];
+  const effectiveStatus = shell.activityRunStatus ?? shell.status;
+  const errorText = shell.lastError?.trim();
+  if (effectiveStatus === "failed" && errorText) {
+    parts.push(errorText);
+  }
+  if (shell.pendingRuntimeRequest !== null && shell.pendingRuntimeRequest !== undefined) {
+    parts.push(resolve(msg("Waiting for input")));
+  } else if (shell.blockedOnThreadWait === true) {
+    parts.push(resolve(msg("Waiting on subagent")));
+  }
+  const backgroundTaskCount = shell.pendingBackgroundTasks?.length ?? 0;
+  if (backgroundTaskCount > 0) {
+    parts.push(
+      resolve(
+        msg("{count, plural, one {{count} background task} other {{count} background tasks}}", {
+          count: backgroundTaskCount,
+        }),
+      ),
+    );
+  }
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+export function formatSubagentStatusSummary(
+  counts: SubagentStatusCounts,
+  resolve: MFunctionType = mFallback,
+): string | null {
+  if (counts.total === 0) return null;
+  const parts = [
+    ...(counts.working > 0
+      ? [resolve(WORKFLOW_AGENT_COUNTS.working, { count: counts.working })]
+      : []),
+    ...(counts.completed > 0
+      ? [resolve(WORKFLOW_AGENT_COUNTS.done, { count: counts.completed })]
+      : []),
+    ...(counts.failed > 0 ? [resolve(WORKFLOW_AGENT_COUNTS.failed, { count: counts.failed })] : []),
+    ...(counts.stopped > 0
+      ? [resolve(WORKFLOW_AGENT_COUNTS.stopped, { count: counts.stopped })]
+      : []),
+  ];
+  if (parts.length > 0) return parts.join(" · ");
+  return resolve(
+    msg("{count, plural, one {{count} agent} other {{count} agents}}", { count: counts.total }),
+  );
+}
+
 const WORKFLOW_AGENT_COUNTS = {
   working: msg("{count} working"),
   done: msg("{count} done"),
@@ -460,17 +664,18 @@ export function workflowOpeningHeadline(
           ...opening.group.phases.flatMap((phase) => phase.members),
           ...opening.group.unphasedMembers,
         ];
-  const counts = new Map<string, number>();
-  for (const member of members) {
-    const key = isTerminalSubagentStatus(member.status)
-      ? member.status === "completed"
-        ? "done"
-        : member.status === "failed"
-          ? "failed"
-          : "stopped"
-      : "working";
-    counts.set(key, (counts.get(key) ?? 0) + 1);
-  }
+  const counts = summarizeSubagentStatuses(
+    members.map((member) =>
+      isTerminalSubagentStatus(member.status)
+        ? member.status === "completed"
+          ? "completed"
+          : member.status === "failed"
+            ? "failed"
+            : "cancelled"
+        : "running",
+    ),
+  );
+  const summary = formatSubagentStatusSummary(counts, resolve);
   const agents =
     members.length === 0
       ? null
@@ -480,9 +685,7 @@ export function workflowOpeningHeadline(
               count: members.length,
             }),
           ),
-          ...(["working", "done", "failed", "stopped"] as const)
-            .filter((key) => counts.has(key))
-            .map((key) => resolve(WORKFLOW_AGENT_COUNTS[key], { count: counts.get(key)! })),
+          ...(summary === null ? [] : [summary]),
         ].join(" · ");
   return {
     title,

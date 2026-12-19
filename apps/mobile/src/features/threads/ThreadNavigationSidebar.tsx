@@ -1,6 +1,7 @@
 import { useGT, useMessages } from "gt-react-native";
 import { useActiveNewTask } from "../../state/active-new-task";
 import { ThreadUndoNotice } from "../home/ThreadUndoNotice";
+import { ThreadGroupsSection } from "./ThreadGroupsSection";
 import { useAndroidControlSizing } from "../../components/ui/useAndroidControlSizing";
 import { pickableProjectGroups } from "@egresscode/client-runtime/state/project-grouping";
 import {
@@ -26,7 +27,7 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { scopedProjectKey, scopedThreadKey } from "../../lib/scopedEntities";
 import { useProjects } from "../../state/entities";
-import { steadyNavigationThreadShellsAtom } from "../../state/threads";
+import { environmentThreadShells, steadyNavigationThreadShellsAtom } from "../../state/threads";
 import { useThreadSearch } from "../../state/queries";
 import { useThreadListV2ShelfPreferences } from "./use-thread-list-v2-shelf-preferences";
 import { useThreadListNow } from "./use-thread-list-now";
@@ -131,9 +132,20 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   const { fabClearance, fabSize } = useAndroidControlSizing();
   const projects = useProjects();
   const threads = useAtomValue(steadyNavigationThreadShellsAtom);
+  const groupThreads = useAtomValue(environmentThreadShells.quietThreadShellsAtom);
+  const hiddenThreadKeys = useAtomValue(environmentThreadShells.hiddenThreadKeysAtom);
   const selectedThreadKey = useSidebarRowThreadKey(props.selectedThreadKey);
   const { environments: workspaceEnvironments, state: catalogState } = useWorkspaceState();
   const { savedConnectionsById } = useSavedRemoteConnections();
+  const environmentLabelById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const [id, connection] of Object.entries(savedConnectionsById)) {
+      if (connection?.environmentLabel) {
+        map.set(id, connection.environmentLabel);
+      }
+    }
+    return map;
+  }, [savedConnectionsById]);
   const openSwipeableRef = useRef<SwipeableMethods | null>(null);
   const sidebarScrollGesture = useNativeGesture();
   const {
@@ -607,6 +619,17 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     </View>
   );
 
+  const threadGroupsHeader =
+    props.searchQuery.trim().length > 0 ? null : (
+      <ThreadGroupsSection
+        threads={groupThreads}
+        hiddenThreadKeys={hiddenThreadKeys}
+        selectedThreadKey={props.selectedThreadKey}
+        environmentLabelById={environmentLabelById}
+        onSelectThread={handleSelectThread}
+      />
+    );
+
   if (Platform.OS === "ios") {
     return (
       <>
@@ -642,6 +665,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
                 scrollEventThrottle={16}
                 showsVerticalScrollIndicator={false}
                 style={styles.threadList}
+                ListHeaderComponent={threadGroupsHeader}
                 ListEmptyComponent={listEmpty}
               />
             </GestureDetector>
@@ -667,7 +691,10 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
         }}
       >
         {listItems.length === 0 ? (
-          <View className="flex-1 items-center justify-center">{listEmpty}</View>
+          <View className="flex-1">
+            {threadGroupsHeader}
+            <View className="flex-1 items-center justify-center">{listEmpty}</View>
+          </View>
         ) : (
           <SwipeableScrollGateProvider enabled={swipeEnabled}>
             <GestureDetector gesture={sidebarScrollGesture}>
@@ -695,6 +722,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
                 scrollEventThrottle={16}
                 showsVerticalScrollIndicator={false}
                 style={styles.threadList}
+                ListHeaderComponent={threadGroupsHeader}
                 ListEmptyComponent={listEmpty}
               />
             </GestureDetector>

@@ -150,6 +150,7 @@ import {
   readThreadShell,
   useAllEnvironmentProjectSnapshotsReady,
   useDelegatedUnderParent,
+  useHiddenThreadKeys,
   useProjects,
   useServerConfigs,
   useQuietThreadShells,
@@ -276,6 +277,7 @@ import {
   type SidebarSweepAction,
 } from "./sidebar/SidebarThreadRow";
 import { SidebarDraftBlock } from "./sidebar/SidebarDraftBlock";
+import { SidebarThreadGroups } from "./sidebar/SidebarThreadGroups";
 import {
   SidebarProjectFolderHeader,
   sidebarFolderRowId,
@@ -925,6 +927,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     projectScopeItems: lookupProjectScopeItems,
   } = useSidebarLookups();
   const delegatedUnderParent = useDelegatedUnderParent();
+  const hiddenThreadKeys = useHiddenThreadKeys();
   const router = useRouter();
   const { isMobile, setOpenMobile } = useSidebar();
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
@@ -2867,10 +2870,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               );
               if (confirmed._tag === "Failure" || !confirmed.value) return;
             }
-            let didArchive = false;
+            const archiveStatus = { didArchive: false };
             const result = await archiveThread(threadRef, {
               onArchived: () => {
-                didArchive = true;
+                archiveStatus.didArchive = true;
               },
             });
             if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
@@ -2878,7 +2881,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               toastManager.add(
                 stackedThreadToast({
                   type: "error",
-                  title: didArchive
+                  title: archiveStatus.didArchive
                     ? gt("Thread archived, but navigation failed")
                     : gt("Failed to archive thread"),
                   description: thrownErrorMessage(error, m) ?? gt("An error occurred."),
@@ -3332,6 +3335,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                     : gt("No threads found")}
               </p>
             )
+          ) : null}
+          {!isSearchingThreads ? (
+            <SidebarThreadGroups
+              threads={threads}
+              hiddenThreadKeys={hiddenThreadKeys}
+              activeThreadKey={routeThreadKey}
+              environmentLabelById={environmentLabelById}
+              onNavigateToThread={navigateToThread}
+            />
           ) : null}
           {/* A scope can hide every active thread; say so even when its project still has settled ones. */}
           {!isSearchingThreads &&

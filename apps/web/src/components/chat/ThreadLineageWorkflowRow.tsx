@@ -66,6 +66,7 @@ function WorkflowMemberRow({
   providerEntries,
   driver,
   onOpen,
+  nested,
 }: {
   member: RuntimeSubagent;
   providerInstanceId: ProviderInstanceId;
@@ -74,55 +75,94 @@ function WorkflowMemberRow({
   providerEntries: ReadonlyArray<ProviderInstanceEntry>;
   driver: ProviderDriverKind | undefined;
   onOpen: (threadId: string) => void;
+  nested?: { readonly summary: string | null; readonly content: ReactNode } | null | undefined;
 }) {
   const gt = useGT();
+  const [expanded, setExpanded] = useState(false);
   const threadId = member.childThreadId;
   const canOpen = threadId !== null;
+  const hasNested = nested != null;
+  const link = (
+    <Tooltip>
+      <TooltipTrigger
+        delay={200}
+        render={
+          <ThreadDetailsControl
+            part={hasNested ? "primary" : "row"}
+            aria-label={gt("Open {title} chat", { title: member.title })}
+            disabled={!canOpen}
+            onClick={() => canOpen && onOpen(threadId)}
+          />
+        }
+      >
+        <ThreadRelationshipIcon
+          driver={driver}
+          provider={provider}
+          providerEntries={providerEntries}
+          status={member.status}
+        />
+        <span className="min-w-0 flex-1 truncate">{member.title}</span>
+        <span className="sr-only">{member.status}</span>
+        {member.startedAt ? (
+          <span className="shrink-0 text-2xs font-normal tabular-nums text-muted-foreground">
+            <AgentElapsed agent={member} />
+          </span>
+        ) : null}
+      </TooltipTrigger>
+      <ThreadHoverCardPopup side="left">
+        <SubagentTooltipContent
+          title={member.title}
+          model={member.model}
+          providerInstanceId={providerInstanceId}
+          origin="provider_native"
+          modelSelection={workflowMemberModelSelection(member, providerInstanceId)}
+          provider={provider}
+          providers={providers}
+          driver={driver}
+          elapsed={<AgentElapsed agent={member} />}
+          status={member.status}
+          result={member.result ?? member.error}
+          progress={member.progress}
+        />
+      </ThreadHoverCardPopup>
+    </Tooltip>
+  );
   return (
-    <li>
-      <Tooltip>
-        <TooltipTrigger
-          delay={200}
-          render={
-            <ThreadDetailsControl
-              part="row"
-              aria-label={gt("Open {title} chat", { title: member.title })}
-              disabled={!canOpen}
-              onClick={() => canOpen && onOpen(threadId)}
+    <li data-workflow-expanded={hasNested && expanded ? "" : undefined}>
+      {hasNested ? (
+        <div className={cn("relative", THREAD_DETAILS_PANEL_SPLIT_GROUP_CLASS)}>
+          {link}
+          <span aria-hidden="true" className={THREAD_DETAILS_PANEL_SPLIT_SEPARATOR_CLASS} />
+          <ThreadDetailsControl
+            size="sm"
+            variant="ghost"
+            part="secondary"
+            aria-expanded={expanded}
+            aria-label={
+              expanded
+                ? gt("Collapse {title} subagents", { title: member.title })
+                : gt("Expand {title} subagents", { title: member.title })
+            }
+            onClick={() => setExpanded((value) => !value)}
+          >
+            <ChevronDownIcon
+              aria-hidden
+              className={cn(
+                "size-3.5 text-muted-foreground transition-transform",
+                expanded && "rotate-180",
+              )}
             />
-          }
-        >
-          <ThreadRelationshipIcon
-            driver={driver}
-            provider={provider}
-            providerEntries={providerEntries}
-            status={member.status}
-          />
-          <span className="min-w-0 flex-1 truncate">{member.title}</span>
-          <span className="sr-only">{member.status}</span>
-          {member.startedAt ? (
-            <span className="shrink-0 text-2xs font-normal tabular-nums text-muted-foreground">
-              <AgentElapsed agent={member} />
-            </span>
-          ) : null}
-        </TooltipTrigger>
-        <ThreadHoverCardPopup side="left">
-          <SubagentTooltipContent
-            title={member.title}
-            model={member.model}
-            providerInstanceId={providerInstanceId}
-            origin="provider_native"
-            modelSelection={workflowMemberModelSelection(member, providerInstanceId)}
-            provider={provider}
-            providers={providers}
-            driver={driver}
-            elapsed={<AgentElapsed agent={member} />}
-            status={member.status}
-            result={member.result ?? member.error}
-            progress={member.progress}
-          />
-        </ThreadHoverCardPopup>
-      </Tooltip>
+          </ThreadDetailsControl>
+        </div>
+      ) : (
+        link
+      )}
+      {nested?.summary ? (
+        <div className="px-2.5 pb-1 ps-7 text-2xs tabular-nums text-muted-foreground">
+          {nested.summary}
+        </div>
+      ) : null}
+      {hasNested && expanded ? nested.content : null}
     </li>
   );
 }
@@ -139,6 +179,7 @@ export function ThreadLineageWorkflowRow({
   onStop,
   stopping,
   stopDisabled,
+  renderMemberNested,
 }: {
   readonly group: SubagentWorkflowGroup;
   readonly header: ReactNode;
@@ -151,6 +192,11 @@ export function ThreadLineageWorkflowRow({
   readonly onStop?: (() => void) | undefined;
   readonly stopping: boolean;
   readonly stopDisabled: boolean;
+  readonly renderMemberNested?:
+    | ((
+        member: RuntimeSubagent,
+      ) => { readonly summary: string | null; readonly content: ReactNode } | null)
+    | undefined;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -266,6 +312,7 @@ export function ThreadLineageWorkflowRow({
                         providerEntries={providerEntries}
                         driver={driver}
                         onOpen={onOpenThread}
+                        nested={renderMemberNested?.(member)}
                       />
                     ))}
                   </ul>
@@ -283,6 +330,7 @@ export function ThreadLineageWorkflowRow({
               providerEntries={providerEntries}
               driver={driver}
               onOpen={onOpenThread}
+              nested={renderMemberNested?.(member)}
             />
           ))}
           {phases.length === 0 && group.unphasedMembers.length === 0 ? (

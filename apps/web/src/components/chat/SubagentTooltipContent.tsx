@@ -55,6 +55,8 @@ export function SubagentTooltipContent(props: {
   status: OrchestrationV2TurnItemStatus;
   result?: string | null | undefined;
   progress?: string | null | undefined;
+  executionDetail?: string | null | undefined;
+  nestedSummary?: string | null | undefined;
 }) {
   const gt = useGT();
   const messages = useMessages();
@@ -226,6 +228,18 @@ export function SubagentTooltipContent(props: {
           </div>
         );
       })}
+      {props.executionDetail ? (
+        <div className="flex min-w-0 items-center gap-2 text-foreground/75">
+          <TerminalIcon aria-hidden className="size-3 shrink-0 opacity-60" />
+          <MiddleTruncate value={props.executionDetail} className="flex" showTitle={false} />
+        </div>
+      ) : null}
+      {props.nestedSummary ? (
+        <div className="flex min-w-0 items-center gap-2 text-foreground/75">
+          <BotIcon aria-hidden className="size-3 shrink-0 opacity-60" />
+          <span className="min-w-0 truncate">{props.nestedSummary}</span>
+        </div>
+      ) : null}
       {preview ? (
         <div className="flex min-w-0 items-center gap-2">
           <TerminalIcon aria-hidden className="size-3 shrink-0" />

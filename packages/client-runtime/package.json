@@ -663,6 +663,10 @@
       "types": "./src/state/simMemory.ts",
       "default": "./src/state/simMemory.ts"
     },
+    "./state/thread-groups": {
+      "types": "./src/state/threadGroups.ts",
+      "default": "./src/state/threadGroups.ts"
+    },
     "./sim-memory-presentation": {
       "types": "./src/simMemoryPresentation.ts",
       "default": "./src/simMemoryPresentation.ts"

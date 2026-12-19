@@ -3,10 +3,13 @@ import { ThreadId } from "@egresscode/contracts";
 import * as DateTime from "effect/DateTime";
 
 import {
+  deriveNestedSubagentTree,
   deriveThreadRelationshipGraph,
   immediateThreadRelationships,
+  indexNestedSubagentNodes,
   orderWebThreadLineageRows,
   resolveMergeBackTargetThreadId,
+  sumNestedSubagentCounts,
   threadRelationshipRowStatus,
 } from "./threadRelationships.ts";
 
@@ -437,5 +440,190 @@ describe("web thread lineage ordering", () => {
         },
       }),
     ).toEqual([dated, missingTransfer, undated]);
+  });
+});
+
+describe("deriveNestedSubagentTree", () => {
+  const subagentShell = (input: {
+    readonly id: ThreadId;
+    readonly parentThreadId: ThreadId | null;
+    readonly status: string;
+    readonly activityRunStatus?: string | null;
+    readonly createdAt?: string;
+    readonly relationshipToParent?: "subagent" | "fork" | null;
+  }) => ({
+    id: input.id,
+    title: input.id,
+    status: input.status,
+    activityRunStatus: input.activityRunStatus ?? null,
+    archivedAt: null,
+    forkedFrom: null,
+    createdAt: input.createdAt ? DateTime.makeUnsafe(input.createdAt) : null,
+    lineage: {
+      rootThreadId: input.parentThreadId ?? input.id,
+      parentThreadId: input.parentThreadId,
+      relationshipToParent:
+        input.relationshipToParent ?? (input.parentThreadId ? "subagent" : null),
+    },
+  });
+
+  it("builds a directed multi-level tree with accurate descendant and subtree counts", () => {
+    const root = ThreadId.make("root");
+    const childA = ThreadId.make("child-a");
+    const childB = ThreadId.make("child-b");
+    const grandA1 = ThreadId.make("grand-a1");
+    const grandA2 = ThreadId.make("grand-a2");
+    const greatA1 = ThreadId.make("great-a1");
+    const forkChild = ThreadId.make("fork-child");
+
+    const graph = deriveThreadRelationshipGraph({
+      threads: [
+        subagentShell({ id: root, parentThreadId: null, status: "running" }),
+        subagentShell({
+          id: childA,
+          parentThreadId: root,
+          status: "completed",
+          createdAt: "2026-06-02T00:00:00.000Z",
+        }),
+        subagentShell({
+          id: childB,
+          parentThreadId: root,
+          status: "cancelled",
+          createdAt: "2026-06-01T00:00:00.000Z",
+        }),
+        subagentShell({
+          id: grandA1,
+          parentThreadId: childA,
+          status: "running",
+          createdAt: "2026-06-03T00:00:00.000Z",
+        }),
+        subagentShell({
+          id: grandA2,
+          parentThreadId: childA,
+          status: "failed",
+          createdAt: "2026-06-02T00:00:00.000Z",
+        }),
+        subagentShell({
+          id: greatA1,
+          parentThreadId: grandA1,
+          status: "completed",
+          createdAt: "2026-06-04T00:00:00.000Z",
+        }),
+        subagentShell({
+          id: forkChild,
+          parentThreadId: root,
+          status: "running",
+          relationshipToParent: "fork",
+        }),
+      ] as never,
+      projection: null,
+    });
+
+    const tree = deriveNestedSubagentTree({ graph, rootThreadId: root });
+    expect(tree.map((node) => node.threadId)).toEqual([childA, childB]);
+    expect(tree[0]!.depth).toBe(1);
+    expect(tree[0]!.children.map((node) => node.threadId)).toEqual([grandA1, grandA2]);
+    expect(tree[0]!.descendantCounts).toEqual({
+      total: 3,
+      working: 1,
+      completed: 1,
+      failed: 1,
+      stopped: 0,
+    });
+    expect(tree[0]!.subtreeCounts).toEqual({
+      total: 4,
+      working: 1,
+      completed: 2,
+      failed: 1,
+      stopped: 0,
+    });
+    expect(sumNestedSubagentCounts(tree)).toEqual({
+      total: 5,
+      working: 1,
+      completed: 2,
+      failed: 1,
+      stopped: 1,
+    });
+    expect(indexNestedSubagentNodes(tree).get(greatA1)?.depth).toBe(3);
+  });
+
+  it("deduplicates diamonds at shortest depth and guards against cycles and self-loops", () => {
+    const root = ThreadId.make("root");
+    const a = ThreadId.make("a");
+    const b = ThreadId.make("b");
+    const graph = deriveThreadRelationshipGraph({
+      threads: [
+        subagentShell({ id: root, parentThreadId: b, status: "running" }),
+        subagentShell({ id: a, parentThreadId: root, status: "running" }),
+        subagentShell({ id: b, parentThreadId: a, status: "running" }),
+      ] as never,
+      projection: {
+        thread: { id: root },
+        subagents: [
+          { childThreadId: a, status: "running" },
+          { childThreadId: b, status: "running" },
+          { childThreadId: root, status: "running" },
+        ],
+        contextTransfers: [],
+      } as never,
+    });
+
+    const tree = deriveNestedSubagentTree({ graph, rootThreadId: root });
+    expect(tree.map((node) => node.threadId)).toEqual([a, b]);
+    expect(tree[0]!.children).toEqual([]);
+    expect(tree[1]!.children).toEqual([]);
+  });
+
+  it("skips hidden nodes and their exclusive subtrees while keeping visible direct paths", () => {
+    const root = ThreadId.make("root");
+    const hidden = ThreadId.make("hidden");
+    const hiddenOnly = ThreadId.make("hidden-only");
+    const alsoDirect = ThreadId.make("also-direct");
+    const graph = deriveThreadRelationshipGraph({
+      threads: [
+        subagentShell({ id: root, parentThreadId: null, status: "running" }),
+        subagentShell({ id: hidden, parentThreadId: root, status: "running" }),
+        subagentShell({ id: hiddenOnly, parentThreadId: hidden, status: "running" }),
+        subagentShell({ id: alsoDirect, parentThreadId: hidden, status: "completed" }),
+      ] as never,
+      projection: {
+        thread: { id: root },
+        subagents: [{ childThreadId: alsoDirect, status: "completed" }],
+        contextTransfers: [],
+      } as never,
+    });
+
+    const tree = deriveNestedSubagentTree({
+      graph,
+      rootThreadId: root,
+      includeThread: (threadId) => threadId !== hidden,
+    });
+    expect(tree.map((node) => node.threadId)).toEqual([alsoDirect]);
+    expect(tree[0]!.depth).toBe(1);
+  });
+
+  it("enforces maxDepth and honors getStatus overrides", () => {
+    const root = ThreadId.make("root");
+    const d1 = ThreadId.make("d1");
+    const d2 = ThreadId.make("d2");
+    const d3 = ThreadId.make("d3");
+    const graph = deriveThreadRelationshipGraph({
+      threads: [
+        subagentShell({ id: d1, parentThreadId: root, status: "completed" }),
+        subagentShell({ id: d2, parentThreadId: d1, status: "running" }),
+        subagentShell({ id: d3, parentThreadId: d2, status: "running" }),
+      ] as never,
+      projection: null,
+    });
+
+    const tree = deriveNestedSubagentTree({
+      graph,
+      rootThreadId: root,
+      maxDepth: 2,
+      getStatus: (threadId, edge) => (threadId === d2 ? "failed" : edge.status),
+    });
+    expect(tree[0]!.children.map((node) => [node.threadId, node.status])).toEqual([[d2, "failed"]]);
+    expect(tree[0]!.children[0]!.children).toEqual([]);
+    expect(tree[0]!.descendantCounts.failed).toBe(1);
   });
 });

@@ -210,6 +210,12 @@ rules to connected environments that support shared settings. Offline environmen
 and older servers keep their previous values. Changing a rule does not reopen
 already settled threads.
 
+## Working with groups
+
+On web, desktop, and mobile, open the collapsible **Groups** section in the thread sidebar to organize threads into named groups across projects and environments. You can create, rename, pin or unpin, and remove groups, and add or remove threads without changing normal thread ordering or existing thread pins.
+
+Groups are stored on the current device using a versioned local format and keep pinned groups ahead of unpinned ones. If a grouped thread is disconnected, archived, deleted, or not loaded, its membership stays saved as unavailable until you remove it. Hidden threads remain hidden from the group list while keeping their saved membership.
+
 ## Link a pull request
 
 The server finds the PR for each unsettled thread's saved branch, even when your
