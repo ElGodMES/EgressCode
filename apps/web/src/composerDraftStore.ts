@@ -93,6 +93,12 @@ import {
   removeInlineContextReference,
 } from "./lib/composerContextReferences";
 import {
+  clearPendingKeySaveStateWhere,
+  clearPendingKeysWhere,
+  hasPendingKeys,
+  movePendingKeys,
+} from "./components/chat/pendingKeys";
+import {
   fileContextReference,
   previewAnnotationContextId,
   previewAnnotationContextReference,
@@ -517,7 +523,11 @@ export interface ComposerThreadDraftState {
 
 export function composerDraftHasUserContent(
   draft: ComposerThreadDraftState | null | undefined,
+  owner?: string,
 ): boolean {
+  if (owner !== undefined && hasPendingKeys(owner)) {
+    return true;
+  }
   if (!draft) {
     return false;
   }
@@ -811,8 +821,8 @@ interface ComposerDraftStoreState {
   clearComposerContent: (threadRef: ComposerThreadTarget) => void;
   /** Clears text and attachments, preserving terminal/element contexts, preview annotations, and review comments. */
   clearComposerPromptAndImages: (threadRef: ComposerThreadTarget) => void;
-  /** Moves all user content into a destination that has none; otherwise leaves both drafts alone. */
-  moveComposerContent: (from: ComposerThreadTarget, to: ComposerThreadTarget) => void;
+  /** Moves all user content into a destination that has none; otherwise leaves both drafts alone. Returns true when moved. */
+  moveComposerContent: (from: ComposerThreadTarget, to: ComposerThreadTarget) => boolean;
 }
 
 export interface EffectiveComposerModelState {
@@ -2104,10 +2114,14 @@ function removeDraftThreadReferences(
   const { [threadKey]: _removedDraftThread, ...restDraftThreadsByThreadKey } =
     state.draftThreadsByThreadKey;
   const { [threadKey]: removedComposerDraft, ...restDraftsByThreadKey } = state.draftsByThreadKey;
-  if (composerDestination && removedComposerDraft) {
-    restDraftsByThreadKey[composerTargetKey(composerDestination)] = removedComposerDraft;
+  if (composerDestination) {
+    if (removedComposerDraft) {
+      restDraftsByThreadKey[composerTargetKey(composerDestination)] = removedComposerDraft;
+    }
+    movePendingKeys(threadKey, composerTargetKey(composerDestination));
   } else {
     revokeDraftThreadPreviewUrls(removedComposerDraft);
+    clearPendingKeysWhere((draft, owner) => draft === threadKey || owner === threadKey);
   }
   return {
     draftsByThreadKey: restDraftsByThreadKey,
@@ -3205,6 +3219,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
           if (normalizedLogicalProjectKey.length === 0 || draftId.length === 0) {
             return;
           }
+          let environmentChanged = false;
           set((state) => {
             const existingThread = state.draftThreadsByThreadKey[draftId];
             const previousThreadKeyForLogicalProject =
@@ -3245,23 +3260,22 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             };
             const existingDraft = state.draftsByThreadKey[draftId];
             let nextDraftsByThreadKey = state.draftsByThreadKey;
-            if (
-              existingThread &&
-              existingThread.environmentId !== projectRef.environmentId &&
-              existingDraft !== undefined
-            ) {
-              const nextDraft = retargetComposerDraftForEnvironment(
-                existingDraft,
-                existingThread.environmentId,
-                projectRef.environmentId,
-                options?.billingSourcesForEnvironment,
-              );
-              if (nextDraft !== existingDraft) {
-                nextDraftsByThreadKey = { ...state.draftsByThreadKey };
-                if (shouldRemoveDraft(nextDraft)) {
-                  delete nextDraftsByThreadKey[draftId];
-                } else {
-                  nextDraftsByThreadKey[draftId] = nextDraft;
+            if (existingThread && existingThread.environmentId !== projectRef.environmentId) {
+              environmentChanged = true;
+              if (existingDraft !== undefined) {
+                const nextDraft = retargetComposerDraftForEnvironment(
+                  existingDraft,
+                  existingThread.environmentId,
+                  projectRef.environmentId,
+                  options?.billingSourcesForEnvironment,
+                );
+                if (nextDraft !== existingDraft) {
+                  nextDraftsByThreadKey = { ...state.draftsByThreadKey };
+                  if (shouldRemoveDraft(nextDraft)) {
+                    delete nextDraftsByThreadKey[draftId];
+                  } else {
+                    nextDraftsByThreadKey[draftId] = nextDraft;
+                  }
                 }
               }
             }
@@ -3280,6 +3294,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               !isDraftThreadPromoting(previousDraftThread) &&
               !composerDraftHasUserContent(
                 state.draftsByThreadKey[previousThreadKeyForLogicalProject],
+                previousThreadKeyForLogicalProject,
               ) &&
               !draftThreadHasOpenPreview(previousDraftThread)
             ) {
@@ -3296,6 +3311,9 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                 nextLogicalProjectDraftThreadKeyByLogicalProjectKey,
             };
           });
+          if (environmentChanged) {
+            clearPendingKeySaveStateWhere((draft, owner) => draft === draftId || owner === draftId);
+          }
         },
         setProjectDraftThreadId: (projectRef, draftId, options) => {
           get().setLogicalProjectDraftThreadId(
@@ -3429,6 +3447,11 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             }
             if (isUnchanged && nextDraftsByThreadKey === state.draftsByThreadKey) {
               return state;
+            }
+            if (existing.environmentId !== nextProjectRef.environmentId) {
+              clearPendingKeySaveStateWhere(
+                (draft, owner) => draft === threadKey || owner === threadKey,
+              );
             }
             return {
               ...(nextDraftsByThreadKey !== state.draftsByThreadKey
@@ -4765,6 +4788,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
           if (threadKey.length === 0) {
             return;
           }
+          clearPendingKeysWhere((draft, owner) => draft === threadKey || owner === threadKey);
           set((state) => {
             const current = state.draftsByThreadKey[threadKey];
             if (!current) {
@@ -4823,12 +4847,23 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
           const fromKey = resolveComposerDraftKey(get(), from) ?? "";
           const toKey = resolveComposerDraftKey(get(), to) ?? "";
           if (fromKey.length === 0 || toKey.length === 0 || fromKey === toKey) {
-            return;
+            return false;
           }
+          let moved = false;
+          let shouldMovePendingKeys = false;
           set((state) => {
             const source = state.draftsByThreadKey[fromKey];
             const destination = state.draftsByThreadKey[toKey] ?? createEmptyThreadDraft();
-            if (!source || composerDraftHasUserContent(destination)) {
+            const sourceHasPendingKeys = hasPendingKeys(fromKey);
+            if (
+              (!source && !sourceHasPendingKeys) ||
+              composerDraftHasUserContent(destination, toKey)
+            ) {
+              return state;
+            }
+            moved = true;
+            shouldMovePendingKeys = sourceHasPendingKeys;
+            if (!source) {
               return state;
             }
             const destinationEnvironmentId =
@@ -4859,6 +4894,10 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             }
             return { draftsByThreadKey: nextDraftsByThreadKey };
           });
+          if (shouldMovePendingKeys) {
+            movePendingKeys(fromKey, toKey);
+          }
+          return moved;
         },
       };
     },

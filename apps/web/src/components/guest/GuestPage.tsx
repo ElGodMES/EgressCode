@@ -36,6 +36,8 @@ import {
 } from "react";
 import { msg, T, useGT, useMessages } from "gt-react";
 
+import { APP_DISPLAY_NAME } from "~/branding";
+import { useBroadcastModeEnabled } from "~/hooks/useBroadcastMode";
 import { m } from "~/i18n/messages";
 
 import { useIncrementalTimelineEntries } from "~/hooks/useIncrementalTimelineEntries";
@@ -299,10 +301,11 @@ function GuestSession({ shareId }: { readonly shareId: string }) {
           onLoadEarlier: () => void loadEarlier(),
         };
 
+  const broadcasting = useBroadcastModeEnabled();
   // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- sets document.title to the shared thread's title
   useEffect(() => {
-    if (stream.view) document.title = stream.view.title;
-  }, [stream.view]);
+    if (stream.view) document.title = broadcasting ? APP_DISPLAY_NAME : stream.view.title;
+  }, [broadcasting, stream.view]);
 
   // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- opens the guest EventSource stream and closes it on cleanup
   useEffect(() => {

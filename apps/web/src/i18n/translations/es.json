@@ -10293,5 +10293,20 @@
   "7483cb33147a3f75": "Añadir hilo actual",
   "0bdde3dd11ca7175": "Añadir hilo a {name}",
   "524498c9b179e473": "Añadir hilo...",
-  "44c6308dce1ca053": "Añadir hilo seleccionado a {name}"
+  "44c6308dce1ca053": "Añadir hilo seleccionado a {name}",
+  "5f02d1aedc3b9f98": "Aún se están protegiendo las claves pegadas.",
+  "e4ba7058e7ce53ae": "Vuelve a enviar cuando se hayan guardado.",
+  "909b483c23340dea": "Revisa las claves pegadas antes de enviar.",
+  "7726a3125ad47d6d": "Usa «Proteger todo», pega como texto o elimina primero cada chip pendiente.",
+  "7871199e108cb0eb": "Protegiendo...",
+  "7ddc2391de696c12": "Proteger todo",
+  "d117f840c000c800": "Nombre de la clave",
+  "6435447ce7656f13": "Mostrar {label}",
+  "fe7cbb7c366db384": "La clave completa aparecerá en tu borrador y en el historial de chat si la envías.",
+  "0754bbb9be3c7dbc": "Pegar tal cual",
+  "9b20df3e21a3d401": "Renombrar",
+  "8cbef9d49220e19b": "Nombre de clave duplicado",
+  "8322e484448eb9c1": "Reemplazar existente",
+  "12130d8eceec6b3f": "Tu edición sin guardar no se pudo mover al editor. Ambos borradores se conservaron.",
+  "d20a5b0240df5ebf": "Tu edición sin guardar en “{title}” no se pudo mover al editor. Ambos borradores se conservaron."
 }

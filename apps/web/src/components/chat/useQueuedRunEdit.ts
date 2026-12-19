@@ -33,6 +33,7 @@ import { Atom } from "effect/reactivity";
 import type { RefObject } from "react";
 import { useAssetUrls } from "../../assets/assetUrls";
 import {
+  composerTargetKey,
   queuedRunEditDraftId,
   useComposerDraftStore,
   type ComposerFileAttachment,
@@ -68,6 +69,7 @@ import { stackedThreadToast, toastManager } from "../ui/toast";
 import type { ChatComposerHandle } from "./ChatComposer";
 import { fileAttachmentCapabilityBlockReason } from "./composerAttachmentFiles";
 import { composerDraftContentChanged } from "./composerSend.logic";
+import { hasPendingKeys } from "./pendingKeys";
 import {
   discardQueuedEditDraft,
   prepareQueuedEditAttachments,
@@ -326,10 +328,23 @@ export function useQueuedRunEdit(input: {
                 title === undefined
                   ? recovery === "kept"
                     ? m(msg("Your unsaved edit was kept in the composer."))
-                    : m(msg("Your unsaved edit was discarded."))
+                    : recovery === "blocked"
+                      ? m(
+                          msg(
+                            "Your unsaved edit could not be moved into the composer. Both drafts were preserved.",
+                          ),
+                        )
+                      : m(msg("Your unsaved edit was discarded."))
                   : recovery === "kept"
                     ? m(msg("Your unsaved edit in “{title}” was kept in the composer.", { title }))
-                    : m(msg("Your unsaved edit in “{title}” was discarded.", { title })),
+                    : recovery === "blocked"
+                      ? m(
+                          msg(
+                            "Your unsaved edit in “{title}” could not be moved into the composer. Both drafts were preserved.",
+                            { title },
+                          ),
+                        )
+                      : m(msg("Your unsaved edit in “{title}” was discarded.", { title })),
             }),
           );
         },
@@ -416,6 +431,7 @@ export function useQueuedRunEdit(input: {
     const draftBeforeSave = useComposerDraftStore.getState().getComposerDraft(draftTarget);
     const draftChanged = () =>
       appAtomRegistry.get(queuedRunEdits.atom)[editKey] !== editing ||
+      hasPendingKeys(composerTargetKey(draftTarget)) ||
       composerDraftContentChanged(
         draftBeforeSave,
         useComposerDraftStore.getState().getComposerDraft(draftTarget),

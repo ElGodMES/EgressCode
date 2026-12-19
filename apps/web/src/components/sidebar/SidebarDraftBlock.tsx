@@ -24,11 +24,13 @@ import {
   type ComposerThreadDraftState,
   type DraftSessionState,
 } from "../../composerDraftStore";
+import { usePendingKeyOwners } from "../chat/pendingKeys";
 import { draftPenClassName, draftSurfaceClassName } from "./SidebarThreadRow";
 
 const SidebarDraftRow = memo(function SidebarDraftRow(props: {
   draftId: DraftId;
-  composer: ComposerThreadDraftState;
+  composer: ComposerThreadDraftState | undefined;
+  hasPendingKeys: boolean;
   project: ProjectFaviconProject | null;
   projectDisplayName: string | null;
   isActive: boolean;
@@ -40,28 +42,32 @@ const SidebarDraftRow = memo(function SidebarDraftRow(props: {
     source: ContextMenuSource,
   ) => void;
 }) {
-  const { composer, draftId, onContextMenu, onDiscard, onNavigate } = props;
+  const { composer, draftId, hasPendingKeys, onContextMenu, onDiscard, onNavigate } = props;
   const gt = useGT();
-  const promptPreview =
-    assistantCitationsToPlainText(
-      replaceComposerContextReferences(composer.prompt, (occurrence) => occurrence.label),
-    )
-      .trim()
-      .split("\n", 1)[0] ?? "";
+  const promptPreview = composer
+    ? (assistantCitationsToPlainText(
+        replaceComposerContextReferences(composer.prompt, (occurrence) => occurrence.label),
+      )
+        .trim()
+        .split("\n", 1)[0] ?? "")
+    : "";
   // images mirrors persistedAttachments once rehydration finishes; before
   // that only the persisted list is populated, hence max not sum.
-  const attachmentCount =
-    Math.max(composer.images.length, composer.persistedAttachments.length) +
-    composer.files.length +
-    composer.terminalContexts.length +
-    composer.previewAnnotations.length +
-    composer.reviewComments.length;
+  const attachmentCount = composer
+    ? Math.max(composer.images.length, composer.persistedAttachments.length) +
+      composer.files.length +
+      composer.terminalContexts.length +
+      composer.previewAnnotations.length +
+      composer.reviewComments.length
+    : 0;
   const preview =
     promptPreview.length > 0
       ? promptPreview
-      : gt("{count, plural, one {{count} attachment} other {{count} attachments}}", {
-          count: attachmentCount,
-        });
+      : attachmentCount === 0 && hasPendingKeys
+        ? gt("Review pasted keys before sending.")
+        : gt("{count, plural, one {{count} attachment} other {{count} attachments}}", {
+            count: attachmentCount,
+          });
   const accessibility = resolveSidebarRowAccessibility({
     title: preview,
     statusLabel: gt("Unsent draft"),
@@ -148,7 +154,8 @@ const SidebarDraftRow = memo(function SidebarDraftRow(props: {
 interface SidebarDraftRowData {
   draftId: DraftId;
   session: DraftSessionState;
-  composer: ComposerThreadDraftState;
+  composer: ComposerThreadDraftState | undefined;
+  hasPendingKeys: boolean;
 }
 
 export const SidebarDraftBlock = memo(function SidebarDraftBlock(props: {
@@ -164,6 +171,7 @@ export const SidebarDraftBlock = memo(function SidebarDraftBlock(props: {
   ) => void;
 }) {
   const draftThreadsByThreadKey = useComposerDraftStore((store) => store.draftThreadsByThreadKey);
+  const pendingKeyOwners = usePendingKeyOwners();
   const draftsByThreadKey = useComposerDraftStore(
     useShallow((store) =>
       Object.fromEntries(
@@ -183,9 +191,12 @@ export const SidebarDraftBlock = memo(function SidebarDraftBlock(props: {
       const draftId = DraftId.make(props.routeDraftId);
       const session = draftThreadsByThreadKey[draftId];
       const composer = draftsByThreadKey[draftId];
+      const hasPending = pendingKeyOwners.has(draftId);
       row =
-        session && session.promotedTo == null && composer && composerDraftHasUserContent(composer)
-          ? { draftId, session, composer }
+        session &&
+        session.promotedTo == null &&
+        (hasPending || (composer !== undefined && composerDraftHasUserContent(composer)))
+          ? { draftId, session, composer, hasPendingKeys: hasPending }
           : null;
     }
     setFrozenActive({ routeDraftId: props.routeDraftId, row });
@@ -209,10 +220,16 @@ export const SidebarDraftBlock = memo(function SidebarDraftBlock(props: {
         continue;
       }
       const composer = draftsByThreadKey[draftKey];
-      if (!composer || !composerDraftHasUserContent(composer)) {
+      const hasPending = pendingKeyOwners.has(draftKey);
+      if (!hasPending && (!composer || !composerDraftHasUserContent(composer))) {
         continue;
       }
-      rows.push({ draftId: DraftId.make(draftKey), session, composer });
+      rows.push({
+        draftId: DraftId.make(draftKey),
+        session,
+        composer,
+        hasPendingKeys: hasPending,
+      });
     }
     rows.sort((left, right) => right.session.createdAt.localeCompare(left.session.createdAt));
     return rows;
@@ -222,13 +239,14 @@ export const SidebarDraftBlock = memo(function SidebarDraftBlock(props: {
   }
   return (
     <>
-      {drafts.map(({ composer, draftId, session }) => {
+      {drafts.map(({ composer, draftId, hasPendingKeys, session }) => {
         const projectKey = `${session.environmentId}:${session.projectId}`;
         return (
           <SidebarDraftRow
             key={draftId}
             draftId={draftId}
             composer={composer}
+            hasPendingKeys={hasPendingKeys}
             project={props.projectByKey.get(projectKey) ?? null}
             projectDisplayName={props.projectDisplayNameByKey.get(projectKey) ?? null}
             isActive={draftId === props.routeDraftId}

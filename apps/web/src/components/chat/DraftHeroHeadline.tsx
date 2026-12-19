@@ -182,7 +182,7 @@ export function DraftHeroHeadline({
     }
     pendingScratchRef.current = null;
     const projectRef = scopeProjectRef(project.environmentId, project.id);
-    if (!composerDraftHasUserContent(getComposerDraft(draftId))) {
+    if (!composerDraftHasUserContent(getComposerDraft(draftId), draftId)) {
       void openProjectDraft(projectRef);
       return;
     }

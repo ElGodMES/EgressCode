@@ -442,6 +442,12 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["beta boring sidebar folder rows multiline branch pull request details"],
   },
   {
+    id: "broadcast-mode",
+    title: "Broadcast mode",
+    to: "/settings/general",
+    searchTerms: ["streaming screen sharing privacy secrets"],
+  },
+  {
     id: "tool-call-visibility",
     title: "Tool calls in chat",
     to: "/settings/general",

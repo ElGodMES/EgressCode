@@ -10,6 +10,7 @@ import { HttpClient } from "effect/http";
 
 import { definition } from "../shared/definition.ts";
 
+import * as GitHubAgentEnvironment from "./gitHubAgentEnvironment.ts";
 import * as GitHubAppAccess from "./GitHubAppAccess.ts";
 import * as GitHubAppSignIn from "./GitHubAppSignIn.ts";
 import * as GitHubMediaFetch from "./gitHubMediaFetch.ts";
@@ -74,6 +75,7 @@ export const makeIsRepositoryStarred = Effect.gen(function* () {
       if (path === undefined) return false;
       const response = yield* api.rest({
         host,
+        repository,
         operation: "isRepositoryStarred",
         path,
         allowReserve: false,
@@ -91,7 +93,13 @@ export const makeStarRepository = Effect.gen(function* () {
     function* (host: string, repository: string) {
       const path = starredPath(repository);
       if (path === undefined) return false;
-      const response = yield* api.rest({ host, operation: "starRepository", method: "PUT", path });
+      const response = yield* api.rest({
+        host,
+        repository,
+        operation: "starRepository",
+        method: "PUT",
+        path,
+      });
       return response.status === 204;
     },
     Effect.orElseSucceed(() => false),
@@ -112,6 +120,7 @@ const makeInstance = Effect.gen(function* () {
       signIn: makeSignIn,
       isRepositoryStarred: makeIsRepositoryStarred,
       starRepository: makeStarRepository,
+      agentEnvironment: GitHubAgentEnvironment.make,
     }),
     services,
   );

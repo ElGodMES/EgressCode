@@ -10293,5 +10293,20 @@
   "7483cb33147a3f75": "Ajouter le fil actuel",
   "0bdde3dd11ca7175": "Ajouter un fil à {name}",
   "524498c9b179e473": "Ajouter un fil...",
-  "44c6308dce1ca053": "Ajouter le fil sélectionné à {name}"
+  "44c6308dce1ca053": "Ajouter le fil sélectionné à {name}",
+  "5f02d1aedc3b9f98": "Les clés collées sont encore en cours de sécurisation.",
+  "e4ba7058e7ce53ae": "Envoyez à nouveau une fois qu'elles sont enregistrées.",
+  "909b483c23340dea": "Vérifiez les clés collées avant d'envoyer.",
+  "7726a3125ad47d6d": "Utilisez « Tout sécuriser », collez en tant que texte ou supprimez d'abord chaque puce en attente.",
+  "7871199e108cb0eb": "Sécurisation...",
+  "7ddc2391de696c12": "Tout sécuriser",
+  "d117f840c000c800": "Nom de la clé",
+  "6435447ce7656f13": "Afficher {label}",
+  "fe7cbb7c366db384": "La clé complète apparaîtra dans votre brouillon et l'historique du chat si vous l'envoyez.",
+  "0754bbb9be3c7dbc": "Coller tel quel",
+  "9b20df3e21a3d401": "Renommer",
+  "8cbef9d49220e19b": "Nom de clé en double",
+  "8322e484448eb9c1": "Remplacer l'existant",
+  "12130d8eceec6b3f": "Votre modification non enregistrée n'a pas pu être déplacée dans l'éditeur. Les deux brouillons ont été conservés.",
+  "d20a5b0240df5ebf": "Votre modification non enregistrée dans « {title} » n'a pas pu être déplacée dans l'éditeur. Les deux brouillons ont été conservés."
 }

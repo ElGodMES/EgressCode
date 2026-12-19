@@ -24,6 +24,7 @@ export function LabsSettingsPanel() {
     <SettingsPageContainer>
       <SettingsSection id="beta" title="Beta">
         <BoringSidebarRow />
+        <BroadcastModeRow />
         <ServerSettingsSectionBoundary>
           <PromptSuggestionsRow />
         </ServerSettingsSectionBoundary>
@@ -71,6 +72,23 @@ function BoringSidebarMultilineRow() {
             updateClientSettings({ boringSidebarMultilineRows: Boolean(checked) })
           }
           aria-label="Two-line folder rows"
+        />
+      }
+    />
+  );
+}
+
+function BroadcastModeRow() {
+  const settings = useClientSettings();
+  return (
+    <SettingsRow
+      {...searchableSetting("broadcast-mode")}
+      description="Hide detected emails, IP addresses and API keys on screen. Some details may still be visible. Sent and copied text stays unchanged."
+      control={
+        <Switch
+          checked={settings.broadcastMode}
+          onCheckedChange={(checked) => updateClientSettings({ broadcastMode: Boolean(checked) })}
+          aria-label="Broadcast mode"
         />
       }
     />

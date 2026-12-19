@@ -10293,5 +10293,20 @@
   "7483cb33147a3f75": "Aktuellen Thread hinzufügen",
   "0bdde3dd11ca7175": "Thread zu {name} hinzufügen",
   "524498c9b179e473": "Thread hinzufügen...",
-  "44c6308dce1ca053": "Ausgewählten Thread zu {name} hinzufügen"
+  "44c6308dce1ca053": "Ausgewählten Thread zu {name} hinzufügen",
+  "5f02d1aedc3b9f98": "Eingefügte Schlüssel werden noch gesichert.",
+  "e4ba7058e7ce53ae": "Senden Sie die Nachricht erneut, sobald sie gespeichert sind.",
+  "909b483c23340dea": "Prüfen Sie eingefügte Schlüssel vor dem Senden.",
+  "7726a3125ad47d6d": "Verwenden Sie „Alle sichern“, fügen Sie als Text ein oder entfernen Sie zuerst jeden ausstehenden Chip.",
+  "7871199e108cb0eb": "Wird gesichert...",
+  "7ddc2391de696c12": "Alle sichern",
+  "d117f840c000c800": "Schlüsselname",
+  "6435447ce7656f13": "{label} anzeigen",
+  "fe7cbb7c366db384": "Der vollständige Schlüssel erscheint in Ihrem Entwurf und Chatverlauf, wenn Sie ihn senden.",
+  "0754bbb9be3c7dbc": "Unverändert einfügen",
+  "9b20df3e21a3d401": "Umbenennen",
+  "8cbef9d49220e19b": "Doppelter Schlüsselname",
+  "8322e484448eb9c1": "Vorhandenen ersetzen",
+  "12130d8eceec6b3f": "Deine nicht gespeicherte Bearbeitung konnte nicht in den Composer verschoben werden. Beide Entwürfe wurden beibehalten.",
+  "d20a5b0240df5ebf": "Deine nicht gespeicherte Bearbeitung in „{title}“ konnte nicht in den Composer verschoben werden. Beide Entwürfe wurden beibehalten."
 }

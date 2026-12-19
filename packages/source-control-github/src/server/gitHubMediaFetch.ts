@@ -71,10 +71,11 @@ export const make = Effect.gen(function* () {
   const signedUrls = new Map<string, { readonly at: number; readonly url: string }>();
 
   // Both media hosts are served by github.com's account, which is the host `gh` stores it under.
-  // Read on every fetch, so media loads as soon as the user signs in.
-  const credential = Effect.suspend(() => credentials.get("github.com")).pipe(
-    Effect.orElseSucceed(() => null),
-  );
+  // Read on every fetch, so media loads as soon as the user signs in or switches repository rules.
+  const credentialFor = (repository: string | undefined) =>
+    Effect.suspend(() => credentials.get("github.com", repository)).pipe(
+      Effect.orElseSucceed(() => null),
+    );
 
   const fetchFollowingRedirects = Effect.fnUntraced(function* (
     url: string,
@@ -118,6 +119,7 @@ export const make = Effect.gen(function* () {
     const rendered = yield* rest
       .rest({
         host: "github.com",
+        repository,
         operation: "renderMarkdown",
         method: "POST",
         path: "markdown",
@@ -143,8 +145,9 @@ export const make = Effect.gen(function* () {
   });
 
   return Effect.fn("GitHubMediaFetch.fetchMedia")(function* (request: SourceControlMediaRequest) {
-    const signedIn = yield* credential;
-    const repository = signedIn === null ? undefined : uploadRepository(request);
+    const repository = uploadRepository(request);
+    const credentialRepository = repository ?? request.repository;
+    const signedIn = yield* credentialFor(credentialRepository);
     const cacheKey =
       signedIn === null || repository === undefined
         ? null
@@ -189,7 +192,7 @@ export const make = Effect.gen(function* () {
       MEDIA_CONTENT_TYPE_PATTERN.test(contentTypeOf(media))
     ) {
       // The render can run under another account if the user switched mid-request.
-      const current = yield* credential;
+      const current = yield* credentialFor(credentialRepository);
       if (current?.fingerprint === signedIn.fingerprint) {
         if (signedUrls.size >= SIGNED_URL_CACHE_MAX_ENTRIES) {
           const oldest = signedUrls.keys().next().value;

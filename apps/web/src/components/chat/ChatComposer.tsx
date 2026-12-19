@@ -49,7 +49,17 @@ import {
   PRIMARY_LOCAL_ENVIRONMENT_ID,
 } from "@egresscode/contracts";
 import type { EnvironmentConnectionPresentation } from "@egresscode/client-runtime/connection";
-import { settlePromise, squashAtomCommandFailure } from "@egresscode/client-runtime/state/runtime";
+import {
+  isAtomCommandInterrupted,
+  settlePromise,
+  squashAtomCommandFailure,
+} from "@egresscode/client-runtime/state/runtime";
+import {
+  detectPastedSecrets,
+  pastedSecretReference,
+  pastedSecretReferenceFiles,
+  secretRequestFailureMessage,
+} from "@egresscode/client-runtime/secret-request";
 import * as Schema from "effect/Schema";
 import { formatComposerModelMention } from "@egresscode/client-runtime/composer-model-mentions";
 import { isPasteAsTextShortcut } from "@egresscode/client-runtime/text-paste";
@@ -315,6 +325,19 @@ import { useSoftwareKeyboardOpen } from "../../hooks/useSoftwareKeyboardOpen";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { usePanelAnimationSettings } from "../../panelAnimations";
 import { readEnvironmentScope, readPreparedConnection } from "../../state/session";
+import { serverEnvironment } from "../../state/server";
+import { useAtomCommand } from "../../state/use-atom-command";
+import { PastedSecretChips } from "./PastedSecretChips";
+import {
+  appendPendingKeys,
+  beginSavingPendingKeys,
+  finishSavingPendingKeys,
+  isPendingKey,
+  isPendingKeySaveActive,
+  isSavingPendingKeys,
+  usePendingKeys,
+  usePendingKeySaveState,
+} from "./pendingKeys";
 import type { ReviewCommentContext } from "../../reviewCommentContext";
 import { useComposerRestingTransition } from "./useComposerRestingTransition";
 import { ComposerCommandMenuLayer } from "./ComposerCommandMenuLayer";
@@ -350,7 +373,10 @@ export interface ChatComposerHandle {
     text: string,
     options?: { ensureLeadingBoundary?: boolean; clipboardData?: DataTransfer },
   ) => boolean;
-  pasteTextAtEnd: (text: string, options?: { bypassAutoAttachment?: boolean }) => boolean;
+  pasteTextAtEnd: (
+    text: string,
+    options?: { bypassAutoAttachment?: boolean; clipboardData?: DataTransfer },
+  ) => boolean;
   citeAssistantText: (
     citation: AssistantCitation,
     sourceAnchor: AssistantCitationSourceAnchor,
@@ -715,9 +741,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const attachmentTargetKey = composerTargetKey(attachmentDraftTarget);
   // Reject async imports after a draft switch.
   const attachmentTargetKeyRef = useRef(attachmentTargetKey);
+  const activePendingProgressRef = useRef(activePendingProgress !== null);
   // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- publishes the committed attachment target key to a ref so async imports reject after a draft switch
   useLayoutEffect(() => {
     attachmentTargetKeyRef.current = attachmentTargetKey;
+    activePendingProgressRef.current = activePendingProgress !== null;
   });
   const composerMountedRef = useRef(true);
   // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- tracks unmount so an awaited folder conversion cannot write into ChatView's reused promptRef
@@ -729,6 +757,46 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   }, []);
   const questionPreparations = useQuestionAttachmentPreparation((state) => state.counts);
   const prompt = composerDraft.prompt;
+  const serverConfig = useAtomValue(serverEnvironment.configValueAtom(environmentId));
+  const canStorePastedPermission = useAtomValue(
+    serverEnvironment.storePastedSecret.permissionAtom(environmentId),
+  );
+  const storePastedSecret = useAtomCommand(serverEnvironment.storePastedSecret, {
+    label: "store pasted secret",
+    // The failure cause holds the pasted key; keep it out of the console.
+    reportFailure: false,
+    reportDefect: false,
+  });
+  const [pendingKeys, setPendingKeys] = usePendingKeys(
+    composerDraftTargetKey,
+    composerDraftTargetKey,
+  );
+  const [replacingSaved, setReplacingSaved] = useState<{
+    owner: string;
+    names: ReadonlySet<string>;
+  }>({ owner: composerDraftTargetKey, names: new Set() });
+  const { saving: savingPastedKeys, error: pastedKeyErrorForDraft } =
+    usePendingKeySaveState(composerDraftTargetKey);
+  const canReviewPastedSecrets =
+    !isLiteralPendingAnswer &&
+    activePendingProgress === null &&
+    questionAttachmentTarget === null &&
+    serverConfig?.pastedSecretFiles === true &&
+    canStorePastedPermission &&
+    activeThreadId !== null;
+  const savedSecretNames = pastedSecretReferenceFiles(prompt).map((item) => item.name);
+  const effectiveSavedSecretNames =
+    replacingSaved.owner === composerDraftTargetKey
+      ? savedSecretNames.filter((name) => !replacingSaved.names.has(name))
+      : savedSecretNames;
+  const hasDuplicatePendingKeys = (() => {
+    const seen = new Set(effectiveSavedSecretNames);
+    return pendingKeys.some((item) => {
+      if (seen.has(item.name)) return true;
+      seen.add(item.name);
+      return false;
+    });
+  })();
   const composerImages = attachmentDraft.images;
   const composerFiles = attachmentDraft.files;
   const inlineFileIdSet = (() => {
@@ -1387,7 +1455,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       }
     : null;
   const showResumeAction =
-    canResume && !composerDraftHasUserContent(composerDraft) && !isEditingQueuedMessage;
+    canResume &&
+    !composerDraftHasUserContent(composerDraft) &&
+    pendingKeys.length === 0 &&
+    !isEditingQueuedMessage;
   const collapsedComposerPrimaryActionDisabled =
     phase === "running" ||
     isSendBusy ||
@@ -2351,6 +2422,26 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       });
       return false;
     }
+    if (!activePendingProgress && isSavingPendingKeys(composerDraftTargetKey)) {
+      event?.preventDefault();
+      toastManager.add({
+        type: "info",
+        title: composerMessages(msg("Still securing pasted keys.")),
+        description: composerMessages(msg("Send again once they are saved.")),
+      });
+      return false;
+    }
+    if (!activePendingProgress && pendingKeys.length > 0) {
+      event?.preventDefault();
+      toastManager.add({
+        type: "info",
+        title: composerMessages(msg("Review pasted keys before sending.")),
+        description: composerMessages(
+          msg("Use Secure all, paste as text, or remove each pending chip first."),
+        ),
+      });
+      return false;
+    }
     // An empty draft has nothing to send; Enter does what the Resume thread button does.
     if (showResumeAction && !activePendingProgress) {
       event?.preventDefault();
@@ -3092,6 +3183,196 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   };
   const addComposerFoldersStable = useStableCallback(addComposerFolders);
 
+  const clearReplacedSavedName = (owner: string, name: string) => {
+    setReplacingSaved((current) => {
+      if (current.owner !== owner || !current.names.has(name)) return current;
+      const next = new Set(current.names);
+      next.delete(name);
+      return { owner, names: next };
+    });
+  };
+
+  const removePendingKey = (id: number) => {
+    if (isSavingPendingKeys(composerDraftTargetKey)) return;
+    const target = pendingKeys.find((item) => item.id === id);
+    if (!target) return;
+    const remaining = pendingKeys.filter((item) => item.id !== id);
+    setPendingKeys(() => remaining);
+    if (!remaining.some((item) => item.name === target.name)) {
+      clearReplacedSavedName(composerDraftTargetKey, target.name);
+    }
+  };
+
+  const renamePendingKey = (id: number, name: string) => {
+    if (isSavingPendingKeys(composerDraftTargetKey)) return;
+    const target = pendingKeys.find((item) => item.id === id);
+    if (!target) return;
+    const remaining = pendingKeys.map((item) => (item.id === id ? { ...item, name } : item));
+    setPendingKeys(() => remaining);
+    if (!remaining.some((item) => item.name === target.name)) {
+      clearReplacedSavedName(composerDraftTargetKey, target.name);
+    }
+  };
+
+  const pastePendingKeyAsText = (id: number) => {
+    if (isSavingPendingKeys(composerDraftTargetKey)) return;
+    const target = pendingKeys.find((item) => item.id === id);
+    if (!target) return;
+    const inserted = insertComposerText(target.text, "cursor", { ensureLeadingBoundary: true });
+    if (!inserted) return;
+    const remaining = pendingKeys.filter((item) => item.id !== id);
+    setPendingKeys(() => remaining);
+    if (!remaining.some((item) => item.name === target.name)) {
+      clearReplacedSavedName(composerDraftTargetKey, target.name);
+    }
+  };
+
+  const replacePendingKey = (id: number) => {
+    if (isSavingPendingKeys(composerDraftTargetKey)) return;
+    const target = pendingKeys.find((item) => item.id === id);
+    if (!target) return;
+    setPendingKeys((current) =>
+      current.filter((item) => item.id === id || item.name !== target.name),
+    );
+    if (savedSecretNames.includes(target.name)) {
+      setReplacingSaved((current) => {
+        const next =
+          current.owner === composerDraftTargetKey ? new Set(current.names) : new Set<string>();
+        next.add(target.name);
+        return { owner: composerDraftTargetKey, names: next };
+      });
+    }
+  };
+
+  const secureAllPastedKeys = async () => {
+    const owner = composerDraftTargetKey;
+    const targetDraft = composerDraftTarget;
+    const threadId = activeThreadId;
+    const envId = environmentId;
+    if (
+      !canReviewPastedSecrets ||
+      !threadId ||
+      pendingKeys.length === 0 ||
+      hasDuplicatePendingKeys
+    ) {
+      return;
+    }
+    const saveToken = beginSavingPendingKeys(owner);
+    if (saveToken === null) {
+      return;
+    }
+    const snapshot = [...pendingKeys];
+    const replaceNames =
+      replacingSaved.owner === owner ? new Set(replacingSaved.names) : new Set<string>();
+    const isCurrentSave = () =>
+      isPendingKeySaveActive(owner, saveToken) &&
+      (typeof targetDraft !== "string"
+        ? targetDraft.environmentId === envId
+        : (useComposerDraftStore.getState().getDraftSession(targetDraft)?.environmentId ??
+            envId) === envId);
+    let firstError: string | null = null;
+    let aborted = false;
+    try {
+      for (const key of snapshot) {
+        if (!isCurrentSave()) {
+          aborted = true;
+          break;
+        }
+        if (!isPendingKey(owner, key)) continue;
+        const result = await storePastedSecret({
+          environmentId: envId,
+          input: { threadId, value: key.value },
+        });
+        if (!isCurrentSave()) {
+          aborted = true;
+          break;
+        }
+        if (result._tag !== "Success") {
+          if (!isAtomCommandInterrupted(result) && firstError === null) {
+            firstError = secretRequestFailureMessage(
+              squashAtomCommandFailure(result),
+              composerMessages,
+            );
+          }
+          continue;
+        }
+        if (!isPendingKey(owner, key)) continue;
+        setPendingKeys((current) => current.filter((item) => item !== key), owner);
+        const reference = pastedSecretReference(key.name, result.value.file);
+        const shouldReplace = replaceNames.has(key.name);
+        const isLiveDraft =
+          composerMountedRef.current &&
+          composerDraftTargetKeyRef.current === owner &&
+          !activePendingProgressRef.current;
+        const livePrompt = getComposerDraft(targetDraft)?.prompt ?? "";
+        const existing = shouldReplace
+          ? pastedSecretReferenceFiles(livePrompt).find((item) => item.name === key.name)
+          : undefined;
+        const nextPrompt = existing
+          ? `${livePrompt.slice(0, existing.start)}${reference}${livePrompt.slice(existing.end)}`
+          : livePrompt.length === 0
+            ? `${reference} `
+            : /\s$/.test(livePrompt)
+              ? `${livePrompt}${reference} `
+              : `${livePrompt} ${reference} `;
+        if (isLiveDraft) {
+          if (existing) {
+            if (!applyPromptReplacement(existing.start, existing.end, reference)) {
+              setComposerDraftPrompt(targetDraft, nextPrompt);
+            }
+          } else if (!insertComposerText(`${reference} `, "end", { ensureLeadingBoundary: true })) {
+            setComposerDraftPrompt(targetDraft, nextPrompt);
+          }
+        } else {
+          setComposerDraftPrompt(targetDraft, nextPrompt);
+        }
+        if (shouldReplace) {
+          clearReplacedSavedName(owner, key.name);
+        }
+      }
+    } finally {
+      const keepError =
+        !aborted && firstError !== null && snapshot.some((key) => isPendingKey(owner, key));
+      finishSavingPendingKeys(owner, saveToken, keepError ? firstError : null);
+    }
+  };
+
+  const capturePastedSecrets = (
+    plainText: string,
+    clipboardData: DataTransfer | undefined,
+    bypassAutoAttachment: boolean,
+    selectionOverride?: { start: number; end: number },
+  ): boolean => {
+    if (!canReviewPastedSecrets || bypassAutoAttachment) return false;
+    const initial = detectPastedSecrets(plainText);
+    if (!initial) return false;
+    const hasPastedContext =
+      clipboardData !== undefined &&
+      (readPastedComposerContext(clipboardData)?.records.length ?? 0) > 0;
+    const formatted =
+      hasPastedContext && clipboardData
+        ? importPastedComposerText(clipboardData, importContextFragment)
+        : plainText;
+    const detected =
+      hasPastedContext && formatted !== plainText
+        ? (detectPastedSecrets(plainText, formatted) ?? initial)
+        : initial;
+    setPendingKeys((current) => appendPendingKeys(current, detected.secrets));
+    if (
+      detected.text.length > 0 &&
+      !foldPastedText(detected.text, bypassAutoAttachment, selectionOverride)
+    ) {
+      const selection = selectionOverride ?? composerEditorRef.current?.readSelectionRange();
+      if (selection) {
+        applyPromptReplacement(selection.start, selection.end, detected.text);
+      } else {
+        insertComposerText(detected.text, "cursor");
+      }
+    }
+    return true;
+  };
+  const capturePastedSecretsStable = useStableCallback(capturePastedSecrets);
+
   const onComposerPaste = (event: React.ClipboardEvent<HTMLElement>) => {
     const { files, folders } = splitTransferredFiles(event.clipboardData);
     const plainText = event.clipboardData.getData("text/plain");
@@ -3112,6 +3393,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       if (files.length > 0) {
         void addComposerAttachments(files, { skipImageInlineChip: bypassAutoAttachment });
       }
+      return;
+    }
+
+    if (capturePastedSecretsStable(plainText, event.clipboardData, bypassAutoAttachment)) {
+      event.preventDefault();
+      event.stopPropagation();
       return;
     }
 
@@ -3382,6 +3669,21 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         const bypassAutoAttachment = options?.bypassAutoAttachment === true || shortcutArmed;
         const promptLength = promptRef.current.length;
         if (
+          capturePastedSecretsStable(text, options?.clipboardData, bypassAutoAttachment, {
+            start: promptLength,
+            end: promptLength,
+          })
+        ) {
+          focusComposer();
+          return true;
+        }
+        if (
+          options?.clipboardData &&
+          (readPastedComposerContext(options.clipboardData)?.records.length ?? 0) > 0
+        ) {
+          return false;
+        }
+        if (
           !foldPastedText(text, bypassAutoAttachment, {
             start: promptLength,
             end: promptLength,
@@ -3597,6 +3899,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       activeThread,
       addComposerAttachments,
       addComposerFoldersStable,
+      capturePastedSecretsStable,
       foldPastedText,
       composerDraftTarget,
       composerModelOptions,
@@ -3948,6 +4251,43 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     onRemove={onRemoveEditingQueuedAttachment}
                   />
                 )}
+
+              {!isComposerCollapsedMobile && !activePendingProgress && pendingKeys.length > 0 ? (
+                <div
+                  data-testid="pasted-secret-chips"
+                  className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning/40 bg-warning/5 px-2.5 py-1.5"
+                >
+                  <PastedSecretChips
+                    items={pendingKeys}
+                    savedNames={effectiveSavedSecretNames}
+                    busy={savingPastedKeys}
+                    onRemove={removePendingKey}
+                    onPlain={pastePendingKeyAsText}
+                    onRename={renamePendingKey}
+                    onReplace={replacePendingKey}
+                  />
+                  <Button
+                    type="button"
+                    size="xs"
+                    disabled={
+                      !canReviewPastedSecrets ||
+                      savingPastedKeys ||
+                      hasDuplicatePendingKeys ||
+                      activeThreadId === null
+                    }
+                    onClick={() => void secureAllPastedKeys()}
+                  >
+                    {savingPastedKeys
+                      ? composerMessages(msg("Securing..."))
+                      : composerMessages(msg("Secure all"))}
+                  </Button>
+                  {pastedKeyErrorForDraft ? (
+                    <p role="alert" className="w-full text-xs text-destructive">
+                      {pastedKeyErrorForDraft}
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
 
               {composerAttachmentMediaRow}
 

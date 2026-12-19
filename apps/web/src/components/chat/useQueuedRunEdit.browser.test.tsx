@@ -16,7 +16,17 @@ import {
 import { toastManager } from "../ui/toast";
 
 import { act, render } from "../../../test/render";
-import { useComposerDraftStore, useComposerThreadDraft } from "../../composerDraftStore";
+import {
+  composerTargetKey,
+  useComposerDraftStore,
+  useComposerThreadDraft,
+} from "../../composerDraftStore";
+import {
+  appendPendingKeys,
+  clearPendingKeysWhere,
+  hasPendingKeys,
+  setPendingKeys,
+} from "./pendingKeys";
 import { formatInlineContextReference } from "../../lib/composerContextReferences";
 import { INLINE_TERMINAL_CONTEXT_PLACEHOLDER } from "../../lib/terminalContext";
 import {
@@ -178,6 +188,7 @@ function view(
 function setup() {
   mocks.editQueuedRun.mockReset();
   mocks.promoteQueuedRun.mockReset();
+  clearPendingKeysWhere(() => true);
   useAttachmentUploadStore.setState({ uploadsByImageId: {} });
   useComposerDraftStore.setState({ draftsByThreadKey: {}, draftThreadsByThreadKey: {} });
   setRuns(THREAD_A, "queued");
@@ -446,6 +457,45 @@ describe("useQueuedRunEdit", () => {
     expect(promptOf(THREAD_A)).toBe("changed");
   });
 
+  it("warns without claiming kept or discarded when recovery is refused by pending keys", async () => {
+    const { hook } = setup();
+    using _pending = {
+      [Symbol.dispose]: () => clearPendingKeysWhere(() => true),
+    };
+    using toast = vi.spyOn(toastManager, "add");
+    await using _screen = await render(view(THREAD_A, "queued", hook));
+    await beginChangedEdit(hook);
+    const editTarget = requireHook(hook).draftTarget;
+    const threadKey = composerTargetKey(THREAD_A);
+    setPendingKeys(
+      threadKey,
+      appendPendingKeys(
+        [],
+        [
+          {
+            name: "OPENAI_API_KEY",
+            value: "sk-proj-syntheticpending1234",
+            text: "OPENAI_API_KEY=sk-proj-syntheticpending1234",
+          },
+        ],
+      ),
+    );
+
+    await act(() => setRuns(THREAD_A, "running"));
+
+    expect(useComposerDraftStore.getState().getComposerDraft(editTarget)?.prompt).toBe("changed");
+    expect(promptOf(THREAD_A)).toBe("");
+    expect(hasPendingKeys(threadKey)).toBe(true);
+    expect(toast).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        type: "warning",
+        title: "Queued message is no longer queued",
+        description:
+          "Your unsaved edit could not be moved into the composer. Both drafts were preserved.",
+      }),
+    );
+  });
+
   it("does not copy a saved edit into the thread draft when the run starts mid-save", async () => {
     const { hook } = setup();
     let finishSave: (result: { readonly _tag: "Success" }) => void = () => {};
@@ -574,5 +624,65 @@ describe("useQueuedRunEdit", () => {
     expect(
       useComposerDraftStore.getState().getComposerDraft(requireHook(hook).draftTarget)?.prompt,
     ).toBe("newer");
+  });
+
+  it("keeps a pending-only key pasted mid-save when the earlier save succeeds", async () => {
+    const { hook } = setup();
+    using _pending = {
+      [Symbol.dispose]: () => clearPendingKeysWhere(() => true),
+    };
+    let finishSave!: (result: { readonly _tag: "Success" }) => void;
+    let started!: () => void;
+    const saving = new Promise<{ readonly _tag: "Success" }>((resolve) => {
+      finishSave = resolve;
+    });
+    const requested = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    mocks.editQueuedRun.mockImplementation(() => {
+      started();
+      return saving;
+    });
+    const setThreadError = vi.fn();
+    await using _screen = await render(view(THREAD_A, "queued", hook));
+    await beginChangedEdit(hook);
+    const target = requireHook(hook).draftTarget;
+    const targetKey = composerTargetKey(target);
+
+    // Not inside act(): act would hold the mid-save pending-key update until saveEdit settles.
+    const saved = requireHook(hook).saveEdit(savedContent("changed"), setThreadError);
+    await act(() => requested);
+    expect(requireHook(hook).isSaving).toBe(true);
+
+    await act(() =>
+      setPendingKeys(
+        targetKey,
+        appendPendingKeys(
+          [],
+          [
+            {
+              name: "SYNTHETIC_API_KEY",
+              value: "synthetic-pending-value",
+              text: "SYNTHETIC_API_KEY=synthetic-pending-value",
+            },
+          ],
+        ),
+      ),
+    );
+    expect(hasPendingKeys(targetKey)).toBe(true);
+
+    finishSave({ _tag: "Success" });
+    await act(() => saved);
+
+    expect(mocks.editQueuedRun).toHaveBeenCalledOnce();
+    expect(requireHook(hook).isEditing).toBe(true);
+    expect(requireHook(hook).editingRunId).toBe(RUN);
+    expect(requireHook(hook).isSaving).toBe(false);
+    expect(hasPendingKeys(targetKey)).toBe(true);
+    expect(useComposerDraftStore.getState().getComposerDraft(target)?.prompt).toBe("changed");
+    expect(setThreadError).toHaveBeenCalledExactlyOnceWith(
+      THREAD_A.threadId,
+      "The earlier edit was saved. Review your newer changes and save again.",
+    );
   });
 });

@@ -6,6 +6,7 @@ import { expect, it, vi } from "vite-plus/test";
 import { act, render } from "../../../test/render";
 import { formatAssistantCitationForComposer } from "../../composer-logic";
 import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
+import { appendPendingKeys, clearPendingKeysWhere, setPendingKeys } from "../chat/pendingKeys";
 import { SidebarDraftBlock } from "./SidebarDraftBlock";
 
 it("keeps draft previews current through edits, promotion and removal", async () => {
@@ -80,5 +81,73 @@ it("keeps draft previews current through edits, promotion and removal", async ()
   });
   await expect.element(row).toHaveAccessibleName("Next draft preview, Unsent draft");
   await act(() => initial.clearDraftThread(nextDraftId));
+  await expect.element(row).not.toBeInTheDocument();
+});
+
+it("keeps a displaced pending-only draft visible and navigable until its keys clear", async () => {
+  const initial = useComposerDraftStore.getState();
+  using _store = {
+    [Symbol.dispose]: () => {
+      clearPendingKeysWhere(() => true);
+      useComposerDraftStore.setState(initial, true);
+    },
+  };
+  clearPendingKeysWhere(() => true);
+  useComposerDraftStore.setState({
+    draftsByThreadKey: {},
+    draftThreadsByThreadKey: {},
+    logicalProjectDraftThreadKeyByLogicalProjectKey: {},
+  });
+  const environmentId = EnvironmentId.make("draft-pending-environment");
+  const projectRef = scopeProjectRef(environmentId, ProjectId.make("draft-pending-project"));
+  const firstDraftId = DraftId.make("draft-pending-first");
+  const secondDraftId = DraftId.make("draft-pending-second");
+  const onNavigateToDraft = vi.fn();
+  const viewFor = (routeDraftId: string | null) => (
+    <ul>
+      <SidebarDraftBlock
+        projectByKey={new Map()}
+        projectDisplayNameByKey={new Map()}
+        scopedProjectKeys={null}
+        routeDraftId={routeDraftId}
+        onNavigateToDraft={onNavigateToDraft}
+        onDraftContextMenu={vi.fn()}
+      />
+    </ul>
+  );
+  await using screen = await render(viewFor(firstDraftId));
+  const row = screen.getByTestId("sidebar-draft-row");
+  await act(() => {
+    initial.setProjectDraftThreadId(projectRef, firstDraftId, {
+      threadId: ThreadId.make("thread-pending-first"),
+    });
+    setPendingKeys(
+      firstDraftId,
+      appendPendingKeys(
+        [],
+        [
+          {
+            name: "OPENAI_API_KEY",
+            value: "sk-proj-syntheticpending1234",
+            text: "OPENAI_API_KEY=sk-proj-syntheticpending1234",
+          },
+        ],
+      ),
+    );
+  });
+  await act(() => {
+    initial.setProjectDraftThreadId(projectRef, secondDraftId, {
+      threadId: ThreadId.make("thread-pending-second"),
+    });
+  });
+  await screen.rerender(viewFor(secondDraftId));
+  await expect.element(row).toBeVisible();
+  await expect
+    .element(row)
+    .toHaveAccessibleName("Review pasted keys before sending., Unsent draft");
+  await row.click();
+  expect(onNavigateToDraft).toHaveBeenCalledExactlyOnceWith(firstDraftId);
+
+  await act(() => setPendingKeys(firstDraftId, []));
   await expect.element(row).not.toBeInTheDocument();
 });

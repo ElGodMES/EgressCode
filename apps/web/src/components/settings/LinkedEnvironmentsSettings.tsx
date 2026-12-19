@@ -361,6 +361,7 @@ function LinkEnvironmentAction({ environmentId }: { readonly environmentId: Envi
               <label className="block space-y-1.5">
                 <span className="block text-xs font-medium text-foreground">Pairing code</span>
                 <Input
+                  data-broadcast-field
                   value={pairingCode}
                   onChange={(event) => setPairingCode(event.target.value)}
                   placeholder={

@@ -10,6 +10,12 @@ import { AppRoot } from "~/AppRoot";
 // The draft route loads ChatView lazily; importing it here keeps its first transform out of the test's timeout.
 import "~/components/ChatView";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
+import {
+  appendPendingKeys,
+  clearPendingKeysWhere,
+  hasPendingKeys,
+  setPendingKeys,
+} from "./pendingKeys";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import { getRouter } from "~/router";
 import { useUiStateStore } from "~/uiStateStore";
@@ -91,4 +97,61 @@ it("the new-thread project picker follows the manual sidebar project order", asy
       "Add project",
     ]);
   });
+});
+
+it("moves a pending-only draft to the selected project without dropping pending keys", async () => {
+  clearPendingKeysWhere(() => true);
+  useComposerDraftStore.setState({
+    draftsByThreadKey: {},
+    draftThreadsByThreadKey: {},
+    logicalProjectDraftThreadKeyByLogicalProjectKey: {},
+  });
+  using _environment = installFakeEnvironment([], {
+    extraProjects: [
+      { id: ProjectId.make("project-alpha"), title: "alpha" },
+      { id: ProjectId.make("project-beta"), title: "beta" },
+    ],
+  });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const draftId = DraftId.make("draft-pending-only");
+  const store = useComposerDraftStore.getState();
+  store.setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId);
+  setPendingKeys(
+    draftId,
+    appendPendingKeys(
+      [],
+      [
+        {
+          name: "OPENAI_API_KEY",
+          value: "sk-proj-SyntheticPendingOnly000111222333",
+          text: "OPENAI_API_KEY=sk-proj-SyntheticPendingOnly000111222333",
+        },
+      ],
+    ),
+  );
+  using _keys = { [Symbol.dispose]: () => clearPendingKeysWhere(() => true) };
+
+  const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${draftId}`] }));
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, {
+    router: false,
+  });
+  await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
+  expect(useComposerDraftStore.getState().getComposerDraft(draftId)).toBeNull();
+
+  const trigger = document.querySelector<HTMLElement>("[data-draft-project-trigger]");
+  if (!trigger) throw new Error("The draft project picker did not render.");
+  await userEvent.click(page.elementLocator(trigger));
+  await userEvent.click(page.getByRole("option", { name: "beta" }));
+
+  await vi.waitFor(() => {
+    expect(useComposerDraftStore.getState().getDraftSession(draftId)?.projectId).toBe(
+      ProjectId.make("project-beta"),
+    );
+  });
+  expect(hasPendingKeys(draftId)).toBe(true);
+  expect(router.state.location.pathname).toBe(`/draft/${draftId}`);
 });

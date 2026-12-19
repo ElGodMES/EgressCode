@@ -29,6 +29,7 @@ export interface GitHubRestResponse {
 
 export interface GitHubRestInput {
   readonly host: string;
+  readonly repository?: string | undefined;
   readonly operation: string;
   readonly method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   /** Relative to the API root, including query string. */
@@ -111,6 +112,20 @@ function classify(input: {
   return { _tag: "Failed", messages: restErrorMessages(body), ...meta };
 }
 
+function repositoryFromPath(path: string): string | undefined {
+  const match = /^\/?repos\/([^/?#]+)\/([^/?#]+)(?:\/|\?|$)/i.exec(path);
+  if (match === null) return undefined;
+  try {
+    const owner = decodeURIComponent(match[1]!);
+    const name = decodeURIComponent(match[2]!);
+    return owner && name && owner !== "." && owner !== ".." && name !== "." && name !== ".."
+      ? `${owner}/${name}`
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** @public */
 export const make = Effect.gen(function* () {
   const httpClient = yield* HttpClient.HttpClient;
@@ -118,6 +133,7 @@ export const make = Effect.gen(function* () {
 
   const send = Effect.fn("GitHubRest.send")(function* (input: {
     readonly host: string;
+    readonly repository?: string | undefined;
     readonly operation: string;
     readonly request: HttpClientRequest.HttpClientRequest;
     readonly maxResponseBytes: number;
@@ -135,6 +151,7 @@ export const make = Effect.gen(function* () {
     return yield* policy.request(
       {
         host,
+        repository: input.repository,
         operation: input.operation,
         // All current paths spend `core`; search would need a different resource.
         resource: "core",
@@ -197,6 +214,7 @@ export const make = Effect.gen(function* () {
       Effect.flatMap((interactive) =>
         send({
           host: input.host,
+          repository: input.repository ?? repositoryFromPath(input.path),
           operation: input.operation,
           request,
           maxResponseBytes: input.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES,

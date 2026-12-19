@@ -663,6 +663,7 @@ export const make = Effect.gen(function* () {
       });
       const response = yield* rest({
         host: locator.host,
+        repository: `${locator.owner}/${locator.name}`,
         operation: "listPullRequestsByHead",
         allowReserve: input.allowReserve,
         path: `repos/${encodeURIComponent(locator.owner)}/${encodeURIComponent(locator.name)}/pulls?${query}`,
@@ -683,6 +684,7 @@ export const make = Effect.gen(function* () {
     const result = yield* graphqlRead(
       {
         host: locator.host,
+        repository: `${locator.owner}/${locator.name}`,
         operation: "listPullRequestsByHead",
         allowReserve: input.allowReserve,
         // 50 default-branch lookups can each match 100 fork PRs and exceed the usual cap.
@@ -736,7 +738,12 @@ export const make = Effect.gen(function* () {
       const locator = parsed.kind === "url" ? parsed.locator : yield* resolveRepository(input);
       const decodeDetail = "GitHub returned an invalid pull request.";
       const result = yield* graphqlRead(
-        { host: locator.host, operation: "getPullRequest", allowReserve: true },
+        {
+          host: locator.host,
+          repository: `${locator.owner}/${locator.name}`,
+          operation: "getPullRequest",
+          allowReserve: true,
+        },
         decodeDetail,
         client.PullRequestByNumber({
           owner: locator.owner,
@@ -759,6 +766,7 @@ export const make = Effect.gen(function* () {
     const response = yield* rest(
       {
         host: locator.host,
+        repository: `${locator.owner}/${locator.name}`,
         operation: "getRepository",
         path: `repos/${encodeURIComponent(locator.owner)}/${encodeURIComponent(locator.name)}`,
         allowReserve: true,
@@ -774,9 +782,11 @@ export const make = Effect.gen(function* () {
 
   const readViewerLogin = Effect.fn("GitHubSourceControlProvider.readViewerLogin")(function* (
     host: string,
+    repository?: string,
   ) {
     const response = yield* rest({
       host,
+      ...(repository === undefined ? {} : { repository }),
       operation: "getViewer",
       path: "user",
       allowReserve: true,
@@ -960,10 +970,12 @@ export const make = Effect.gen(function* () {
   const readLinkSubject = Effect.fn("GitHubSourceControlProvider.readLinkSubject")(function* (
     input: { readonly cwd: string; readonly url: URL },
     endpoint: string,
+    repository?: string,
   ) {
     const result = yield* api
       .rest({
         host: input.url.host,
+        ...(repository === undefined ? {} : { repository }),
         operation: "resolveLink",
         path: endpoint,
         maxResponseBytes: 1_000_000,
@@ -1068,7 +1080,11 @@ export const make = Effect.gen(function* () {
         input.url.pathname,
       );
       if (!match) return undefined;
-      return readLinkSubject(input, `repos/${match[1]}/${match[2]}/issues/${match[3]}`);
+      return readLinkSubject(
+        input,
+        `repos/${match[1]}/${match[2]}/issues/${match[3]}`,
+        `${match[1]}/${match[2]}`,
+      );
     },
     listChangeRequests: Effect.fn("GitHubSourceControlProvider.listChangeRequests")(
       function (input) {
@@ -1114,6 +1130,7 @@ export const make = Effect.gen(function* () {
           );
         yield* rest({
           host: locator.host,
+          repository: `${locator.owner}/${locator.name}`,
           operation: "createPullRequest",
           method: "POST",
           allowReserve: true,
@@ -1173,7 +1190,8 @@ export const make = Effect.gen(function* () {
           input.repository,
           (environment.GH_HOST ?? "github.com").toLowerCase(),
         );
-        const viewer = locator === null ? null : yield* readViewerLogin(locator.host);
+        const viewer =
+          locator === null ? null : yield* readViewerLogin(locator.host, locator.owner);
         const owner = locator?.owner ?? viewer;
         const name = locator?.name ?? input.repository.trim();
         const host = locator?.host ?? (environment.GH_HOST?.trim().toLowerCase() || "github.com");
@@ -1181,6 +1199,7 @@ export const make = Effect.gen(function* () {
         const response = yield* rest(
           {
             host,
+            ...(locator === null ? {} : { repository: `${locator.owner}/${locator.name}` }),
             operation: "createRepository",
             method: "POST",
             allowReserve: true,

@@ -2,6 +2,7 @@ import { resolveQueuedEditExit } from "@egresscode/client-runtime/queued-run-edi
 import type { ChatAttachment } from "@egresscode/contracts";
 import {
   composerDraftHasUserContent,
+  composerTargetKey,
   useComposerDraftStore,
   type ComposerFileAttachment,
   type ComposerImageAttachment,
@@ -10,6 +11,7 @@ import {
 import { msg } from "gt-react";
 import { m } from "../../i18n/messages";
 import { releaseDraftAttachments } from "../../lib/attachmentUploadQueue";
+import { hasPendingKeys } from "./pendingKeys";
 
 /** Staged attachments upload as soon as they are added, so a dropped edit must release them. */
 export function discardQueuedEditDraft(target: ComposerThreadTarget): void {
@@ -29,25 +31,30 @@ export function recoverQueuedMessageEdit(input: {
   readonly threadTarget: ComposerThreadTarget;
   readonly originalText: string;
   readonly removedExistingAttachment?: boolean;
-}): "kept" | "discarded" | "clean" {
+}): "kept" | "discarded" | "clean" | "blocked" {
   const store = useComposerDraftStore.getState();
   const draft = store.getComposerDraft(input.editTarget);
+  const pending = hasPendingKeys(composerTargetKey(input.editTarget));
   const recovery = resolveQueuedEditExit({
     editChanged:
+      pending ||
       input.removedExistingAttachment === true ||
       (draft !== null &&
         (draft.prompt !== input.originalText || draft.images.length > 0 || draft.files.length > 0)),
     // A cleared edit has nothing to put back, so it can only be discarded.
     threadDraftEmpty:
-      composerDraftHasUserContent(draft) &&
+      (pending || composerDraftHasUserContent(draft)) &&
       !composerDraftHasUserContent(store.getComposerDraft(input.threadTarget)),
   });
+  if (pending && recovery !== "kept") return "blocked";
   if (recovery === "kept") {
-    store.moveComposerContent(input.editTarget, input.threadTarget);
+    if (!store.moveComposerContent(input.editTarget, input.threadTarget)) {
+      return "blocked";
+    }
     store.clearComposerContent(input.editTarget);
-  } else {
-    discardQueuedEditDraft(input.editTarget);
+    return "kept";
   }
+  discardQueuedEditDraft(input.editTarget);
   return recovery;
 }
 

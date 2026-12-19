@@ -192,6 +192,8 @@ export interface ProviderRepositoryNumber {
 
 export interface ProviderBatchedChangeRequest extends ProviderChangeRequest {
   readonly repository: string;
+  /** Viewer login for this row's repository credential when repositories use different logins. */
+  readonly viewer?: string;
 }
 
 export interface ProviderBatchedChangeRequestPage {
@@ -361,6 +363,7 @@ export interface PullRequestProviderApi {
   readonly getRoutingIdentity?: (input: {
     readonly cwd: string;
     readonly host: string;
+    readonly repository?: string;
   }) => Effect.Effect<
     { readonly accountId: string; readonly viewer: string },
     PullRequestProviderError
@@ -394,6 +397,7 @@ export interface PullRequestProviderApi {
   readonly getViewer: (input: {
     readonly cwd: string;
     readonly host?: string;
+    readonly repository?: string;
   }) => Effect.Effect<string, PullRequestProviderError>;
 
   readonly listChangeRequests: (

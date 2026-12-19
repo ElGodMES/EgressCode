@@ -1,11 +1,13 @@
 import { SourceControlProviderKind } from "@egresscode/contracts";
 import { removeAgentCredits } from "@egresscode/source-control-core/server/mergeMessage";
+import { normalizeHost } from "@egresscode/source-control-core/server/pullRequestUtils";
 import * as Cache from "effect/Cache";
 import * as Duration from "effect/Duration";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Hash from "effect/Hash";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import type {
   PullRequestActor,
   PullRequestCapabilities,
@@ -24,7 +26,9 @@ import {
   type PullRequestProviderApi,
   type ProviderRepositoryRef,
 } from "@egresscode/source-control-core/server/PullRequestProvider";
+import * as GitHubCredentials from "./GitHubCredentials.ts";
 import type { GitHubCredentialSource } from "./GitHubCredentials.ts";
+import * as GitHubRequestPolicy from "./GitHubRequestPolicy.ts";
 import type {
   GitHubRepositoryAccess,
   GitHubViewerAccess,
@@ -247,8 +251,9 @@ class SearchCoverage {
     host: string,
     repository: string,
     lookup: Effect.Effect<boolean, GitHubPullRequestApi.GitHubPullRequestApiError>,
+    scope = "",
   ) {
-    this.key = `${host.toLowerCase()}\n${repository.trim().toLowerCase()}`;
+    this.key = `${scope}\n${host.toLowerCase()}\n${repository.trim().toLowerCase()}`;
     this.lookup = lookup;
   }
 
@@ -265,6 +270,61 @@ const rendersEmpty = (body: string): boolean =>
 
 export const make = Effect.gen(function* () {
   const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+  const credentials = yield* Effect.serviceOption(GitHubCredentials.GitHubCredentials);
+
+  const resolveScope = Effect.fnUntraced(function* (host: string, repository: string | undefined) {
+    const repo = repository?.trim();
+    if (!repo) return null;
+    const normalizedHost = normalizeHost(host);
+    if (
+      Option.isSome(credentials) &&
+      credentials.value.hasRule !== undefined &&
+      (yield* credentials.value.hasRule(normalizedHost, repo))
+    ) {
+      const held = yield* Effect.option(credentials.value.get(normalizedHost, repo));
+      if (Option.isSome(held)) {
+        return {
+          host: normalizedHost,
+          repository: repo,
+          batchKey: held.value.fingerprint,
+        };
+      }
+    }
+    return { host: normalizedHost, repository: repo };
+  });
+
+  const withRepoScope =
+    (host: string, repository: string | undefined) =>
+    <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+      repository === undefined
+        ? effect
+        : resolveScope(host, repository).pipe(
+            Effect.flatMap((scope) =>
+              scope === null
+                ? effect
+                : effect.pipe(
+                    Effect.provideService(GitHubRequestPolicy.GitHubRepositoryScope, scope),
+                  ),
+            ),
+          );
+
+  const withCredentialPin =
+    (host: string, repository: string, held: GitHubCredentials.GitHubCredential) =>
+    <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+      effect.pipe(
+        Effect.provideService(GitHubRequestPolicy.PinnedGitHubCredential, {
+          host,
+          token: held.token,
+          credentialFingerprint: held.fingerprint,
+          source: held.source,
+        }),
+        Effect.provideService(SourceControlRateLimit.CredentialScope, held.fingerprint),
+        Effect.provideService(GitHubRequestPolicy.GitHubRepositoryScope, {
+          host,
+          repository,
+          batchKey: held.fingerprint,
+        }),
+      );
 
   // GitHub does not index every repository for search: a renamed one answers for its old name
   // with silence rather than with an error. Where search has any pull request for a repository it
@@ -277,6 +337,7 @@ export const make = Effect.gen(function* () {
   const coverageOf = (
     input: Parameters<NonNullable<PullRequestProviderApi["listChangeRequestsAcross"]>>[0],
     repository: string,
+    scope = "",
   ) =>
     new SearchCoverage(
       input.host,
@@ -292,15 +353,17 @@ export const make = Effect.gen(function* () {
           limit: 1,
         }),
       ).pipe(Effect.map((batch) => batch.items.length > 0)),
+      scope,
     );
   const unresolvedBySearch = Effect.fn("GitHubPullRequestProvider.unresolvedBySearch")(function* (
     input: Parameters<NonNullable<PullRequestProviderApi["listChangeRequestsAcross"]>>[0],
     batch: GitHubPullRequestApi.GitHubPullRequestSearchBatch,
+    scope = "",
   ) {
     // A repository a page has rows for is covered without asking.
     yield* Effect.forEach(
       batch.items,
-      (item) => Cache.set(searchCoverage, coverageOf(input, item.repository), true),
+      (item) => Cache.set(searchCoverage, coverageOf(input, item.repository, scope), true),
       { discard: true },
     );
     const answered = new Set(batch.items.map((item) => item.repository.trim().toLowerCase()));
@@ -314,12 +377,52 @@ export const make = Effect.gen(function* () {
     return yield* Effect.filter(
       silent,
       (repository) =>
-        Cache.get(searchCoverage, coverageOf(input, repository)).pipe(
+        Cache.get(searchCoverage, coverageOf(input, repository, scope)).pipe(
           Effect.map((covered) => !covered),
           Effect.orElseSucceed(() => true),
         ),
       { concurrency: SEARCH_COVERAGE_CONCURRENCY },
     );
+  });
+
+  const groupRepositoriesByCredential = Effect.fnUntraced(function* (
+    rawHost: string,
+    repositories: ReadonlyArray<string>,
+  ) {
+    if (
+      Option.isNone(credentials) ||
+      credentials.value.hasRule === undefined ||
+      (yield* GitHubRequestPolicy.PinnedGitHubCredential) !== null
+    ) {
+      return null;
+    }
+    const host = normalizeHost(rawHost);
+    const unique = [...new Set(repositories)];
+    const ruled = yield* Effect.filter(unique, (repository) =>
+      credentials.value.hasRule!(host, repository),
+    );
+    if (ruled.length === 0) return null;
+    const groups = new Map<
+      string,
+      {
+        readonly credential: GitHubCredentials.GitHubCredential;
+        readonly repositories: Array<string>;
+      }
+    >();
+    for (const repository of repositories) {
+      const held = yield* credentials.value.get(host, repository).pipe(Effect.option);
+      if (Option.isNone(held)) return null;
+      const existing = groups.get(held.value.fingerprint);
+      if (existing !== undefined) {
+        existing.repositories.push(repository);
+      } else {
+        groups.set(held.value.fingerprint, {
+          credential: held.value,
+          repositories: [repository],
+        });
+      }
+    }
+    return { host, groups: [...groups.values()] };
   });
 
   const fail = (operation: string) => (error: GitHubPullRequestApi.GitHubPullRequestApiError) =>
@@ -403,16 +506,25 @@ export const make = Effect.gen(function* () {
     batchesReads: true,
     mergeMessageRewrite: removeAgentCredits,
     getRoutingIdentity: (input) =>
-      cli.getRoutingIdentity(input).pipe(Effect.mapError(fail("routeIdentity"))),
+      cli
+        .getRoutingIdentity(input)
+        .pipe(withRepoScope(input.host, input.repository), Effect.mapError(fail("routeIdentity"))),
     withVerifiedCredential: (input, use) =>
       cli
         .withVerifiedCredential(input, (identity) => use(identity).pipe(Effect.result))
-        .pipe(Effect.mapError(fail("routeIdentity")), Effect.flatMap(Effect.fromResult)),
+        .pipe(
+          withRepoScope(input.host, input.repository),
+          Effect.mapError(fail("routeIdentity")),
+          Effect.flatMap(Effect.fromResult),
+        ),
 
     getViewer: (input) =>
       cli
         .getViewerLogin({ cwd: input.cwd, host: input.host ?? "github.com" })
-        .pipe(Effect.mapError(fail("getViewer"))),
+        .pipe(
+          withRepoScope(input.host ?? "github.com", input.repository),
+          Effect.mapError(fail("getViewer")),
+        ),
 
     listChangeRequests: (input) =>
       cli
@@ -429,6 +541,7 @@ export const make = Effect.gen(function* () {
           filters: input.filters,
         })
         .pipe(
+          withRepoScope(input.host, input.repository),
           Effect.mapError(fail("listChangeRequests")),
           Effect.map((page) => ({
             ...page,
@@ -440,44 +553,137 @@ export const make = Effect.gen(function* () {
         ),
 
     listChangeRequestsAcross: (input) =>
-      cli
-        .searchPullRequests({
-          cwd: input.cwd,
-          host: input.host,
-          repositories: input.repositories,
-          state: input.state,
-          involvement: input.involvement,
-          viewer: input.viewer,
-          limit: input.limit,
-          query: input.query,
-          cursor: input.cursor,
-          filters: input.filters,
-        })
-        .pipe(
-          Effect.mapError(fail("listChangeRequestsAcross")),
-          Effect.flatMap((batch) =>
-            Effect.map(unresolvedBySearch(input, batch), (unresolved) => ({
-              truncated: batch.truncated,
-              items: batch.items.map((item) => ({
-                ...item,
-                author: withAvatar(item.author, new Map<string, string>(), input.host),
-              })),
-              unresolved,
-            })),
-          ),
-        ),
+      groupRepositoriesByCredential(input.host, input.repositories).pipe(
+        Effect.flatMap((grouped) => {
+          if (grouped === null) {
+            return cli
+              .searchPullRequests({
+                cwd: input.cwd,
+                host: input.host,
+                repositories: input.repositories,
+                state: input.state,
+                involvement: input.involvement,
+                viewer: input.viewer,
+                limit: input.limit,
+                query: input.query,
+                cursor: input.cursor,
+                filters: input.filters,
+              })
+              .pipe(
+                Effect.mapError(fail("listChangeRequestsAcross")),
+                Effect.flatMap((batch) =>
+                  Effect.map(unresolvedBySearch(input, batch), (unresolved) => ({
+                    truncated: batch.truncated,
+                    items: batch.items.map((item) => ({
+                      ...item,
+                      author: withAvatar(item.author, new Map<string, string>(), input.host),
+                    })),
+                    unresolved,
+                  })),
+                ),
+              );
+          }
+          return Effect.forEach(grouped.groups, (group) => {
+            const firstRepo = group.repositories[0]!;
+            const pin = withCredentialPin(grouped.host, firstRepo, group.credential);
+            return Effect.gen(function* () {
+              const groupViewer =
+                grouped.groups.length === 1 && group.credential.ruled !== true
+                  ? input.viewer
+                  : yield* cli
+                      .getViewerLogin({ cwd: input.cwd, host: input.host })
+                      .pipe(Effect.mapError(fail("getViewer")));
+              const groupInput = {
+                ...input,
+                repositories: group.repositories,
+                viewer: groupViewer,
+              };
+              const batch = yield* cli
+                .searchPullRequests({
+                  cwd: input.cwd,
+                  host: input.host,
+                  repositories: group.repositories,
+                  state: input.state,
+                  involvement: input.involvement,
+                  viewer: groupViewer,
+                  limit: input.limit,
+                  query: input.query,
+                  cursor: input.cursor,
+                  filters: input.filters,
+                })
+                .pipe(Effect.mapError(fail("listChangeRequestsAcross")));
+              const unresolved = yield* unresolvedBySearch(
+                groupInput,
+                batch,
+                group.credential.fingerprint,
+              );
+              return {
+                truncated: batch.truncated,
+                unresolved,
+                items: batch.items.map((item) => ({
+                  ...item,
+                  viewer: groupViewer,
+                  author: withAvatar(item.author, new Map<string, string>(), input.host),
+                })),
+              };
+            }).pipe(pin);
+          }).pipe(
+            Effect.map((pages) => {
+              const merged = pages
+                .flatMap((page) => page.items)
+                .toSorted(
+                  (left, right) =>
+                    right.updatedAt.localeCompare(left.updatedAt) ||
+                    left.repository.localeCompare(right.repository) ||
+                    right.number - left.number,
+                );
+              return {
+                truncated: pages.some((page) => page.truncated) || merged.length > input.limit,
+                items: merged.slice(0, input.limit),
+                unresolved: pages.flatMap((page) => page.unresolved),
+              };
+            }),
+          );
+        }),
+      ),
 
     listChangeRequestStats: (input) =>
-      cli
-        .listPullRequestStats({
-          cwd: input.cwd,
-          host: input.host,
-          changeRequests: input.changeRequests,
-        })
-        .pipe(Effect.mapError(fail("listChangeRequestStats"))),
+      groupRepositoriesByCredential(
+        input.host,
+        input.changeRequests.map((entry) => entry.repository),
+      ).pipe(
+        Effect.flatMap((grouped) => {
+          if (grouped === null) {
+            return cli
+              .listPullRequestStats({
+                cwd: input.cwd,
+                host: input.host,
+                changeRequests: input.changeRequests,
+              })
+              .pipe(Effect.mapError(fail("listChangeRequestStats")));
+          }
+          return Effect.forEach(grouped.groups, (group) => {
+            const allowed = new Set(group.repositories);
+            const changeRequests = input.changeRequests.filter((entry) =>
+              allowed.has(entry.repository),
+            );
+            return cli
+              .listPullRequestStats({
+                cwd: input.cwd,
+                host: input.host,
+                changeRequests,
+              })
+              .pipe(
+                withCredentialPin(grouped.host, group.repositories[0]!, group.credential),
+                Effect.mapError(fail("listChangeRequestStats")),
+              );
+          }).pipe(Effect.map((batches) => batches.flat()));
+        }),
+      ),
 
     getChangeRequestSummary: (input) =>
       cli.getPullRequestSummary(input).pipe(
+        withRepoScope(input.host, input.repository),
         Effect.map((summary) => ({
           ...summary,
           ...(summary.author === undefined
@@ -488,26 +694,41 @@ export const make = Effect.gen(function* () {
       ),
 
     getChangeRequestStack: (input) =>
-      cli.getPullRequestStack(input).pipe(Effect.mapError(fail("getChangeRequestStack"))),
+      cli
+        .getPullRequestStack(input)
+        .pipe(
+          withRepoScope(input.host, input.repository),
+          Effect.mapError(fail("getChangeRequestStack")),
+        ),
 
     getChangeRequestWatchFingerprint: (input) =>
       cli
         .getPullRequestWatchFingerprint(input)
-        .pipe(Effect.mapError(fail("getChangeRequestWatchFingerprint"))),
+        .pipe(
+          withRepoScope(input.host, input.repository),
+          Effect.mapError(fail("getChangeRequestWatchFingerprint")),
+        ),
 
     changeRequestEvents: (input) => cli.pullRequestEvents(input),
 
     getChangeRequestPreview: (input) =>
-      cli.getPullRequestPreview(input).pipe(Effect.mapError(fail("getChangeRequestPreview"))),
+      cli
+        .getPullRequestPreview(input)
+        .pipe(
+          withRepoScope(input.host, input.repository),
+          Effect.mapError(fail("getChangeRequestPreview")),
+        ),
 
     getChangeRequestChecks: (input) =>
       cli.revalidateChecks(input, readChecks(input)).pipe(
+        withRepoScope(input.host, input.repository),
         Effect.map(({ state, checks }) => ({ state, checks })),
         Effect.mapError(fail("getChangeRequestChecks")),
       ),
 
     getChangeRequest: (input) =>
       readChecks(input).pipe(
+        withRepoScope(input.host, input.repository),
         Effect.map((pullRequest): ProviderChangeRequestDetail => ({
           ...pullRequest,
           author: withAvatar(pullRequest.author, new Map<string, string>(), input.host),
@@ -568,6 +789,7 @@ export const make = Effect.gen(function* () {
       return Effect.all([cli.getPullRequestActivity(input), threadRead], {
         concurrency: 2,
       }).pipe(
+        withRepoScope(input.host, input.repository),
         Effect.mapError(fail("getChangeRequestActivity")),
         Effect.map(([pullRequest, reviewThreads]): ProviderChangeRequestActivity => {
           const commitStats = new Map(
@@ -642,14 +864,22 @@ export const make = Effect.gen(function* () {
     },
 
     getReviewThreadComments: (input) =>
-      cli.getReviewThreadComments(input).pipe(Effect.mapError(fail("getReviewThreadComments"))),
+      cli
+        .getReviewThreadComments(input)
+        .pipe(
+          withRepoScope(input.host, input.repository),
+          Effect.mapError(fail("getReviewThreadComments")),
+        ),
 
     getViewerPermissions: (input) => {
       const lightAccess = cli
         .getViewerAccess({ ...input, allowReserve: true })
         .pipe(Effect.map((access) => gitHubViewerPermissions(access)));
       if (input.includeUpdateBranch === false) {
-        return lightAccess.pipe(Effect.mapError(fail("getViewerPermissions")));
+        return lightAccess.pipe(
+          withRepoScope(input.host, input.repository),
+          Effect.mapError(fail("getViewerPermissions")),
+        );
       }
       return cli.getPullRequestDetail(input).pipe(
         Effect.provideService(SourceControlRateLimit.Interactive, true),
@@ -666,25 +896,45 @@ export const make = Effect.gen(function* () {
             error._tag !== "SourceControlRateLimitPausedError",
           () => lightAccess,
         ),
+        withRepoScope(input.host, input.repository),
         Effect.mapError(fail("getViewerPermissions")),
       );
     },
 
-    getDiff: (input) => cli.getPullRequestDiff(input).pipe(Effect.mapError(fail("getDiff"))),
+    getDiff: (input) =>
+      cli
+        .getPullRequestDiff(input)
+        .pipe(withRepoScope(input.host, input.repository), Effect.mapError(fail("getDiff"))),
 
     getDiffFileContents: (input) =>
-      cli.getPullRequestDiffFileContents(input).pipe(Effect.mapError(fail("getDiffFileContents"))),
+      cli
+        .getPullRequestDiffFileContents(input)
+        .pipe(
+          withRepoScope(input.host, input.repository),
+          Effect.mapError(fail("getDiffFileContents")),
+        ),
 
     getFilesViewed: (input) =>
-      cli.getPullRequestFilesViewed(input).pipe(Effect.mapError(fail("getFilesViewed"))),
+      cli
+        .getPullRequestFilesViewed(input)
+        .pipe(withRepoScope(input.host, input.repository), Effect.mapError(fail("getFilesViewed"))),
 
     getFileStats: (input) =>
-      cli.getPullRequestFileStats(input).pipe(Effect.mapError(fail("getFileStats"))),
+      cli
+        .getPullRequestFileStats(input)
+        .pipe(withRepoScope(input.host, input.repository), Effect.mapError(fail("getFileStats"))),
     setFilesViewed: (input) =>
-      cli.setPullRequestFilesViewed(input).pipe(Effect.mapError(fail("setFilesViewed"))),
+      cli
+        .setPullRequestFilesViewed(input)
+        .pipe(withRepoScope(input.host, input.repository), Effect.mapError(fail("setFilesViewed"))),
 
     listReviewerCandidates: (input) =>
-      cli.listReviewerCandidates(input).pipe(Effect.mapError(fail("listReviewerCandidates"))),
+      cli
+        .listReviewerCandidates(input)
+        .pipe(
+          withRepoScope(input.host, input.repository),
+          Effect.mapError(fail("listReviewerCandidates")),
+        ),
 
     setReviewerRequest: (input) =>
       cli
@@ -696,21 +946,42 @@ export const make = Effect.gen(function* () {
           reviewers: input.reviewers,
           requested: input.requested,
         })
-        .pipe(Effect.mapError(fail("setReviewerRequest"))),
+        .pipe(
+          withRepoScope(input.host, input.repository),
+          Effect.mapError(fail("setReviewerRequest")),
+        ),
 
     listLabelCandidates: (input) =>
-      cli.listLabelCandidates(input).pipe(Effect.mapError(fail("listLabelCandidates"))),
+      cli
+        .listLabelCandidates(input)
+        .pipe(
+          withRepoScope(input.host, input.repository),
+          Effect.mapError(fail("listLabelCandidates")),
+        ),
 
     listRepositoryLabels: (input) =>
-      cli.listRepositoryLabels(input).pipe(Effect.mapError(fail("listRepositoryLabels"))),
+      cli
+        .listRepositoryLabels(input)
+        .pipe(
+          withRepoScope(input.host, input.repository),
+          Effect.mapError(fail("listRepositoryLabels")),
+        ),
 
     searchRepositoryAuthors: (input) =>
-      cli.searchRepositoryAuthors(input).pipe(Effect.mapError(fail("searchRepositoryAuthors"))),
+      cli
+        .searchRepositoryAuthors(input)
+        .pipe(
+          withRepoScope(input.host, input.repository),
+          Effect.mapError(fail("searchRepositoryAuthors")),
+        ),
 
     searchRepositoryReferences: (input) =>
       cli
         .searchRepositoryReferences(input)
-        .pipe(Effect.mapError(fail("searchRepositoryReferences"))),
+        .pipe(
+          withRepoScope(input.host, input.repository),
+          Effect.mapError(fail("searchRepositoryReferences")),
+        ),
 
     setLabels: (input) =>
       cli
@@ -722,7 +993,7 @@ export const make = Effect.gen(function* () {
           labels: input.labels,
           applied: input.applied,
         })
-        .pipe(Effect.mapError(fail("setLabels"))),
+        .pipe(withRepoScope(input.host, input.repository), Effect.mapError(fail("setLabels"))),
 
     runAction: (input) =>
       cli
@@ -743,10 +1014,16 @@ export const make = Effect.gen(function* () {
           ...(input.mergeMethod === undefined ? {} : { mergeMethod: input.mergeMethod }),
           ...(input.updateMethod === undefined ? {} : { updateMethod: input.updateMethod }),
         })
-        .pipe(Effect.mapError(fail("runAction"))),
+        .pipe(withRepoScope(input.host, input.repository), Effect.mapError(fail("runAction"))),
 
-    getCheckLogs: (input) => cli.readCheckLogs(input).pipe(Effect.mapError(fail("getCheckLogs"))),
-    rerunChecks: (input) => cli.rerunChecks(input).pipe(Effect.mapError(fail("rerunChecks"))),
+    getCheckLogs: (input) =>
+      cli
+        .readCheckLogs(input)
+        .pipe(withRepoScope(input.host, input.repository), Effect.mapError(fail("getCheckLogs"))),
+    rerunChecks: (input) =>
+      cli
+        .rerunChecks(input)
+        .pipe(withRepoScope(input.host, input.repository), Effect.mapError(fail("rerunChecks"))),
 
     updateChangeRequest: (input) =>
       cli
@@ -761,9 +1038,15 @@ export const make = Effect.gen(function* () {
           ...(input.title === undefined ? {} : { title: input.title }),
           ...(input.body === undefined ? {} : { body: input.body }),
         })
-        .pipe(Effect.mapError(fail("updateChangeRequest"))),
+        .pipe(
+          withRepoScope(input.host, input.repository),
+          Effect.mapError(fail("updateChangeRequest")),
+        ),
 
-    comment: (input) => cli.commentOnPullRequest(input).pipe(Effect.mapError(fail("comment"))),
+    comment: (input) =>
+      cli
+        .commentOnPullRequest(input)
+        .pipe(withRepoScope(input.host, input.repository), Effect.mapError(fail("comment"))),
 
     updateComment: (input) =>
       cli
@@ -776,9 +1059,12 @@ export const make = Effect.gen(function* () {
           kind: input.kind,
           body: input.body,
         })
-        .pipe(Effect.mapError(fail("updateComment"))),
+        .pipe(withRepoScope(input.host, input.repository), Effect.mapError(fail("updateComment"))),
 
-    submitReview: (input) => cli.submitReview(input).pipe(Effect.mapError(fail("submitReview"))),
+    submitReview: (input) =>
+      cli
+        .submitReview(input)
+        .pipe(withRepoScope(input.host, input.repository), Effect.mapError(fail("submitReview"))),
 
     replyToThread: (input) =>
       cli
@@ -789,7 +1075,7 @@ export const make = Effect.gen(function* () {
           threadId: input.threadId,
           body: input.body,
         })
-        .pipe(Effect.mapError(fail("replyToThread"))),
+        .pipe(withRepoScope(input.host, input.repository), Effect.mapError(fail("replyToThread"))),
 
     setReaction: (input) =>
       cli
@@ -802,7 +1088,7 @@ export const make = Effect.gen(function* () {
           content: input.content,
           reacted: input.reacted,
         })
-        .pipe(Effect.mapError(fail("setReaction"))),
+        .pipe(withRepoScope(input.host, input.repository), Effect.mapError(fail("setReaction"))),
 
     setThreadResolution: (input) =>
       cli
@@ -813,7 +1099,10 @@ export const make = Effect.gen(function* () {
           threadId: input.threadId,
           resolved: input.resolved,
         })
-        .pipe(Effect.mapError(fail("setThreadResolution"))),
+        .pipe(
+          withRepoScope(input.host, input.repository),
+          Effect.mapError(fail("setThreadResolution")),
+        ),
   };
 
   return provider;

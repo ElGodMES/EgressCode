@@ -25,6 +25,9 @@ export class GitHubGraphQlTarget extends Context.Service<
   GitHubGraphQlTarget,
   {
     readonly host: string;
+    readonly repository?: string | undefined;
+    /** Optional batching key overriding repository-based GraphQL batch isolation. */
+    readonly batchKey?: string | undefined;
     readonly operation: string;
     /** Overrides `SourceControlRateLimit.Interactive` for this one call. */
     readonly allowReserve?: boolean | undefined;
@@ -89,6 +92,7 @@ export class GitHubGraphQlAuth extends GraphQLMiddleware.Service<
           return yield* policy.request(
             {
               host,
+              repository: target.repository,
               operation: target.operation,
               resource: "graphql",
               allowReserve: target.allowReserve ?? (yield* SourceControlRateLimit.Interactive),
@@ -235,13 +239,24 @@ const layerProtocol = GraphQLProtocol.layerHttp({
 
 export const layer = Layer.merge(GitHubGraphQlAuth.layer, layerProtocol);
 
-/** Isolate credentials/rate-limit scopes; transport URLs already separate hosts. */
-export const batchKey = (context: Context.Context<GitHubGraphQlTarget>) =>
-  JSON.stringify([
+/** Isolate credentials/rate-limit scopes and repository account rules; transport URLs separate hosts. */
+export const batchKey = (context: Context.Context<GitHubGraphQlTarget>) => {
+  const target = Context.getOrElse(context, GitHubGraphQlTarget, () => null);
+  const scoped = Context.getOrElse(context, GitHubRequestPolicy.GitHubRepositoryScope, () => null);
+  const host = target === null ? null : normalizeHost(target.host);
+  const repositoryScope =
+    target?.batchKey ??
+    target?.repository?.trim().toLowerCase() ??
+    (scoped !== null && host !== null && normalizeHost(scoped.host) === host
+      ? (scoped.batchKey ?? null)
+      : null);
+  return JSON.stringify([
     Context.getOrElse(context, GitHubRequestPolicy.PinnedGitHubCredential, () => null)
       ?.credentialFingerprint ?? null,
     Context.getOrElse(context, SourceControlRateLimit.CredentialScope, () => ""),
+    repositoryScope,
   ]);
+};
 
 const fromClientError = (
   target: { readonly host: string; readonly operation: string },
