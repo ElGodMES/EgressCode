@@ -9,12 +9,14 @@ import {
   ThreadId,
 } from "@egresscode/contracts";
 import * as Cause from "effect/Cause";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import { ChildProcessSpawner } from "effect/process";
 
 import * as ServerConfig from "../config.ts";
@@ -668,6 +670,110 @@ it.effect(
         });
         expect(supersededAfterReadd?.lessons).toHaveLength(1);
         expect(supersededAfterReadd?.lessons).toMatchObject([{ id: supersededLesson.id }]);
+      }),
+    ),
+);
+
+it.effect(
+  "starts new ec_lesson_add entries as candidate, promotes only through ec_lesson_revise promoteWith, and omits policy metadata from tool responses",
+  () =>
+    withWorkspace((root) =>
+      Effect.gen(function* () {
+        const added = yield* call("ec_lesson_add", {
+          root,
+          text: "Always check revision before promoting a lesson.",
+          domain: "coding",
+          paths: ["apps/server/src/ws.ts"],
+          roles: ["coder"],
+        });
+        const lesson = added?.lesson as { id: string; text: string };
+        expect(added?.lesson).not.toHaveProperty("injectionPolicy");
+
+        const sim = yield* SimMemoryService.SimMemoryService;
+        const simCaller: SimMemoryService.SimMemoryCaller = {
+          canRead: true,
+          canOperate: true,
+          canManageGlobal: false,
+          projectIds: [projectId],
+        };
+        const initialList = yield* sim.list(simCaller, { projectIds: [projectId] });
+        const initialRecord = initialList.records.find((r) => r.lessonId === lesson.id)!;
+        expect(initialRecord.injectionPolicy).toEqual({ status: "candidate" });
+
+        yield* call("ec_lesson_record_observation", {
+          root,
+          requestId: "mcp-base-fail",
+          id: lesson.id,
+          model: "gpt-5.4",
+          providerInstanceId: "codex",
+          result: "fail",
+          summary: "[case=promotion-test exit=1] promotion test saw exit code 1",
+        });
+        yield* TestClock.adjust(Duration.seconds(1));
+        yield* call("ec_lesson_record_observation", {
+          root,
+          requestId: "mcp-probe-pass",
+          id: lesson.id,
+          model: "gpt-5.4",
+          providerInstanceId: "codex",
+          result: "pass",
+          summary: "[case=promotion-test exit=0] promotion test saw exit code 0 with rule",
+        });
+
+        const rejectedEdit = yield* callFailure("ec_lesson_revise", {
+          root,
+          requestId: "mcp-promote-changed",
+          id: lesson.id,
+          expectedRevision: 1,
+          mode: "update_in_place",
+          text: "Changed text should fail promotion.",
+          promoteWith: {
+            baselineRequestId: "mcp-base-fail",
+            probeRequestId: "mcp-probe-pass",
+          },
+        });
+        expect((rejectedEdit as { code?: unknown }).code).toBe("invalid_request");
+
+        const promoted = yield* call("ec_lesson_revise", {
+          root,
+          requestId: "mcp-promote-ok",
+          id: lesson.id,
+          expectedRevision: 1,
+          mode: "update_in_place",
+          text: lesson.text,
+          promoteWith: {
+            baselineRequestId: "mcp-base-fail",
+            probeRequestId: "mcp-probe-pass",
+          },
+        });
+        expect(promoted?.lesson).not.toHaveProperty("injectionPolicy");
+
+        const afterList = yield* sim.list(simCaller, { projectIds: [projectId] });
+        const promotedRecord = afterList.records.find((r) => r.lessonId === lesson.id)!;
+        expect(promotedRecord.revision).toBe(2);
+        expect(promotedRecord.domain).toBe("coding");
+        expect(promotedRecord.paths).toEqual(["apps/server/src/ws.ts"]);
+        expect(promotedRecord.roles).toEqual(["coder"]);
+        expect(promotedRecord.injectionPolicy?.status).toBe("active");
+        expect(promotedRecord.injectionPolicy?.verifiedRevision).toBe(2);
+        expect(promotedRecord.injectionPolicy?.evidence).toHaveLength(2);
+        expect(JSON.stringify(promotedRecord.injectionPolicy)).not.toContain("mcp-base-fail");
+        expect(JSON.stringify(promotedRecord.injectionPolicy)).not.toContain("exit code");
+
+        const readResult = yield* call("ec_lesson_read", { root, includeAll: true, force: true });
+        expect(JSON.stringify(readResult)).not.toContain("injectionPolicy");
+        const searchResult = yield* call("ec_lesson_search", { root, query: "revision before" });
+        expect(JSON.stringify(searchResult)).not.toContain("injectionPolicy");
+
+        // Duplicate ec_lesson_add that widens paths on an active lesson demotes it back to candidate.
+        yield* call("ec_lesson_add", {
+          root,
+          text: lesson.text,
+          paths: ["apps/server/src/ws.ts", "apps/server/src/http.ts"],
+        });
+        const demotedList = yield* sim.list(simCaller, { projectIds: [projectId] });
+        const demotedRecord = demotedList.records.find((r) => r.lessonId === lesson.id)!;
+        expect(demotedRecord.injectionPolicy).toEqual({ status: "candidate" });
       }),
     ),
 );

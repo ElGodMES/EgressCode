@@ -22,7 +22,7 @@ export const SIM_TRANSFER_STATUSES = ["untested", "confirmed", "adapted", "regre
 export const SimTransferStatus = Schema.Literals(SIM_TRANSFER_STATUSES);
 export type SimTransferStatus = typeof SimTransferStatus.Type;
 
-const SIM_INJECTION_POLICY_STATUSES = ["active", "graduated", "archived"] as const;
+const SIM_INJECTION_POLICY_STATUSES = ["candidate", "active", "graduated", "archived"] as const;
 export const SimInjectionPolicyStatus = Schema.Literals(SIM_INJECTION_POLICY_STATUSES);
 export type SimInjectionPolicyStatus = typeof SimInjectionPolicyStatus.Type;
 
@@ -522,12 +522,19 @@ export type SimMemoryCreateInput = typeof SimMemoryCreateInput.Type;
 export const SimMemoryReviseMode = Schema.Literals(["update_in_place", "supersede"]);
 export type SimMemoryReviseMode = typeof SimMemoryReviseMode.Type;
 
+export const SimMemoryPromoteWith = Schema.Struct({
+  baselineRequestId: SimMemoryRequestId,
+  probeRequestId: SimMemoryRequestId,
+});
+export type SimMemoryPromoteWith = typeof SimMemoryPromoteWith.Type;
+
 export const SimMemoryReviseInput = Schema.Struct({
   requestId: SimMemoryRequestId,
   id: SimMemoryId,
   expectedRevision: PositiveInt,
   mode: SimMemoryReviseMode,
   fields: SimMemoryFields,
+  promoteWith: Schema.optional(SimMemoryPromoteWith),
 });
 export type SimMemoryReviseInput = typeof SimMemoryReviseInput.Type;
 

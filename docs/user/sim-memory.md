@@ -115,3 +115,80 @@ model or observation is unknown, not a failure, including for older lessons.
 Use **Record observation** to log an outcome yourself. Choose or enter a model,
 pick **Pass**, **Fail**, **Retry**, or **Note** under **Result**, and write an
 **Observation summary**. Choose **Save observation** to submit.
+
+## Strict injection promotion
+
+New lessons created through `SimMemoryService.create`, `ec_lesson_add`, or an ordinary
+content revision start with `injectionPolicy.status: "candidate"`. In `shadow` mode
+(the default `ECCODE_SIM_MEMORY_MODE`), legacy prompts stay unchanged and candidate
+records are counted under `candidate_policy`. In `strict` mode, candidate records are
+excluded before scoring. Existing `.agents/lessons.md` seed entries without an
+`injectionPolicy` remain grandfathered until edited.
+
+To promote a candidate revision to strict `active`, record two distinct manual
+observations for the same record, revision, model, and `providerInstanceId` (a baseline
+`fail` followed later by a probe `pass`). Promotion requires an explicit human-attested
+measurement prefix at the start of both summaries (Egress Code does not infer
+measurements from prose):
+
+- Grammar: `[case=<id> <exit|failures>=<n>]` followed by optional space-separated human details.
+- `<id>`: nonempty ASCII case ID, 1–64 characters, starting with `[A-Za-z0-9]` and using `[A-Za-z0-9._:/-]` thereafter (case-sensitive).
+- `<metric>`: lowercase `exit` or `failures`. Both observations must use the same case ID and metric.
+- `<n>`: decimal integer without leading zeros (`0|[1-9][0-9]*`) within safe integer range. Baseline must be nonzero positive (`>= 1`); probe must be `0`.
+
+Ordinary observations recorded in **Record observation** or `ec_lesson_record_observation`
+remain unrestricted; the prefix is checked only during promotion.
+
+Record the baseline `fail` observation:
+
+```json
+{
+  "id": "<lesson-id>",
+  "requestId": "obs-baseline-1",
+  "model": "gpt-5.4",
+  "providerInstanceId": "codex",
+  "result": "fail",
+  "summary": "[case=ws-retry exit=1] baseline failed before applying rule"
+}
+```
+
+Record a later probe `pass` observation with the same case ID and metric (`failures=2`
+and `failures=0` work the same way, and trailing details are optional):
+
+```json
+{
+  "id": "<lesson-id>",
+  "requestId": "obs-probe-1",
+  "model": "gpt-5.4",
+  "providerInstanceId": "codex",
+  "result": "pass",
+  "summary": "[case=ws-retry exit=0] probe passed after applying rule"
+}
+```
+
+Then call `ec_lesson_revise` with `mode: "update_in_place"`, the unchanged text,
+`expectedRevision`, and `promoteWith`:
+
+```json
+{
+  "id": "<lesson-id>",
+  "expectedRevision": 1,
+  "mode": "update_in_place",
+  "text": "<unchanged lesson text>",
+  "promoteWith": {
+    "baselineRequestId": "obs-baseline-1",
+    "probeRequestId": "obs-probe-1"
+  }
+}
+```
+
+Shared automatic run outcomes, duplicate or missing request IDs, missing or malformed
+measurement prefixes, differing case IDs or metrics, zero baseline or nonzero/reversed
+probe values, provider or model mismatches, caller-supplied `active` flags, and edits
+made during promotion are rejected. Promotion keeps the lesson's existing fields and provider
+restrictions, stamps `active`, `verifiedRevision`, date, and opaque evidence
+references, and keeps policy metadata out of prompts and traces. Activation is separate
+from global scope: moving a promoted lesson to **Global** bumps its revision and
+requires fresh evidence before it becomes strict-active globally. Editing a promoted
+lesson returns it to `candidate`, and `graduated` or `archived` policies are kept
+across omitted policy fields on ordinary revisions.

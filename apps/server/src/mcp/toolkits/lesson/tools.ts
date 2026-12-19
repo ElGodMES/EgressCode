@@ -225,7 +225,8 @@ export const LessonToolkit = Toolkit.make(
     .annotate(Tool.OpenWorld, false)
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
   Tool.make("ec_lesson_revise", {
-    description: "Revise a SIM memory lesson in the caller's current project scope.",
+    description:
+      "Revise a SIM memory lesson in the caller's current project scope. promoteWith promotes unchanged update_in_place from distinct manual fail->pass observations on the same revision, model, and provider; start both summaries with [case=<id> exit|failures=<n>] (same case ID and metric; baseline >0, probe 0; optional details).",
     parameters: Schema.Struct({
       id: boundedString(1_024),
       expectedRevision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
@@ -235,6 +236,12 @@ export const LessonToolkit = Toolkit.make(
       text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500)),
       ...LessonTagsSchema.fields,
       ...SimMemoryMetadataInputSchema.fields,
+      promoteWith: Schema.optional(
+        Schema.Struct({
+          baselineRequestId: boundedString(SIM_MEMORY_MAX_REQUEST_ID_LENGTH),
+          probeRequestId: boundedString(SIM_MEMORY_MAX_REQUEST_ID_LENGTH),
+        }),
+      ),
     }),
     success: Schema.Struct({
       root: Schema.String,

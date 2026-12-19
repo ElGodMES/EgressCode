@@ -9,6 +9,7 @@ import {
 } from "@egresscode/contracts";
 import { it as effectIt } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -789,7 +790,8 @@ effectIt.live(
       const { root, layer } = yield* fixture;
       yield* Effect.gen(function* () {
         const sim = yield* Sim.SimMemoryService;
-        const matching = yield* sim.create(operator, {
+        const repo = yield* Repository.SimMemoryRepository;
+        const matchingCandidate = yield* sim.create(operator, {
           requestId: "mode-matching",
           scope: "project",
           projectId: projectA,
@@ -800,12 +802,59 @@ effectIt.live(
             domain: "coding",
             providerInstanceId: ProviderInstanceId.make("source-origin-secret"),
             injectionPolicy: {
-              status: "active",
+              status: "candidate",
               providers: ["target-runner-secret"],
-              evidence: ["evidence-must-not-leak"],
-              lastVerified: "2026-12-01",
-              verifiedRevision: 1,
             },
+          },
+        });
+        yield* sim.recordObservation(operator, {
+          requestId: "evidence-must-not-leak-base",
+          id: matchingCandidate.id,
+          model: "gpt-5.4",
+          providerInstanceId: ProviderInstanceId.make("target-runner-secret"),
+          result: "fail",
+          summary: "[case=ws-retry exit=1] evidence-must-not-leak websocket retry test exited 1",
+        });
+        const baseObs = (yield* repo.listOutcomes({
+          recordId: matchingCandidate.id,
+          revision: matchingCandidate.revision,
+        }))[0]!;
+        yield* sim.recordObservation(operator, {
+          requestId: "evidence-must-not-leak-probe",
+          id: matchingCandidate.id,
+          model: "gpt-5.4",
+          providerInstanceId: ProviderInstanceId.make("target-runner-secret"),
+          result: "pass",
+          summary: "[case=ws-retry exit=0] evidence-must-not-leak websocket retry test exited 0",
+        });
+        const probeObs = (yield* repo.listOutcomes({
+          recordId: matchingCandidate.id,
+          revision: matchingCandidate.revision,
+        })).find((row) => row.result === "pass")!;
+        yield* repo.recordOutcome({
+          recordId: probeObs.recordId,
+          revision: probeObs.revision,
+          model: probeObs.model,
+          ...(probeObs.providerInstanceId === undefined
+            ? {}
+            : { providerInstanceId: probeObs.providerInstanceId }),
+          evidenceKey: probeObs.evidenceKey,
+          source: probeObs.source,
+          result: probeObs.result,
+          summary: probeObs.summary,
+          observedAt: DateTime.formatIso(
+            DateTime.add(DateTime.makeUnsafe(baseObs.observedAt), { seconds: 1 }),
+          ),
+        });
+        const matching = yield* sim.revise(operator, {
+          requestId: "mode-matching-promote",
+          id: matchingCandidate.id,
+          expectedRevision: matchingCandidate.revision,
+          mode: "update_in_place",
+          fields: { text: matchingCandidate.text },
+          promoteWith: {
+            baselineRequestId: "evidence-must-not-leak-base",
+            probeRequestId: "evidence-must-not-leak-probe",
           },
         });
         const filtered = yield* sim.create(operator, {
@@ -1004,7 +1053,7 @@ effectIt.live(
             domain: "coding",
           },
         });
-        const unrestricted = yield* sim.create(operator, {
+        const unrestrictedCandidate = yield* sim.create(operator, {
           requestId: "solo-unrestricted",
           scope: "project",
           projectId: projectA,
@@ -1012,6 +1061,57 @@ effectIt.live(
             text: "websocket unrestricted-solo-text",
             paths: ["apps/server/src/ws.ts"],
             domain: "coding",
+          },
+        });
+        const repo = yield* Repository.SimMemoryRepository;
+        yield* sim.recordObservation(operator, {
+          requestId: "solo-unrestricted-base",
+          id: unrestrictedCandidate.id,
+          model: "gpt-5.4",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          result: "fail",
+          summary: "[case=solo-ws-retry exit=1] solo unrestricted websocket retry exited 1",
+        });
+        const soloBase = (yield* repo.listOutcomes({
+          recordId: unrestrictedCandidate.id,
+          revision: unrestrictedCandidate.revision,
+        }))[0]!;
+        yield* sim.recordObservation(operator, {
+          requestId: "solo-unrestricted-probe",
+          id: unrestrictedCandidate.id,
+          model: "gpt-5.4",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          result: "pass",
+          summary: "[case=solo-ws-retry exit=0] solo unrestricted websocket retry exited 0",
+        });
+        const soloProbe = (yield* repo.listOutcomes({
+          recordId: unrestrictedCandidate.id,
+          revision: unrestrictedCandidate.revision,
+        })).find((row) => row.result === "pass")!;
+        yield* repo.recordOutcome({
+          recordId: soloProbe.recordId,
+          revision: soloProbe.revision,
+          model: soloProbe.model,
+          ...(soloProbe.providerInstanceId === undefined
+            ? {}
+            : { providerInstanceId: soloProbe.providerInstanceId }),
+          evidenceKey: soloProbe.evidenceKey,
+          source: soloProbe.source,
+          result: soloProbe.result,
+          summary: soloProbe.summary,
+          observedAt: DateTime.formatIso(
+            DateTime.add(DateTime.makeUnsafe(soloBase.observedAt), { seconds: 1 }),
+          ),
+        });
+        const unrestricted = yield* sim.revise(operator, {
+          requestId: "solo-unrestricted-promote",
+          id: unrestrictedCandidate.id,
+          expectedRevision: unrestrictedCandidate.revision,
+          mode: "update_in_place",
+          fields: { text: unrestrictedCandidate.text },
+          promoteWith: {
+            baselineRequestId: "solo-unrestricted-base",
+            probeRequestId: "solo-unrestricted-probe",
           },
         });
 
@@ -1141,6 +1241,69 @@ effectIt.live(
         expect(serialized).not.toContain("secret-bad-policy-evidence");
         expect(serialized).not.toContain("malformed-policy-lesson");
         expect(serialized).not.toContain("bad22222");
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+effectIt.live(
+  "excludes candidate lessons before strict scoring while counting candidate_policy in shadow and preserving legacy/shadow delivery",
+  () =>
+    Effect.gen(function* () {
+      const { root, layer } = yield* fixture;
+      yield* Effect.gen(function* () {
+        const sim = yield* Sim.SimMemoryService;
+        const candidate = yield* sim.create(operator, {
+          requestId: "candidate-strict-check",
+          scope: "project",
+          projectId: projectA,
+          fields: {
+            text: "websocket candidate-only-text",
+            roles: ["coder"],
+            paths: ["apps/server/src/ws.ts"],
+            domain: "coding",
+          },
+        });
+        expect(candidate.injectionPolicy).toEqual({ status: "candidate" });
+
+        const loader = createDelegatedRootContextLoader();
+        const request = {
+          root,
+          task: "fix apps/server/src/ws.ts websocket retry",
+          projectId: projectA,
+          role: "coder",
+          domain: "coding",
+        } as const;
+
+        const runWithMode = (env: Readonly<Record<string, string>>) =>
+          Effect.gen(function* () {
+            const logs: Array<unknown> = [];
+            const captureLogger = Logger.make(({ message }) => {
+              logs.push(message);
+            });
+            const selection = yield* loadPreinjectedRootContextWithSelection(loader, request).pipe(
+              Effect.provide(
+                Layer.mergeAll(
+                  ConfigProvider.layer(ConfigProvider.fromEnv({ env })),
+                  Logger.layer([captureLogger], { mergeWithExisting: false }),
+                ),
+              ),
+            );
+            return { selection, logs };
+          });
+
+        const legacyRun = yield* runWithMode({ [SIM_MEMORY_MODE_ENV]: "legacy" });
+        const shadowRun = yield* runWithMode({});
+        const strictRun = yield* runWithMode({ [SIM_MEMORY_MODE_ENV]: "strict" });
+
+        expect(legacyRun.selection.text).toContain("candidate-only-text");
+        expect(shadowRun.selection.text).toBe(legacyRun.selection.text);
+        expect(strictRun.selection.text).not.toContain("candidate-only-text");
+        expect(strictRun.selection.selectedSimMemory).toEqual([]);
+
+        const serialized = JSON.stringify(shadowRun.logs[0]);
+        expect(serialized).toContain('"candidate_policy":1');
+        expect(serialized).not.toContain("candidate-only-text");
+        expect(serialized).not.toContain(candidate.id);
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(NodeServices.layer)),
 );

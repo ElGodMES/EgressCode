@@ -1504,6 +1504,7 @@ describe("projectLessonOverlay shared storage primitives", () => {
             domain: "testing",
             rootCause: "Unverified edits broke CI",
             customVendorKey: "preserve-me",
+            injectionPolicy: { status: "candidate" },
           });
 
           // Seed file on disk was never modified.

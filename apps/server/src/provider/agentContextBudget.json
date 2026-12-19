@@ -12,6 +12,6 @@
   "delegatedPlannerTurn1WrapperBytes": 1946,
   "delegatedReviewerTurn1WrapperBytes": 2190,
   "hostEnvironmentGuidanceBytes": 219,
-  "mcpToolListJsonBytes": 70360,
+  "mcpToolListJsonBytes": 70788,
   "mixedTeamLeadPromptBytes": 3603
 }

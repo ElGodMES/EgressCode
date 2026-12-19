@@ -7,6 +7,7 @@ import {
 } from "@egresscode/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -2270,18 +2271,15 @@ it.live(
 );
 
 it.live(
-  "round-trips optional injectionPolicy through overlay, ledger present, revise, clear, and global scope",
+  "round-trips optional injectionPolicy through overlay, ledger present, promotion, graduated preservation, and global scope",
   () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const { sim, sourceOverlay } = yield* makeFixture();
+      const { sim, repo, sourceOverlay } = yield* makeFixture();
       const sourceCaller = { ...operator, projectIds: [source] };
       const initialPolicy = {
-        status: "active" as const,
+        status: "candidate" as const,
         providers: ["codex", "claude"],
-        evidence: ["test:SimMemoryRecovery.test.ts"],
-        lastVerified: "2026-12-01",
-        verifiedRevision: 1,
       };
       const created = yield* sim.create(sourceCaller, {
         requestId: "policy-create",
@@ -2310,17 +2308,68 @@ it.live(
       assert.deepEqual(listedRecord?.injectionPolicy, initialPolicy);
       assert.equal(listedRecord?.providerInstanceId, "source-provider");
 
+      yield* sim.recordObservation(sourceCaller, {
+        requestId: "policy-base-fail",
+        id: created.id,
+        model: "gpt-5.4",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        result: "fail",
+        summary: "[case=policy-roundtrip exit=1] policy round-trip test exited 1",
+      });
+      const baseRow = (yield* repo.listOutcomes({
+        recordId: created.id,
+        revision: created.revision,
+      }))[0]!;
+      yield* sim.recordObservation(sourceCaller, {
+        requestId: "policy-probe-pass",
+        id: created.id,
+        model: "gpt-5.4",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        result: "pass",
+        summary: "[case=policy-roundtrip exit=0] policy round-trip test exited 0",
+      });
+      const probeRow = (yield* repo.listOutcomes({
+        recordId: created.id,
+        revision: created.revision,
+      })).find((row) => row.result === "pass")!;
+      yield* repo.recordOutcome({
+        recordId: probeRow.recordId,
+        revision: probeRow.revision,
+        model: probeRow.model,
+        ...(probeRow.providerInstanceId === undefined
+          ? {}
+          : { providerInstanceId: probeRow.providerInstanceId }),
+        evidenceKey: probeRow.evidenceKey,
+        source: probeRow.source,
+        result: probeRow.result,
+        summary: probeRow.summary,
+        observedAt: DateTime.formatIso(
+          DateTime.add(DateTime.makeUnsafe(baseRow.observedAt), { seconds: 1 }),
+        ),
+      });
+      const promoted = yield* sim.revise(sourceCaller, {
+        requestId: "policy-promote",
+        id: created.id,
+        expectedRevision: created.revision,
+        mode: "update_in_place",
+        fields: { text: created.text },
+        promoteWith: {
+          baselineRequestId: "policy-base-fail",
+          probeRequestId: "policy-probe-pass",
+        },
+      });
+      assert.equal(promoted.injectionPolicy?.status, "active");
+      assert.equal(promoted.injectionPolicy?.verifiedRevision, 2);
+      assert.deepEqual(promoted.injectionPolicy?.providers, ["codex", "claude"]);
+
       const graduatedPolicy = {
         status: "graduated" as const,
         providers: ["codex"],
-        evidence: ["doc:promoted"],
-        lastVerified: "2026-12-02T12:30:00.000Z",
-        verifiedRevision: 2,
       };
       const revised = yield* sim.revise(sourceCaller, {
         requestId: "policy-revise",
         id: created.id,
-        expectedRevision: created.revision,
+        expectedRevision: promoted.revision,
         mode: "update_in_place",
         fields: {
           text: "Scoped policy lesson updated",
@@ -2334,24 +2383,24 @@ it.live(
       assert.deepEqual(revised.injectionPolicy, graduatedPolicy);
       assert.equal(revised.providerInstanceId, "source-provider");
 
-      const cleared = yield* sim.revise(sourceCaller, {
-        requestId: "policy-clear",
+      const omitted = yield* sim.revise(sourceCaller, {
+        requestId: "policy-omit-preserves-graduated",
         id: created.id,
         expectedRevision: revised.revision,
         mode: "update_in_place",
         fields: {
-          text: "Scoped policy lesson cleared",
+          text: "Scoped policy lesson omitted policy",
           providerInstanceId: ProviderInstanceId.make("source-provider"),
           domain: "coding",
           paths: ["apps/server/src/ws.ts"],
         },
       });
-      assert.isUndefined(cleared.injectionPolicy);
-      const clearedOverlay = parseLessonsDocument(yield* fs.readFileString(sourceOverlay), false);
-      const clearedEntry = clearedOverlay.lessons.find(
+      assert.deepEqual(omitted.injectionPolicy, graduatedPolicy);
+      const omittedOverlay = parseLessonsDocument(yield* fs.readFileString(sourceOverlay), false);
+      const omittedEntry = omittedOverlay.lessons.find(
         (entry) => entry.entry.id === created.lessonId,
       );
-      assert.isUndefined(clearedEntry?.rawMetadata?.injectionPolicy);
+      assert.deepEqual(omittedEntry?.rawMetadata?.injectionPolicy, graduatedPolicy);
 
       const globalRecord = yield* sim.create(operator, {
         requestId: "policy-global",
@@ -2363,7 +2412,6 @@ it.live(
           injectionPolicy: {
             status: "archived",
             providers: ["antigravity"],
-            verifiedRevision: 1,
           },
         },
       });
@@ -2373,7 +2421,6 @@ it.live(
       assert.deepEqual(globalListed?.injectionPolicy, {
         status: "archived",
         providers: ["antigravity"],
-        verifiedRevision: 1,
       });
       assert.equal(globalListed?.providerInstanceId, "origin-provider");
     }).pipe(Effect.provide(NodeServices.layer)),
@@ -2447,10 +2494,817 @@ it.live(
         fields: {
           text: "Lesson with repaired policy",
           domain: "coding",
-          injectionPolicy: { status: "active" },
+          injectionPolicy: { status: "candidate" },
         },
       });
-      assert.deepEqual(repaired.injectionPolicy, { status: "active" });
+      assert.deepEqual(repaired.injectionPolicy, { status: "candidate" });
       assert.isUndefined(repaired.injectionPolicyInvalid);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "enforces Phase 2 candidate default, rejects unverified active flags, promotes only from distinct same-revision manual fail->pass evidence, and preserves policy controls",
+  () =>
+    Effect.gen(function* () {
+      const { sim, repo, seed } = yield* makeFixture();
+      const fs = yield* FileSystem.FileSystem;
+      const sourceCaller = { ...operator, projectIds: [source] };
+      const providerCodex = ProviderInstanceId.make("codex");
+      const providerClaude = ProviderInstanceId.make("claude");
+
+      // Legacy policy-less seed entry remains grandfathered (no policy synthesized on list).
+      const legacyList = yield* sim.list(sourceCaller, { projectIds: [source] });
+      const legacyEntry = legacyList.records.find((r) => r.lessonId === "11223344");
+      assert.isDefined(legacyEntry);
+      assert.isUndefined(legacyEntry.injectionPolicy);
+
+      // New service create starts as candidate pending proof.
+      const created = yield* sim.create(sourceCaller, {
+        requestId: "p2-create",
+        scope: "project",
+        projectId: source,
+        fields: {
+          text: "Require manual fail then pass before strict activation",
+          domain: "coding",
+          roles: ["coder"],
+          paths: ["apps/server/src/ws.ts"],
+          severity: "high",
+          injectionPolicy: { status: "candidate", providers: ["codex"] } as never,
+        },
+      });
+      assert.deepEqual(created.injectionPolicy, { status: "candidate", providers: ["codex"] });
+
+      // Caller cannot supply active status or forged verification fields on create.
+      for (const forged of [
+        { status: "active" },
+        { status: "candidate", verifiedRevision: 1 },
+        { status: "candidate", lastVerified: "2026-12-01" },
+        { status: "candidate", evidence: ["obs:forged"] },
+      ]) {
+        const rejected = yield* sim
+          .create(sourceCaller, {
+            requestId: `p2-forged-${JSON.stringify(forged)}`,
+            scope: "project",
+            projectId: source,
+            fields: { text: "Forged policy", injectionPolicy: forged as never },
+          })
+          .pipe(Effect.flip);
+        assert.equal(rejected.reason, "invalid_input");
+      }
+
+      // Default create with omitted injectionPolicy also starts as candidate.
+      const defaultCreated = yield* sim.create(sourceCaller, {
+        requestId: "p2-default-create",
+        scope: "project",
+        projectId: source,
+        fields: { text: "Default candidate lesson", domain: "coding" },
+      });
+      assert.deepEqual(defaultCreated.injectionPolicy, { status: "candidate" });
+
+      // Ordinary revise on candidate or policy-less entry stays/starts candidate and rejects active flags.
+      const activeReviseErr = yield* sim
+        .revise(sourceCaller, {
+          requestId: "p2-ordinary-active",
+          id: created.id,
+          expectedRevision: created.revision,
+          mode: "update_in_place",
+          fields: {
+            text: created.text,
+            injectionPolicy: { status: "active" },
+          },
+        })
+        .pipe(Effect.flip);
+      assert.equal(activeReviseErr.reason, "invalid_input");
+
+      const legacyEdited = yield* sim.revise(sourceCaller, {
+        requestId: "p2-legacy-edit",
+        id: simLegacyRecordKey(source, "11223344"),
+        expectedRevision: 1,
+        mode: "update_in_place",
+        fields: { text: "Updated legacy seed text" },
+      });
+      assert.deepEqual(legacyEdited.injectionPolicy, { status: "candidate" });
+
+      // Record invalid/mismatched observations for promotion checks.
+      const baseFields = { text: created.text };
+      yield* Effect.provide(
+        Effect.gen(function* () {
+          // Baseline fail with blank/generic summary, then concrete fail.
+          yield* sim.recordObservation(sourceCaller, {
+            requestId: "p2-generic-fail",
+            id: created.id,
+            model: "gpt-5.4",
+            providerInstanceId: providerCodex,
+            result: "fail",
+            summary: "fail",
+          });
+          yield* sim.recordObservation(sourceCaller, {
+            requestId: "p2-base-fail",
+            id: created.id,
+            model: "gpt-5.4",
+            providerInstanceId: providerCodex,
+            result: "fail",
+            summary: "[case=ws-retry exit=1] websocket retry test returned exit code 1",
+          });
+        }),
+        Layer.empty,
+      );
+      // Same-ms pass tied with baseline fail must be rejected; use repo to insert exact timestamp tie and later pass.
+      const baseOutcomes = yield* repo.listOutcomes({
+        recordId: created.id,
+        revision: created.revision,
+      });
+      const baseRow = baseOutcomes.find((o) => o.summary.includes("exit code 1"))!;
+      const baseObservedAt = DateTime.makeUnsafe(baseRow.observedAt);
+      const laterIso = DateTime.formatIso(DateTime.add(baseObservedAt, { seconds: 1 }));
+      const earlierIso = DateTime.formatIso(DateTime.subtract(baseObservedAt, { seconds: 1 }));
+
+      // Same-requestId reuse, generic summary, wrong order, model/provider mismatch, missing provider, and shared auto outcome must fail.
+      const dupKeyErr = yield* sim
+        .revise(sourceCaller, {
+          requestId: "p2-promo-dup-key",
+          id: created.id,
+          expectedRevision: created.revision,
+          mode: "update_in_place",
+          fields: baseFields,
+          promoteWith: { baselineRequestId: "p2-base-fail", probeRequestId: " p2-base-fail " },
+        } as never)
+        .pipe(Effect.flip);
+      assert.equal(dupKeyErr.reason, "invalid_input");
+
+      // Record tied, earlier, wrong-provider, wrong-model, and valid probe passes directly with controlled observedAt.
+      const recordManualAt = (
+        requestId: string,
+        result: "pass" | "fail",
+        model: string,
+        providerInstanceId: ProviderInstanceId | undefined,
+        summary: string,
+        observedAt: string,
+      ) =>
+        Effect.gen(function* () {
+          const obs = yield* sim.recordObservation(sourceCaller, {
+            requestId,
+            id: created.id,
+            model,
+            ...(providerInstanceId === undefined ? {} : { providerInstanceId }),
+            result,
+            summary,
+          });
+          // Override timestamp via repo upsert to test exact ordering deterministically.
+          const rows = yield* repo.listOutcomes({
+            recordId: created.id,
+            revision: created.revision,
+          });
+          const row = rows.find((r) => r.summary === summary && r.result === result)!;
+          yield* repo.recordOutcome({
+            recordId: row.recordId,
+            revision: row.revision,
+            model: row.model,
+            ...(row.providerInstanceId === undefined
+              ? {}
+              : { providerInstanceId: row.providerInstanceId }),
+            evidenceKey: row.evidenceKey,
+            source: row.source,
+            result: row.result,
+            summary: row.summary,
+            observedAt,
+          });
+          return obs;
+        });
+
+      yield* recordManualAt(
+        "p2-tie-pass",
+        "pass",
+        "gpt-5.4",
+        providerCodex,
+        "[case=ws-retry exit=0] tied ms",
+        baseRow.observedAt,
+      );
+      yield* recordManualAt(
+        "p2-early-pass",
+        "pass",
+        "gpt-5.4",
+        providerCodex,
+        "[case=ws-retry exit=0] earlier",
+        earlierIso,
+      );
+      yield* recordManualAt(
+        "p2-wrong-provider",
+        "pass",
+        "gpt-5.4",
+        providerClaude,
+        "[case=ws-retry exit=0] claude",
+        laterIso,
+      );
+      yield* recordManualAt(
+        "p2-wrong-model",
+        "pass",
+        "gpt-5.4-mini",
+        providerCodex,
+        "[case=ws-retry exit=0] mini model",
+        laterIso,
+      );
+      yield* recordManualAt("p2-generic-pass", "pass", "gpt-5.4", providerCodex, "pass", laterIso);
+      yield* recordManualAt(
+        "p2-repeated-pass",
+        "pass",
+        "gpt-5.4",
+        providerCodex,
+        "passed passed",
+        laterIso,
+      );
+      yield* recordManualAt(
+        "p2-repeated-punct-pass",
+        "pass",
+        "gpt-5.4",
+        providerCodex,
+        "Passed. Passed!",
+        laterIso,
+      );
+      yield* recordManualAt(
+        "p2-repeated-underscore-pass",
+        "pass",
+        "gpt-5.4",
+        providerCodex,
+        "PASS_PASS",
+        laterIso,
+      );
+      yield* recordManualAt(
+        "p2-generic-pair-pass",
+        "pass",
+        "gpt-5.4",
+        providerCodex,
+        "passed / failed",
+        laterIso,
+      );
+      yield* recordManualAt(
+        "p2-generic-multi-pass",
+        "pass",
+        "gpt-5.4",
+        providerCodex,
+        "TEST passed, ok!",
+        laterIso,
+      );
+      yield* recordManualAt(
+        "p2-generic-na-pass",
+        "pass",
+        "gpt-5.4",
+        providerCodex,
+        "N/A, n/a — none",
+        laterIso,
+      );
+      yield* recordManualAt(
+        "p2-repeated-word-base",
+        "fail",
+        "gpt-5.4",
+        providerCodex,
+        "failed failed",
+        baseRow.observedAt,
+      );
+      yield* recordManualAt(
+        "p2-generic-repeat-base",
+        "fail",
+        "gpt-5.4",
+        providerCodex,
+        "FAILED, failed!",
+        baseRow.observedAt,
+      );
+      yield* recordManualAt(
+        "p2-generic-words-base",
+        "fail",
+        "gpt-5.4",
+        providerCodex,
+        "pass / fail ok",
+        baseRow.observedAt,
+      );
+      yield* recordManualAt(
+        "p2-probe-passed-label",
+        "pass",
+        "gpt-5.4",
+        providerCodex,
+        "Probe passed",
+        laterIso,
+      );
+      yield* recordManualAt(
+        "p2-probe-bare-stage",
+        "pass",
+        "gpt-5.4",
+        providerCodex,
+        "Probe check: result passed",
+        laterIso,
+      );
+      yield* recordManualAt(
+        "p2-probe-filler-stage",
+        "pass",
+        "gpt-5.4",
+        providerCodex,
+        "The probe has passed now",
+        laterIso,
+      );
+      yield* recordManualAt(
+        "p2-probe-single-descriptor",
+        "pass",
+        "gpt-5.4",
+        providerCodex,
+        "Probe passed: retry ok timeout",
+        laterIso,
+      );
+      yield* recordManualAt(
+        "p2-baseline-failed-label",
+        "fail",
+        "gpt-5.4",
+        providerCodex,
+        "Baseline failed",
+        baseRow.observedAt,
+      );
+      yield* recordManualAt(
+        "p2-baseline-bare-stage",
+        "fail",
+        "gpt-5.4",
+        providerCodex,
+        "Baseline test run: failed",
+        baseRow.observedAt,
+      );
+      yield* recordManualAt(
+        "p2-baseline-filler-stage",
+        "fail",
+        "gpt-5.4",
+        providerCodex,
+        "The baseline has failed again",
+        baseRow.observedAt,
+      );
+      yield* recordManualAt(
+        "p2-baseline-single-descriptor",
+        "fail",
+        "gpt-5.4",
+        providerCodex,
+        "Baseline failed: retry timeout",
+        baseRow.observedAt,
+      );
+      yield* recordManualAt(
+        "p2-same-summary-pass",
+        "pass",
+        "gpt-5.4",
+        providerCodex,
+        "[case=ws-retry exit=1] websocket retry test returned exit code 1",
+        laterIso,
+      );
+      // Shared automatic run outcome must be rejected even with same model/provider and later timestamp.
+      const autoRun = {
+        threadId: "thread-auto" as never,
+        runId: "run-auto" as never,
+        model: "gpt-5.4",
+        providerInstanceId: providerCodex,
+      };
+      yield* sim.recordInjection(autoRun, [created.id]).pipe(
+        Effect.provideService(Sim.SimMemoryAcceptedSelection, {
+          run: autoRun,
+          records: [{ recordId: created.id, revision: created.revision }],
+        }),
+      );
+      yield* sim.recordRunOutcome(autoRun, {
+        key: "auto-verify-pass",
+        source: "verify",
+        result: "pass",
+        summary: "[case=ws-retry exit=0] automatic verification passed",
+        at: laterIso,
+      });
+      yield* recordManualAt(
+        "p2-valid-pass",
+        "pass",
+        "gpt-5.4",
+        providerCodex,
+        "[case=ws-retry exit=0] passed after applying rule",
+        laterIso,
+      );
+      // Wrong record observation (on defaultCreated) must not promote created.
+      yield* sim.recordObservation(sourceCaller, {
+        requestId: "p2-other-record-pass",
+        id: defaultCreated.id,
+        model: "gpt-5.4",
+        providerInstanceId: providerCodex,
+        result: "pass",
+        summary: "[case=ws-retry exit=0] other record passed",
+      });
+
+      for (const [label, probeRequestId] of [
+        ["tie", "p2-tie-pass"],
+        ["earlier", "p2-early-pass"],
+        ["wrong-provider", "p2-wrong-provider"],
+        ["wrong-model", "p2-wrong-model"],
+        ["generic-pass", "p2-generic-pass"],
+        ["repeated-pass", "p2-repeated-pass"],
+        ["repeated-punct-pass", "p2-repeated-punct-pass"],
+        ["repeated-underscore-pass", "p2-repeated-underscore-pass"],
+        ["generic-pair-pass", "p2-generic-pair-pass"],
+        ["generic-multi-pass", "p2-generic-multi-pass"],
+        ["generic-na-pass", "p2-generic-na-pass"],
+        ["probe-passed-label", "p2-probe-passed-label"],
+        ["probe-bare-stage", "p2-probe-bare-stage"],
+        ["probe-filler-stage", "p2-probe-filler-stage"],
+        ["probe-single-descriptor", "p2-probe-single-descriptor"],
+        ["same-summary", "p2-same-summary-pass"],
+        ["other-record", "p2-other-record-pass"],
+        ["auto-run", "auto-verify-pass"],
+      ] as const) {
+        const err = yield* sim
+          .revise(sourceCaller, {
+            requestId: `p2-reject-${label}`,
+            id: created.id,
+            expectedRevision: created.revision,
+            mode: "update_in_place",
+            fields: baseFields,
+            promoteWith: { baselineRequestId: "p2-base-fail", probeRequestId },
+          } as never)
+          .pipe(Effect.flip);
+        assert.equal(err.reason, "invalid_input", `expected invalid_input for ${label}`);
+      }
+
+      for (const [label, baselineRequestId] of [
+        ["generic-base", "p2-generic-fail"],
+        ["repeated-word-base", "p2-repeated-word-base"],
+        ["generic-repeat-base", "p2-generic-repeat-base"],
+        ["generic-words-base", "p2-generic-words-base"],
+        ["baseline-failed-label", "p2-baseline-failed-label"],
+        ["baseline-bare-stage", "p2-baseline-bare-stage"],
+        ["baseline-filler-stage", "p2-baseline-filler-stage"],
+        ["baseline-single-descriptor", "p2-baseline-single-descriptor"],
+      ] as const) {
+        const err = yield* sim
+          .revise(sourceCaller, {
+            requestId: `p2-reject-${label}`,
+            id: created.id,
+            expectedRevision: created.revision,
+            mode: "update_in_place",
+            fields: baseFields,
+            promoteWith: { baselineRequestId, probeRequestId: "p2-valid-pass" },
+          } as never)
+          .pipe(Effect.flip);
+        assert.equal(err.reason, "invalid_input", `expected invalid_input for ${label}`);
+      }
+
+      // Unsupported edits, supersede mode, and caller injectionPolicy during promotion must fail.
+      for (const [label, overrides] of [
+        ["text-change", { fields: { text: "Changed text on promotion" } }],
+        ["domain-change", { fields: { text: created.text, domain: "ui" } }],
+        ["paths-clear", { fields: { text: created.text, paths: [] } }],
+        [
+          "caller-policy",
+          { fields: { text: created.text, injectionPolicy: { status: "active" } } },
+        ],
+        ["supersede-mode", { mode: "supersede" as const }],
+      ] as const) {
+        const err = yield* sim
+          .revise(sourceCaller, {
+            requestId: `p2-unsupported-${label}`,
+            id: created.id,
+            expectedRevision: created.revision,
+            mode: "update_in_place",
+            fields: baseFields,
+            promoteWith: { baselineRequestId: "p2-base-fail", probeRequestId: "p2-valid-pass" },
+            ...overrides,
+          } as never)
+          .pipe(Effect.flip);
+        assert.equal(err.reason, "invalid_input", `expected invalid_input for ${label}`);
+      }
+
+      // Valid promotion preserves fields/restrictions and server-stamps active, verifiedRevision, date, opaque evidence refs.
+      const promoteInput = {
+        requestId: "p2-promote-ok",
+        id: created.id,
+        expectedRevision: created.revision,
+        mode: "update_in_place" as const,
+        fields: { text: created.text },
+        promoteWith: { baselineRequestId: "p2-base-fail", probeRequestId: "p2-valid-pass" },
+      };
+      const promoted = yield* sim.revise(sourceCaller, promoteInput as never);
+      assert.equal(promoted.revision, 2);
+      assert.equal(promoted.status, "revised");
+      assert.equal(promoted.domain, "coding");
+      assert.deepEqual(promoted.roles, ["coder"]);
+      assert.deepEqual(promoted.paths, ["apps/server/src/ws.ts"]);
+      assert.equal(promoted.severity, "high");
+      assert.equal(promoted.injectionPolicy?.status, "active");
+      assert.equal(promoted.injectionPolicy?.verifiedRevision, 2);
+      assert.deepEqual(promoted.injectionPolicy?.providers, ["codex"]);
+      assert.match(promoted.injectionPolicy?.lastVerified ?? "", /^\d{4}-\d{2}-\d{2}$/);
+      assert.equal(promoted.injectionPolicy?.evidence?.length, 2);
+      const serializedPolicy = JSON.stringify(promoted.injectionPolicy);
+      assert.notInclude(serializedPolicy, "p2-base-fail");
+      assert.notInclude(serializedPolicy, "p2-valid-pass");
+      assert.notInclude(serializedPolicy, "ws-retry");
+      assert.notInclude(serializedPolicy, "exit code");
+      assert.notInclude(serializedPolicy, "applying rule");
+
+      // Exact replay is idempotent; reusing requestId with different promoteWith fails.
+      const replayed = yield* sim.revise(sourceCaller, promoteInput as never);
+      assert.deepEqual(replayed, promoted);
+      const conflictReplay = yield* sim
+        .revise(sourceCaller, {
+          ...promoteInput,
+          promoteWith: { baselineRequestId: "p2-base-fail", probeRequestId: "p2-wrong-model" },
+        } as never)
+        .pipe(Effect.flip);
+      assert.equal(conflictReplay.reason, "invalid_input");
+
+      // Moving a promoted project lesson to global bumps revision and never promotes global scope implicitly.
+      const movedGlobal = yield* sim.setScope(operator, {
+        requestId: "p2-move-global",
+        id: promoted.id,
+        expectedRevision: promoted.revision,
+        scope: "global",
+      });
+      assert.equal(movedGlobal.scope, "global");
+      assert.equal(movedGlobal.revision, 3);
+      assert.notEqual(movedGlobal.injectionPolicy?.verifiedRevision, movedGlobal.revision);
+
+      // Reusing old revision 1 observations on revision 3 must fail.
+      const staleProofErr = yield* sim
+        .revise(operator, {
+          requestId: "p2-stale-proof",
+          id: movedGlobal.id,
+          expectedRevision: movedGlobal.revision,
+          mode: "update_in_place",
+          fields: { text: movedGlobal.text },
+          promoteWith: { baselineRequestId: "p2-base-fail", probeRequestId: "p2-valid-pass" },
+        } as never)
+        .pipe(Effect.flip);
+      assert.equal(staleProofErr.reason, "invalid_input");
+
+      // Ordinary content edit demotes back to candidate while preserving providers and clearing stale proof.
+      const edited = yield* sim.revise(operator, {
+        requestId: "p2-edit-after-promote",
+        id: movedGlobal.id,
+        expectedRevision: movedGlobal.revision,
+        mode: "update_in_place",
+        fields: { text: "Edited text requires fresh evidence" },
+      });
+      assert.deepEqual(edited.injectionPolicy, { status: "candidate", providers: ["codex"] });
+
+      // Archived/graduated controls survive omitted injectionPolicy on revise and supersede, and block direct promotion.
+      const archived = yield* sim.create(operator, {
+        requestId: "p2-create-archived",
+        scope: "global",
+        fields: {
+          text: "Archived policy rule",
+          injectionPolicy: { status: "archived", providers: ["codex"] },
+        },
+      });
+      const archivedEdited = yield* sim.revise(operator, {
+        requestId: "p2-archived-edit-omit",
+        id: archived.id,
+        expectedRevision: archived.revision,
+        mode: "update_in_place",
+        fields: { text: "Archived policy rule edited" },
+      });
+      assert.deepEqual(archivedEdited.injectionPolicy, {
+        status: "archived",
+        providers: ["codex"],
+      });
+      const archivedSuperseded = yield* sim.revise(operator, {
+        requestId: "p2-archived-supersede-omit",
+        id: archivedEdited.id,
+        expectedRevision: archivedEdited.revision,
+        mode: "supersede",
+        fields: { text: "Archived policy rule replaced" },
+      });
+      assert.deepEqual(archivedSuperseded.injectionPolicy, {
+        status: "archived",
+        providers: ["codex"],
+      });
+      const promoteArchivedErr = yield* sim
+        .revise(operator, {
+          requestId: "p2-promote-archived",
+          id: archivedSuperseded.id,
+          expectedRevision: archivedSuperseded.revision,
+          mode: "update_in_place",
+          fields: { text: archivedSuperseded.text },
+          promoteWith: { baselineRequestId: "p2-base-fail", probeRequestId: "p2-valid-pass" },
+        } as never)
+        .pipe(Effect.flip);
+      assert.equal(promoteArchivedErr.reason, "invalid_input");
+
+      // Seed file on disk must never be edited.
+      assert.equal(yield* fs.readFileString(seed), seeded);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "requires matching human-attested measurement prefixes for promotion while keeping ordinary observations unrestricted",
+  () =>
+    Effect.gen(function* () {
+      const { sim, repo } = yield* makeFixture();
+      const sourceCaller = { ...operator, projectIds: [source] };
+      const providerCodex = ProviderInstanceId.make("codex");
+      const maxCaseId = "a".repeat(64);
+      const tooLongCaseId = "a".repeat(65);
+      const maxSafeInt = String(Number.MAX_SAFE_INTEGER);
+      const unsafeInt = "9007199254740992";
+
+      const makeCandidate = (requestId: string, text: string) =>
+        sim.create(sourceCaller, {
+          requestId,
+          scope: "project",
+          projectId: source,
+          fields: { text, domain: "coding" },
+        });
+
+      const recordPair = (
+        recordId: string,
+        revision: number,
+        prefix: string,
+        baselineSummary: string,
+        probeSummary: string,
+      ) =>
+        Effect.gen(function* () {
+          const baselineRequestId = `${prefix}-base`;
+          const probeRequestId = `${prefix}-probe`;
+          const beforeBaseKeys = new Set(
+            (yield* repo.listOutcomes({ recordId, revision })).map((row) => row.evidenceKey),
+          );
+          yield* sim.recordObservation(sourceCaller, {
+            requestId: baselineRequestId,
+            id: recordId,
+            model: "gpt-5.4",
+            providerInstanceId: providerCodex,
+            result: "fail",
+            summary: baselineSummary,
+          });
+          const rowsAfterBase = yield* repo.listOutcomes({ recordId, revision });
+          const baseRow = rowsAfterBase.find((row) => !beforeBaseKeys.has(row.evidenceKey))!;
+          const beforeProbeKeys = new Set(rowsAfterBase.map((row) => row.evidenceKey));
+          const laterIso = DateTime.formatIso(
+            DateTime.add(DateTime.makeUnsafe(baseRow.observedAt), { seconds: 1 }),
+          );
+          yield* sim.recordObservation(sourceCaller, {
+            requestId: probeRequestId,
+            id: recordId,
+            model: "gpt-5.4",
+            providerInstanceId: providerCodex,
+            result: "pass",
+            summary: probeSummary,
+          });
+          const rowsAfterProbe = yield* repo.listOutcomes({ recordId, revision });
+          const probeRow = rowsAfterProbe.find((row) => !beforeProbeKeys.has(row.evidenceKey))!;
+          yield* repo.recordOutcome({
+            recordId: probeRow.recordId,
+            revision: probeRow.revision,
+            model: probeRow.model,
+            ...(probeRow.providerInstanceId === undefined
+              ? {}
+              : { providerInstanceId: probeRow.providerInstanceId }),
+            evidenceKey: probeRow.evidenceKey,
+            source: probeRow.source,
+            result: probeRow.result,
+            summary: probeRow.summary,
+            observedAt: laterIso,
+          });
+          return { baselineRequestId, probeRequestId };
+        });
+
+      const target = yield* makeCandidate(
+        "pm-target",
+        "Require anchored measurement prefix before promotion",
+      );
+
+      const rejectedPairs = [
+        [
+          "generic-no-details",
+          "Baseline failed: no details available",
+          "Probe passed: no details available",
+        ],
+        [
+          "prefix-not-at-start-base",
+          "Baseline failed: [case=ws-retry exit=1]",
+          "[case=ws-retry exit=0]",
+        ],
+        [
+          "prefix-not-at-start-probe",
+          "[case=ws-retry exit=1]",
+          "Probe passed: [case=ws-retry exit=0]",
+        ],
+        [
+          "missing-space-after-bracket",
+          "[case=ws-retry exit=1]details",
+          "[case=ws-retry exit=0]details",
+        ],
+        ["missing-closing-bracket", "[case=ws-retry exit=1", "[case=ws-retry exit=0]"],
+        ["reversed-kv-order", "[exit=1 case=ws-retry]", "[case=ws-retry exit=0]"],
+        ["uppercase-case-key", "[CASE=ws-retry exit=1]", "[case=ws-retry exit=0]"],
+        ["uppercase-metric-key", "[case=ws-retry EXIT=1]", "[case=ws-retry exit=0]"],
+        ["singular-failure-metric", "[case=ws-retry failure=1]", "[case=ws-retry failure=0]"],
+        ["space-after-case-eq", "[case= ws-retry exit=1]", "[case=ws-retry exit=0]"],
+        ["space-after-metric-eq", "[case=ws-retry exit= 1]", "[case=ws-retry exit=0]"],
+        ["trailing-colon-in-bracket", "[case=ws-retry exit=1:]", "[case=ws-retry exit=0]"],
+        ["empty-case-id", "[case= exit=1]", "[case= exit=0]"],
+        ["punctuation-start-case-id", "[case=-ws exit=1]", "[case=-ws exit=0]"],
+        ["non-ascii-case-id", "[case=ws_ünicode exit=1]", "[case=ws_ünicode exit=0]"],
+        ["case-id-over-64", `[case=${tooLongCaseId} exit=1]`, `[case=${tooLongCaseId} exit=0]`],
+        ["negative-value", "[case=ws-retry exit=-1]", "[case=ws-retry exit=0]"],
+        ["plus-sign-value", "[case=ws-retry exit=+1]", "[case=ws-retry exit=0]"],
+        ["decimal-value", "[case=ws-retry exit=1.5]", "[case=ws-retry exit=0]"],
+        ["leading-zero-baseline", "[case=ws-retry exit=01]", "[case=ws-retry exit=0]"],
+        ["double-zero-probe", "[case=ws-retry exit=1]", "[case=ws-retry exit=00]"],
+        ["unsafe-int-baseline", `[case=ws-retry exit=${unsafeInt}]`, "[case=ws-retry exit=0]"],
+        ["zero-baseline", "[case=ws-retry exit=0] zero baseline", "[case=ws-retry exit=0]"],
+        ["nonzero-probe", "[case=ws-retry exit=2]", "[case=ws-retry exit=1] still failing"],
+        [
+          "reversed-results",
+          "[case=ws-retry exit=0] reversed baseline",
+          "[case=ws-retry exit=1] reversed probe",
+        ],
+        [
+          "different-case-id",
+          "[case=ws-retry exit=1] base",
+          "[case=ws-other exit=0] different case",
+        ],
+        ["case-id-case-mismatch", "[case=ws-retry exit=1] lower", "[case=WS-retry exit=0] upper"],
+        [
+          "metric-mismatch-exit-failures",
+          "[case=ws-retry exit=1] exit base",
+          "[case=ws-retry failures=0] failures probe",
+        ],
+        [
+          "metric-mismatch-failures-exit",
+          "[case=ws-retry failures=2] failures base",
+          "[case=ws-retry exit=0] exit probe",
+        ],
+      ] as const;
+
+      for (const [label, baselineSummary, probeSummary] of rejectedPairs) {
+        const pair = yield* recordPair(
+          target.id,
+          target.revision,
+          `pm-rej-${label}`,
+          baselineSummary,
+          probeSummary,
+        );
+        const err = yield* sim
+          .revise(sourceCaller, {
+            requestId: `pm-promote-rej-${label}`,
+            id: target.id,
+            expectedRevision: target.revision,
+            mode: "update_in_place",
+            fields: { text: target.text },
+            promoteWith: pair,
+          })
+          .pipe(Effect.flip);
+        assert.equal(err.reason, "invalid_input", `expected invalid_input for ${label}`);
+      }
+
+      // Ordinary observations remain unrestricted (no measurement prefix required).
+      const freeformObs = yield* sim.recordObservation(sourceCaller, {
+        requestId: "pm-freeform-note",
+        id: target.id,
+        model: "gpt-5.4",
+        providerInstanceId: providerCodex,
+        result: "note",
+        summary: "Baseline failed: no details available",
+      });
+      assert.equal(freeformObs.revision, target.revision);
+
+      // Valid minimal exit pair (no human details) promotes.
+      const exitNoDetails = yield* makeCandidate(
+        "pm-valid-exit-min",
+        "Exit metric promotion without trailing details",
+      );
+      const exitPair = yield* recordPair(
+        exitNoDetails.id,
+        exitNoDetails.revision,
+        "pm-exit-min",
+        "[case=ws-retry exit=1]",
+        "[case=ws-retry exit=0]",
+      );
+      const exitPromoted = yield* sim.revise(sourceCaller, {
+        requestId: "pm-promote-exit-min",
+        id: exitNoDetails.id,
+        expectedRevision: exitNoDetails.revision,
+        mode: "update_in_place",
+        fields: { text: exitNoDetails.text },
+        promoteWith: exitPair,
+      });
+      assert.equal(exitPromoted.injectionPolicy?.status, "active");
+
+      // Valid failures pair with human details and boundary case ID/integer values promotes.
+      const failuresCandidate = yield* makeCandidate(
+        "pm-valid-failures",
+        "Failures metric promotion with boundary case ID and max safe integer",
+      );
+      const failuresPair = yield* recordPair(
+        failuresCandidate.id,
+        failuresCandidate.revision,
+        "pm-failures-max",
+        `[case=${maxCaseId} failures=${maxSafeInt}] baseline failures`,
+        `[case=${maxCaseId} failures=0] probe passed`,
+      );
+      const failuresPromoted = yield* sim.revise(sourceCaller, {
+        requestId: "pm-promote-failures",
+        id: failuresCandidate.id,
+        expectedRevision: failuresCandidate.revision,
+        mode: "update_in_place",
+        fields: { text: failuresCandidate.text },
+        promoteWith: failuresPair,
+      });
+      assert.equal(failuresPromoted.injectionPolicy?.status, "active");
     }).pipe(Effect.provide(NodeServices.layer)),
 );

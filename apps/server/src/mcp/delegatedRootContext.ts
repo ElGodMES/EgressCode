@@ -1431,6 +1431,7 @@ export type SimStrictFilterReason =
   | "inactive_lifecycle"
   | "role_mismatch"
   | "invalid_policy"
+  | "candidate_policy"
   | "inactive_policy"
   | "stale_verified_revision"
   | "provider_missing"
@@ -2089,6 +2090,7 @@ function strictEligibilityReason(
     const decoded = decodeSimInjectionPolicy(meta.injectionPolicy);
     if (Option.isNone(decoded)) return "invalid_policy";
     const policy = decoded.value;
+    if (policy.status === "candidate") return "candidate_policy";
     if (policy.status !== "active") return "inactive_policy";
     if (policy.verifiedRevision !== undefined) {
       const rawRevision = metadataNumber(meta.revision);
@@ -2950,6 +2952,7 @@ const SIM_STRICT_FILTER_REASON_ALLOWLIST: Readonly<Record<SimStrictFilterReason,
   inactive_lifecycle: true,
   role_mismatch: true,
   invalid_policy: true,
+  candidate_policy: true,
   inactive_policy: true,
   stale_verified_revision: true,
   provider_missing: true,

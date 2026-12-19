@@ -474,7 +474,11 @@ interface LessonReadEntry extends LessonTags, LessonSimMetadata {
 }
 
 const visibleSimMetadata = (entry: LessonEntry): LessonSimMetadata => {
-  const { suppressed: _suppressed, ...visible } = parseLessonSimMetadata(entry.extraMetadata);
+  const {
+    suppressed: _suppressed,
+    injectionPolicy: _injectionPolicy,
+    ...visible
+  } = parseLessonSimMetadata(entry.extraMetadata);
   return visible;
 };
 
@@ -1091,10 +1095,40 @@ const handlers = {
                 providerInstanceId: _providerInstanceId,
                 ...evidence
               } = simMetadata ?? {};
+              const existingPolicy = parseLessonSimMetadata(existing.extraMetadata).injectionPolicy;
+              const existingPaths = new Set(existing.entry.paths ?? []);
+              const existingRoles = existing.entry.roles ?? [];
+              const metadataChanged =
+                mergedPaths.length !== existingPaths.size ||
+                mergedPaths.some((item) => !existingPaths.has(item)) ||
+                mergedRoles.length !== existingRoles.length ||
+                mergedRoles.some((item, index) => item !== existingRoles[index]) ||
+                severity !== existing.entry.severity ||
+                Object.entries(evidence).some(
+                  ([key, value]) => existing.extraMetadata?.[key] !== value,
+                );
+              const hasRawInjectionPolicy =
+                existing.extraMetadata !== undefined &&
+                Object.hasOwn(existing.extraMetadata, "injectionPolicy") &&
+                existing.extraMetadata.injectionPolicy !== undefined;
+              const demotedPolicy =
+                metadataChanged &&
+                (existingPolicy?.status === "active" ||
+                  (existingPolicy === undefined && !hasRawInjectionPolicy))
+                  ? {
+                      injectionPolicy: {
+                        status: "candidate" as const,
+                        ...(existingPolicy?.providers !== undefined &&
+                        existingPolicy.providers.length > 0
+                          ? { providers: existingPolicy.providers }
+                          : {}),
+                      },
+                    }
+                  : {};
               const mergedExtraMetadata =
-                Object.keys(evidence).length === 0
+                Object.keys(evidence).length === 0 && Object.keys(demotedPolicy).length === 0
                   ? existing.extraMetadata
-                  : { ...existing.extraMetadata, ...evidence };
+                  : { ...existing.extraMetadata, ...evidence, ...demotedPolicy };
               const updated: LessonEntry = {
                 ...existing.entry,
                 updatedAt,
@@ -1131,10 +1165,11 @@ const handlers = {
               input.providerInstanceId !== undefined || sourceProvider === undefined
                 ? simMetadata
                 : { ...simMetadata, providerInstanceId: sourceProvider };
-            const creationMetadata =
-              creationId === undefined
-                ? providerMetadata
-                : { ...providerMetadata, [LESSON_CREATION_ID]: creationId };
+            const creationMetadata = {
+              ...providerMetadata,
+              ...(creationId === undefined ? {} : { [LESSON_CREATION_ID]: creationId }),
+              injectionPolicy: { status: "candidate" as const },
+            };
             const id = allocateLessonId(lessonText, snapshot.merged);
             const lesson: LessonEntry = {
               id,
@@ -1145,13 +1180,11 @@ const handlers = {
               ...(lessonRoles.length > 0 ? { roles: lessonRoles } : {}),
               ...(lessonPaths.length > 0 ? { paths: lessonPaths } : {}),
               ...(lessonSeverity !== undefined ? { severity: lessonSeverity } : {}),
-              ...(creationMetadata !== undefined ? { extraMetadata: creationMetadata } : {}),
+              extraMetadata: creationMetadata,
             };
-            const nextContent = applyLessonInsert(
-              snapshot.stored,
-              lesson,
-              creationMetadata !== undefined ? { extraMetadata: creationMetadata } : {},
-            );
+            const nextContent = applyLessonInsert(snapshot.stored, lesson, {
+              extraMetadata: creationMetadata,
+            });
             const content =
               !snapshot.overlay.exists && nextContent.length > 0 && !nextContent.endsWith("\n")
                 ? `${nextContent}\n`
@@ -1264,6 +1297,7 @@ const handlers = {
         const { projectId, caller } = yield* lessonSimMemoryCaller();
         const paths = yield* normalizeInputPaths(input.paths);
         const roles = normalizeLessonRoles(input.roles ?? []);
+        const isPromotion = input.promoteWith !== undefined;
         const fields = yield* decodeSimMemoryFields({
           text: input.text,
           rootCause: input.rootCause,
@@ -1274,8 +1308,15 @@ const handlers = {
           providerInstanceId: input.providerInstanceId,
           domain: input.domain,
           problemGroup: input.problemGroup,
-          ...(roles.length > 0 ? { roles } : {}),
-          ...(paths.length > 0 ? { paths } : {}),
+          ...(isPromotion
+            ? {
+                ...(input.roles !== undefined ? { roles } : {}),
+                ...(input.paths !== undefined ? { paths } : {}),
+              }
+            : {
+                ...(roles.length > 0 ? { roles } : {}),
+                ...(paths.length > 0 ? { paths } : {}),
+              }),
           ...(input.severity !== undefined ? { severity: input.severity } : {}),
         });
         const revisionInput = yield* decodeSimMemoryReviseInput({
@@ -1287,11 +1328,13 @@ const handlers = {
               expectedRevision: input.expectedRevision,
               mode: input.mode,
               fields,
+              ...(isPromotion ? { promoteWith: input.promoteWith } : {}),
             }),
           id: simMemoryTargetId(input.id, projectId),
           expectedRevision: input.expectedRevision,
           mode: input.mode,
           fields,
+          ...(isPromotion ? { promoteWith: input.promoteWith } : {}),
         }).pipe(
           Effect.mapError(
             () =>

@@ -1,4 +1,5 @@
 import {
+  normalizeSimMemoryText,
   PositiveInt,
   ProjectId,
   SimInjectionPolicy,
@@ -12,6 +13,7 @@ import {
   type SimMemoryCreateInput,
   type SimMemoryListInput,
   type SimMemoryListResult,
+  type SimMemoryPromoteWith,
   SimMemoryRecord,
   type SimMemoryRecordObservationInput,
   type SimMemoryReviseInput,
@@ -288,6 +290,140 @@ function digest(value: unknown): string {
         : item,
     ),
   );
+}
+
+const PROMOTION_MEASUREMENT_PREFIX =
+  /^\[case=([A-Za-z0-9][A-Za-z0-9._:/-]{0,63}) (exit|failures)=(0|[1-9][0-9]*)\](?:$| .+)/;
+
+const PROMOTION_SCALAR_FIELD_KEYS = [
+  "rootCause",
+  "rationale",
+  "predicted",
+  "observed",
+  "model",
+  "providerInstanceId",
+  "domain",
+  "problemGroup",
+  "severity",
+] as const;
+
+interface PromotionMeasurement {
+  readonly caseId: string;
+  readonly metric: "exit" | "failures";
+  readonly value: number;
+}
+
+function parsePromotionMeasurement(summary: string): PromotionMeasurement | undefined {
+  const match = PROMOTION_MEASUREMENT_PREFIX.exec(normalizeSimMemoryText(summary));
+  if (match === null) return undefined;
+  const value = Number(match[3]);
+  if (!Number.isSafeInteger(value)) return undefined;
+  return {
+    caseId: match[1]!,
+    metric: match[2] as "exit" | "failures",
+    value,
+  };
+}
+
+function hasValidPromotionMeasurements(baselineSummary: string, probeSummary: string): boolean {
+  const baseline = parsePromotionMeasurement(baselineSummary);
+  const probe = parsePromotionMeasurement(probeSummary);
+  if (baseline === undefined || probe === undefined) return false;
+  return (
+    baseline.caseId === probe.caseId &&
+    baseline.metric === probe.metric &&
+    baseline.value > 0 &&
+    probe.value === 0
+  );
+}
+
+function opaqueEvidenceRef(kind: "baseline" | "probe", requestKey: string): string {
+  return `obs:${kind}:${requestKey.slice(0, 16)}`;
+}
+
+function policyWithProviders(
+  status: SimInjectionPolicy["status"],
+  providers: SimInjectionPolicy["providers"],
+): SimInjectionPolicy {
+  return {
+    status,
+    ...(providers !== undefined && providers.length > 0 ? { providers } : {}),
+  };
+}
+
+function normalizeCallerPolicy(
+  policy: SimInjectionPolicy,
+): Result.Result<SimInjectionPolicy, SimMemoryError> {
+  if (
+    policy.status === "active" ||
+    policy.verifiedRevision !== undefined ||
+    policy.lastVerified !== undefined ||
+    policy.evidence !== undefined
+  ) {
+    return Result.fail(failure("invalid_input"));
+  }
+  return Result.succeed(policyWithProviders(policy.status, policy.providers));
+}
+
+function policyForCreate(
+  fields: SimMemoryFields,
+): Result.Result<SimInjectionPolicy, SimMemoryError> {
+  if (fields.injectionPolicy === undefined) {
+    return Result.succeed({ status: "candidate" });
+  }
+  return normalizeCallerPolicy(fields.injectionPolicy);
+}
+
+function policyForOrdinaryRevise(
+  currentPolicy: SimInjectionPolicy | undefined,
+  requestedPolicy: SimInjectionPolicy | undefined,
+): Result.Result<SimInjectionPolicy, SimMemoryError> {
+  if (requestedPolicy !== undefined) {
+    return normalizeCallerPolicy(requestedPolicy);
+  }
+  if (currentPolicy?.status === "graduated" || currentPolicy?.status === "archived") {
+    return Result.succeed(policyWithProviders(currentPolicy.status, currentPolicy.providers));
+  }
+  return Result.succeed(policyWithProviders("candidate", currentPolicy?.providers));
+}
+
+function sameStringSet(left: ReadonlyArray<string>, right: ReadonlyArray<string>): boolean {
+  const leftSet = new Set(left);
+  const rightSet = new Set(right);
+  return leftSet.size === rightSet.size && [...leftSet].every((value) => rightSet.has(value));
+}
+
+function assertFieldsUnchangedForPromotion(
+  inputFields: SimMemoryFields,
+  currentFields: SimMemoryFields,
+): Result.Result<void, SimMemoryError> {
+  if (inputFields.injectionPolicy !== undefined) {
+    return Result.fail(failure("invalid_input"));
+  }
+  if (normalizeSimMemoryText(inputFields.text) !== normalizeSimMemoryText(currentFields.text)) {
+    return Result.fail(failure("invalid_input"));
+  }
+  for (const key of PROMOTION_SCALAR_FIELD_KEYS) {
+    if (inputFields[key] !== undefined && inputFields[key] !== currentFields[key]) {
+      return Result.fail(failure("invalid_input"));
+    }
+  }
+  if (inputFields.roles !== undefined) {
+    const currentRoles = currentFields.roles ?? [];
+    if (
+      inputFields.roles.length !== currentRoles.length ||
+      inputFields.roles.some((role, index) => role !== currentRoles[index])
+    ) {
+      return Result.fail(failure("invalid_input"));
+    }
+  }
+  if (
+    inputFields.paths !== undefined &&
+    !sameStringSet(inputFields.paths, currentFields.paths ?? [])
+  ) {
+    return Result.fail(failure("invalid_input"));
+  }
+  return Result.succeed(undefined);
 }
 
 const bodyHash = (body: Body): string => digest(body);
@@ -1894,6 +2030,8 @@ const make = Effect.gen(function* () {
     const destination = projectDest(input);
     if (isSimError(destination)) return yield* destination;
     if (!canSee(caller, destination, true)) return yield* failure("unauthorized");
+    const initialPolicy = policyForCreate(input.fields);
+    if (Result.isFailure(initialPolicy)) return yield* initialPolicy.failure;
     const req = request("create", input, [destination]);
     return yield* runRequest(
       caller,
@@ -1906,7 +2044,11 @@ const make = Effect.gen(function* () {
           ...destination,
           id: recordKey(req.key),
           lessonId: lessonKey(req.key),
-          body: bodyWithFields(input.fields, undefined, updatedAt),
+          body: bodyWithFields(
+            { ...input.fields, injectionPolicy: initialPolicy.success },
+            undefined,
+            updatedAt,
+          ),
           status: "active",
           revision: 1,
           supersedesId: null,
@@ -1940,6 +2082,86 @@ const make = Effect.gen(function* () {
       }),
     );
   });
+
+  const validatePromotionEvidence = Effect.fn("SimMemoryService.validatePromotionEvidence")(
+    function* (current: LessonState, promoteWith: SimMemoryPromoteWith, updatedAt: string) {
+      const currentPolicy = current.body.fields.injectionPolicy;
+      if (
+        current.status === "retired" ||
+        currentPolicy?.status === "graduated" ||
+        currentPolicy?.status === "archived" ||
+        (currentPolicy?.status === "active" && currentPolicy.verifiedRevision === current.revision)
+      ) {
+        return yield* failure("invalid_input");
+      }
+      const baselineKey = digest(["request", promoteWith.baselineRequestId]);
+      const probeKey = digest(["request", promoteWith.probeRequestId]);
+      if (baselineKey === probeKey) return yield* failure("invalid_input");
+      const baselineEvidenceKey = `manual:${baselineKey}`;
+      const probeEvidenceKey = `manual:${probeKey}`;
+      const outcomes = yield* repo
+        .listOutcomes({ recordId: current.id, revision: current.revision })
+        .pipe(Effect.mapError(mapError));
+      const baselineMatches = outcomes.filter((row) => row.evidenceKey === baselineEvidenceKey);
+      const probeMatches = outcomes.filter((row) => row.evidenceKey === probeEvidenceKey);
+      if (baselineMatches.length !== 1 || probeMatches.length !== 1) {
+        return yield* failure("invalid_input");
+      }
+      const baseline = baselineMatches[0]!;
+      const probe = probeMatches[0]!;
+      if (
+        baseline.recordId !== current.id ||
+        baseline.revision !== current.revision ||
+        probe.recordId !== current.id ||
+        probe.revision !== current.revision ||
+        baseline.source !== "manual" ||
+        probe.source !== "manual" ||
+        baseline.threadId !== null ||
+        baseline.runId !== null ||
+        probe.threadId !== null ||
+        probe.runId !== null ||
+        baseline.result !== "fail" ||
+        probe.result !== "pass"
+      ) {
+        return yield* failure("invalid_input");
+      }
+      const baselineAt = Date.parse(baseline.observedAt);
+      const probeAt = Date.parse(probe.observedAt);
+      if (!Number.isFinite(baselineAt) || !Number.isFinite(probeAt) || probeAt <= baselineAt) {
+        return yield* failure("invalid_input");
+      }
+      if (!hasValidPromotionMeasurements(baseline.summary, probe.summary)) {
+        return yield* failure("invalid_input");
+      }
+      if (
+        baseline.model !== probe.model ||
+        baseline.providerInstanceId === undefined ||
+        probe.providerInstanceId === undefined ||
+        baseline.providerInstanceId !== probe.providerInstanceId
+      ) {
+        return yield* failure("invalid_input");
+      }
+      if (
+        currentPolicy?.providers !== undefined &&
+        currentPolicy.providers.length > 0 &&
+        !currentPolicy.providers.includes(baseline.providerInstanceId)
+      ) {
+        return yield* failure("invalid_input");
+      }
+      return {
+        status: "active",
+        ...(currentPolicy?.providers !== undefined && currentPolicy.providers.length > 0
+          ? { providers: currentPolicy.providers }
+          : {}),
+        evidence: [
+          opaqueEvidenceRef("baseline", baselineKey),
+          opaqueEvidenceRef("probe", probeKey),
+        ],
+        lastVerified: updatedAt.slice(0, 10),
+        verifiedRevision: current.revision + 1,
+      } satisfies SimInjectionPolicy;
+    },
+  );
 
   type Mutation =
     | { readonly kind: "revise"; readonly input: SimMemoryReviseInput }
@@ -1979,14 +2201,54 @@ const make = Effect.gen(function* () {
             ) {
               return yield* failure("revision_conflict");
             }
+            const isPromotion =
+              mutation.kind === "revise" && mutation.input.promoteWith !== undefined;
             if (
               current.body.injectionPolicyInvalid === true &&
-              (mutation.kind !== "revise" || mutation.input.fields.injectionPolicy === undefined)
+              (mutation.kind !== "revise" ||
+                isPromotion ||
+                mutation.input.fields.injectionPolicy === undefined)
             ) {
               return yield* failure("invalid_input");
             }
             const updatedAt = yield* now;
             const supersede = mutation.kind === "revise" && mutation.input.mode === "supersede";
+            let nextBody = current.body;
+            if (mutation.kind === "revise") {
+              if (mutation.input.promoteWith !== undefined) {
+                if (mutation.input.mode !== "update_in_place") {
+                  return yield* failure("invalid_input");
+                }
+                const unchanged = assertFieldsUnchangedForPromotion(
+                  mutation.input.fields,
+                  current.body.fields,
+                );
+                if (Result.isFailure(unchanged)) return yield* unchanged.failure;
+                const promotedPolicy = yield* validatePromotionEvidence(
+                  current,
+                  mutation.input.promoteWith,
+                  updatedAt,
+                );
+                nextBody = {
+                  ...current.body,
+                  fields: {
+                    ...current.body.fields,
+                    injectionPolicy: promotedPolicy,
+                  },
+                };
+              } else {
+                const revisedPolicy = policyForOrdinaryRevise(
+                  current.body.fields.injectionPolicy,
+                  mutation.input.fields.injectionPolicy,
+                );
+                if (Result.isFailure(revisedPolicy)) return yield* revisedPolicy.failure;
+                nextBody = bodyWithFields(
+                  { ...mutation.input.fields, injectionPolicy: revisedPolicy.success },
+                  supersede ? undefined : current.body,
+                  updatedAt,
+                );
+              }
+            }
             const next: LessonState = {
               ...current,
               ...to,
@@ -2001,11 +2263,7 @@ const make = Effect.gen(function* () {
                 : { revision: current.revision + 1 }),
               ...(mutation.kind === "revise"
                 ? {
-                    body: bodyWithFields(
-                      mutation.input.fields,
-                      supersede ? undefined : current.body,
-                      updatedAt,
-                    ),
+                    body: nextBody,
                     status:
                       current.status === "retired" && !supersede
                         ? ("retired" as const)

@@ -1188,7 +1188,7 @@ it.effect("ec_lesson_add appends under today's UTC date and a read returns it", 
         expect(onDisk).toContain("## 2026-11-18");
         expect(onDisk).toContain(`- ${lessonIdForText(normalized)} ${normalized}`);
         expect(onDisk).toContain(
-          `  <!-- ec_lesson: {"updatedAt":"${PINNED_ISO}","occurrences":1,"providerInstanceId":"codex"} -->`,
+          `  <!-- ec_lesson: {"updatedAt":"${PINNED_ISO}","occurrences":1,"providerInstanceId":"codex","injectionPolicy":{"status":"candidate"}} -->`,
         );
       }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: realRoot })));
     }),
@@ -1245,7 +1245,7 @@ it.effect(
           const bullets = onDisk.split("\n").filter((line) => line.startsWith("- "));
           expect(bullets).toHaveLength(1);
           expect(onDisk).toContain(
-            `  <!-- ec_lesson: {"updatedAt":"${laterIso}","occurrences":2,"model":"${source.model}","providerInstanceId":"${source.providerInstanceId}","rationale":"${rationale}"} -->`,
+            `  <!-- ec_lesson: {"updatedAt":"${laterIso}","occurrences":2,"model":"${source.model}","providerInstanceId":"${source.providerInstanceId}","injectionPolicy":{"status":"candidate"},"rationale":"${rationale}"} -->`,
           );
         }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: realRoot })));
       }),
@@ -1286,6 +1286,119 @@ it.effect("ec_lesson_add preserves unknown source attribution on a duplicate", (
       }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: root })));
     }),
   ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_lesson_add stages candidate policy on substantive edits to policy-less legacy seeds while preserving unchanged, malformed, archived, and graduated entries",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "ec-lesson-legacy-policy-",
+        });
+        const root = yield* fs.realPath(workspaceRoot);
+        const seedPath = path.join(root, ".agents", "lessons.md");
+        const pathsText = "Legacy seed lesson gaining paths.";
+        const rolesText = "Legacy seed lesson gaining roles.";
+        const unchangedText = "Legacy seed lesson staying unchanged.";
+        const malformedText = "Legacy lesson with malformed policy metadata.";
+        const archivedText = "Archived policy lesson gaining paths.";
+        const graduatedText = "Graduated policy lesson gaining paths.";
+        const pathsId = lessonIdForText(pathsText);
+        const rolesId = lessonIdForText(rolesText);
+        const unchangedId = lessonIdForText(unchangedText);
+        const malformedId = lessonIdForText(malformedText);
+        const archivedId = lessonIdForText(archivedText);
+        const graduatedId = lessonIdForText(graduatedText);
+        const seedContent = [
+          "## 2026-11-18",
+          `- ${pathsId} ${pathsText}`,
+          `- ${rolesId} ${rolesText}`,
+          `- ${unchangedId} ${unchangedText}`,
+          '  <!-- ec_lesson: {"paths":["apps/server/src/http.ts"]} -->',
+          `- ${malformedId} ${malformedText}`,
+          '  <!-- ec_lesson: {"injectionPolicy":"bogus"} -->',
+          `- ${archivedId} ${archivedText}`,
+          '  <!-- ec_lesson: {"injectionPolicy":{"status":"archived","providers":["codex"]}} -->',
+          `- ${graduatedId} ${graduatedText}`,
+          '  <!-- ec_lesson: {"injectionPolicy":{"status":"graduated","providers":["codex"]}} -->',
+          "",
+        ].join("\n");
+
+        yield* pinClock;
+        yield* fs.makeDirectory(path.join(root, ".agents"), { recursive: true });
+        yield* fs.writeFileString(seedPath, seedContent);
+
+        yield* Effect.gen(function* () {
+          const addedPaths = yield* call("ec_lesson_add", {
+            text: pathsText,
+            paths: ["apps/server/src/ws.ts"],
+          });
+          expect(addedPaths).toMatchObject({ deduplicated: true });
+          expect(addedPaths?.lesson).not.toHaveProperty("injectionPolicy");
+
+          const addedRoles = yield* call("ec_lesson_add", {
+            text: rolesText,
+            roles: ["coder"],
+          });
+          expect(addedRoles).toMatchObject({ deduplicated: true });
+          expect(addedRoles?.lesson).not.toHaveProperty("injectionPolicy");
+
+          const unchanged = yield* call("ec_lesson_add", {
+            text: unchangedText,
+            paths: ["apps/server/src/http.ts"],
+            model: "gpt-5",
+            providerInstanceId: "codex",
+          });
+          expect(unchanged).toMatchObject({ deduplicated: true });
+          expect(unchanged?.lesson).not.toHaveProperty("injectionPolicy");
+
+          const malformed = yield* call("ec_lesson_add", {
+            text: malformedText,
+            paths: ["apps/server/src/ws.ts"],
+          });
+          expect(malformed).toMatchObject({ deduplicated: true });
+          expect(malformed?.lesson).not.toHaveProperty("injectionPolicy");
+
+          const archived = yield* call("ec_lesson_add", {
+            text: archivedText,
+            paths: ["apps/server/src/ws.ts"],
+          });
+          expect(archived).toMatchObject({ deduplicated: true });
+          expect(archived?.lesson).not.toHaveProperty("injectionPolicy");
+
+          const graduated = yield* call("ec_lesson_add", {
+            text: graduatedText,
+            paths: ["apps/server/src/ws.ts"],
+          });
+          expect(graduated).toMatchObject({ deduplicated: true });
+          expect(graduated?.lesson).not.toHaveProperty("injectionPolicy");
+
+          expect(yield* fs.readFileString(seedPath)).toBe(seedContent);
+
+          const parsedOverlay = parseLessonsDocument(
+            yield* fs.readFileString(yield* overlayPath(root)),
+            false,
+          );
+          const policyFor = (id: string) =>
+            parsedOverlay.lessons.find((item) => item.entry.id === id)?.rawMetadata;
+          expect(policyFor(pathsId)?.injectionPolicy).toEqual({ status: "candidate" });
+          expect(policyFor(rolesId)?.injectionPolicy).toEqual({ status: "candidate" });
+          expect(policyFor(unchangedId)).not.toHaveProperty("injectionPolicy");
+          expect(policyFor(malformedId)?.injectionPolicy).toBe("bogus");
+          expect(policyFor(archivedId)?.injectionPolicy).toEqual({
+            status: "archived",
+            providers: ["codex"],
+          });
+          expect(policyFor(graduatedId)?.injectionPolicy).toEqual({
+            status: "graduated",
+            providers: ["codex"],
+          });
+        }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: root })));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("ec_lesson_add validates live caller even on an exact duplicate hit", () =>
