@@ -26,7 +26,7 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as Repository from "../persistence/SimMemoryRepository.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as Sim from "../simMemory/SimMemoryService.ts";
-import { teamScratchpadScope } from "../teamScratchpadStore.ts";
+import { mutateTeamChecklist, teamScratchpadScope } from "../teamScratchpadStore.ts";
 import {
   createDelegatedRootContextLoader,
   DELEGATED_ROOT_CONTEXT_MAX_BYTES,
@@ -1304,6 +1304,782 @@ effectIt.live(
         expect(serialized).toContain('"candidate_policy":1');
         expect(serialized).not.toContain("candidate-only-text");
         expect(serialized).not.toContain(candidate.id);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+effectIt.live(
+  "uses explicit taskFiles or trusted active coder assignedItem.files with prompt paths only for strict and shadow evaluation",
+  () =>
+    Effect.gen(function* () {
+      const { fs, path, root, layer } = yield* fixture;
+      const foreignRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-sim-foreign-" });
+      const fallbackRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-sim-fallback-" });
+      const targetRel = "apps/server/src/mcp/toolkits/lesson/handlers.ts";
+      const promptRel = "apps/server/src/ws.ts";
+      const siblingRel = "apps/web/src/sibling-secret.tsx";
+      const foreignRel = "apps/web/src/foreign-secret.tsx";
+      const fallbackRel = "apps/server/src/fallback-target.ts";
+      yield* fs.writeFileString(
+        path.join(root, ".agents", "lessons.md"),
+        [
+          "## 2026-12-05",
+          "- [hand1111] unique-handler-strict-advice",
+          `  <!-- ec_lesson: {"domain":"coding","roles":["coder"],"paths":["${targetRel}"]} -->`,
+          "## 2026-12-04",
+          "- [ws222222] unique-prompt-ws-advice",
+          `  <!-- ec_lesson: {"domain":"coding","roles":["coder"],"paths":["${promptRel}"]} -->`,
+          "## 2026-12-03",
+          "- [sib33333] unique-sibling-strict-advice",
+          `  <!-- ec_lesson: {"domain":"coding","roles":["coder"],"paths":["${siblingRel}"]} -->`,
+          "## 2026-12-02",
+          "- [for44444] unique-foreign-strict-advice",
+          `  <!-- ec_lesson: {"domain":"coding","roles":["coder"],"paths":["${foreignRel}"]} -->`,
+          "## 2026-12-01",
+          "- [fal55555] unique-fallback-strict-advice",
+          `  <!-- ec_lesson: {"domain":"coding","roles":["coder"],"paths":["${fallbackRel}"]} -->`,
+          "",
+        ].join("\n"),
+      );
+
+      const targetSpanNames = [
+        "DelegatedRootContext.loadPreinjectedRootContextWithSelection",
+        "DelegatedRootContext.loadWithSelection",
+      ] as const;
+      const forbiddenInShadow = [
+        "unique-handler-strict-advice",
+        "unique-prompt-ws-advice",
+        "unique-sibling-strict-advice",
+        "unique-foreign-strict-advice",
+        "unique-fallback-strict-advice",
+        targetRel,
+        promptRel,
+        siblingRel,
+        foreignRel,
+        fallbackRel,
+        "hand1111",
+        "ws222222",
+        "sib33333",
+        "for44444",
+        "fal55555",
+        root,
+        foreignRoot,
+        fallbackRoot,
+      ] as const;
+
+      yield* Effect.gen(function* () {
+        const teamScope = yield* teamScratchpadScope(ThreadId.make("thread:sim-strict-taskfiles"));
+        yield* mutateTeamChecklist(teamScope, {
+          action: "set",
+          items: [
+            {
+              id: "item-active",
+              text: "Check assigned handler",
+              status: "in_progress",
+              owner: "coder",
+              root,
+              files: [targetRel],
+            },
+            {
+              id: "item-sibling",
+              text: "Sibling work",
+              status: "in_progress",
+              owner: "coder",
+              root,
+              files: [siblingRel],
+            },
+            {
+              id: "item-foreign",
+              text: "Foreign root work",
+              status: "in_progress",
+              owner: "coder",
+              root: `${root}-sibling`,
+              files: [foreignRel],
+            },
+          ],
+        });
+
+        const loader = createDelegatedRootContextLoader();
+        const runCase = (
+          request: Omit<
+            Parameters<typeof loadPreinjectedRootContextWithSelection>[1],
+            "root" | "projectId"
+          > & { readonly root?: string },
+          env: Readonly<Record<string, string>>,
+        ) =>
+          Effect.gen(function* () {
+            const logs: Array<unknown> = [];
+            const spans: Array<Tracer.NativeSpan> = [];
+            const captureLogger = Logger.make(({ message }) => {
+              logs.push(message);
+            });
+            const tracer = Tracer.make({
+              span: (options) => {
+                const span = new Tracer.NativeSpan(options);
+                spans.push(span);
+                return span;
+              },
+            });
+            const selection = yield* loadPreinjectedRootContextWithSelection(loader, {
+              ...request,
+              root: request.root ?? root,
+              projectId: projectA,
+            }).pipe(
+              Effect.provide(
+                Layer.mergeAll(
+                  ConfigProvider.layer(ConfigProvider.fromEnv({ env })),
+                  Logger.layer([captureLogger], { mergeWithExisting: false }),
+                ),
+              ),
+              Effect.provideService(Tracer.Tracer, tracer),
+            );
+            const checklistReads = spans.filter(
+              (span) => span.name === "TeamScratchpadStore.readTeamChecklist",
+            ).length;
+            return { selection, logs, spans, checklistReads };
+          });
+
+        const expectShadowCounts = (
+          run: {
+            readonly logs: ReadonlyArray<unknown>;
+            readonly spans: ReadonlyArray<Tracer.NativeSpan>;
+          },
+          expected: {
+            readonly taskPathCount: number;
+            readonly strictKeptCount: number;
+            readonly pathMissing?: number;
+            readonly roleMismatch?: number;
+          },
+        ) => {
+          expect(run.logs).toHaveLength(1);
+          const serialized = JSON.stringify(run.logs[0]);
+          for (const forbidden of forbiddenInShadow) {
+            expect(serialized).not.toContain(forbidden);
+          }
+          const report = Array.isArray(run.logs[0])
+            ? (run.logs[0][1] as {
+                readonly taskPathCount?: number;
+                readonly strictKeptCount?: number;
+                readonly filteredByReason?: Record<string, number>;
+              })
+            : undefined;
+          expect(report?.taskPathCount).toBe(expected.taskPathCount);
+          expect(report?.strictKeptCount).toBe(expected.strictKeptCount);
+          if (expected.pathMissing !== undefined) {
+            expect(report?.filteredByReason?.path_missing).toBe(expected.pathMissing);
+          } else {
+            expect(report?.filteredByReason?.path_missing).toBeUndefined();
+          }
+          if (expected.roleMismatch !== undefined) {
+            expect(report?.filteredByReason?.role_mismatch).toBe(expected.roleMismatch);
+          }
+          for (const spanName of targetSpanNames) {
+            const span = run.spans.find((candidate) => candidate.name === spanName);
+            expect(span).toBeDefined();
+            expect(span?.attributes.get("simMemoryMode")).toBe("shadow");
+            expect(span?.attributes.get("simMemoryTaskPathCount")).toBe(expected.taskPathCount);
+            expect(span?.attributes.get("simMemoryStrictKeptCount")).toBe(expected.strictKeptCount);
+          }
+          for (const span of run.spans) {
+            for (const value of span.attributes.values()) {
+              for (const forbidden of forbiddenInShadow) {
+                expect(String(value)).not.toContain(forbidden);
+              }
+            }
+          }
+        };
+
+        // 1. Explicit taskFiles when task names no file (strict matches, legacy/shadow unchanged).
+        const bareReq = {
+          task: "Check the assigned file",
+          role: "coder",
+          domain: "coding",
+        } as const;
+        const legacyWithoutFiles = yield* runCase(bareReq, { [SIM_MEMORY_MODE_ENV]: "legacy" });
+        const legacyWithFiles = yield* runCase(
+          { ...bareReq, taskFiles: [targetRel] },
+          { [SIM_MEMORY_MODE_ENV]: "legacy" },
+        );
+        const shadowWithFiles = yield* runCase({ ...bareReq, taskFiles: [targetRel] }, {});
+        const strictWithFiles = yield* runCase(
+          { ...bareReq, taskFiles: [targetRel] },
+          { [SIM_MEMORY_MODE_ENV]: "strict" },
+        );
+
+        expect(legacyWithFiles.selection.text).toBe(legacyWithoutFiles.selection.text);
+        expect(legacyWithFiles.selection.selectedSimMemory).toEqual(
+          legacyWithoutFiles.selection.selectedSimMemory,
+        );
+        expect(shadowWithFiles.selection.text).toBe(legacyWithoutFiles.selection.text);
+        expect(shadowWithFiles.selection.selectedSimMemory).toEqual(
+          legacyWithoutFiles.selection.selectedSimMemory,
+        );
+        expect(shadowWithFiles.selection.selectedSimMemorySpans).toEqual(
+          legacyWithoutFiles.selection.selectedSimMemorySpans,
+        );
+        expect(shadowWithFiles.selection.preinjectedLessons).toEqual(
+          legacyWithoutFiles.selection.preinjectedLessons,
+        );
+        expect(strictWithFiles.selection.selectedSimMemory).toEqual([
+          { recordId: simLegacyRecordKey(projectA, "hand1111"), revision: 1 },
+        ]);
+        expectShadowCounts(shadowWithFiles, { taskPathCount: 2, strictKeptCount: 1 });
+
+        // 2. Trusted active coder assignedItem.files when taskFiles is omitted, reusing one checklist read.
+        const assignedReq = {
+          ...bareReq,
+          teamScope,
+          delegatedRole: "coder",
+          activeChecklistItemId: "item-active",
+        } as const;
+        const legacyAssigned = yield* runCase(assignedReq, { [SIM_MEMORY_MODE_ENV]: "legacy" });
+        const shadowAssigned = yield* runCase(assignedReq, {});
+        const strictAssigned = yield* runCase(assignedReq, { [SIM_MEMORY_MODE_ENV]: "strict" });
+        expect(strictAssigned.checklistReads).toBe(1);
+        expect(shadowAssigned.checklistReads).toBe(1);
+        expect(shadowAssigned.selection.text).toBe(legacyAssigned.selection.text);
+        expect(shadowAssigned.selection.selectedSimMemory).toEqual(
+          legacyAssigned.selection.selectedSimMemory,
+        );
+        expect(strictAssigned.selection.selectedSimMemory).toEqual([
+          { recordId: simLegacyRecordKey(projectA, "hand1111"), revision: 1 },
+        ]);
+        expectShadowCounts(shadowAssigned, { taskPathCount: 2, strictKeptCount: 1 });
+
+        // Explicit empty taskFiles overrides assignedItem.files.
+        const strictEmptyOverride = yield* runCase(
+          { ...assignedReq, taskFiles: [] },
+          { [SIM_MEMORY_MODE_ENV]: "strict" },
+        );
+        const shadowEmptyOverride = yield* runCase({ ...assignedReq, taskFiles: [] }, {});
+        expect(strictEmptyOverride.selection.selectedSimMemory).toEqual([]);
+        expectShadowCounts(shadowEmptyOverride, {
+          taskPathCount: 0,
+          strictKeptCount: 0,
+          pathMissing: 5,
+        });
+
+        // 3. Combined prompt path + explicit taskFiles (strict keeps both; legacy/shadow keep prompt-only).
+        const combinedReq = {
+          task: `fix ${promptRel} retry handling`,
+          role: "coder",
+          domain: "coding",
+          taskFiles: [targetRel],
+        } as const;
+        const legacyPromptOnly = yield* runCase(
+          { task: combinedReq.task, role: "coder", domain: "coding" },
+          { [SIM_MEMORY_MODE_ENV]: "legacy" },
+        );
+        const shadowCombined = yield* runCase(combinedReq, {});
+        const strictCombined = yield* runCase(combinedReq, { [SIM_MEMORY_MODE_ENV]: "strict" });
+        expect(shadowCombined.selection.text).toBe(legacyPromptOnly.selection.text);
+        expect(shadowCombined.selection.selectedSimMemory).toEqual(
+          legacyPromptOnly.selection.selectedSimMemory,
+        );
+        expect(shadowCombined.selection.selectedSimMemory[0]).toEqual({
+          recordId: simLegacyRecordKey(projectA, "ws222222"),
+          revision: 1,
+        });
+        expect(
+          strictCombined.selection.selectedSimMemory.map((ref) => ref.recordId).toSorted(),
+        ).toEqual(
+          [
+            simLegacyRecordKey(projectA, "hand1111"),
+            simLegacyRecordKey(projectA, "ws222222"),
+          ].toSorted(),
+        );
+        expectShadowCounts(shadowCombined, { taskPathCount: 4, strictKeptCount: 2 });
+
+        // 4. Relative separators and in-root absolute paths normalize cleanly.
+        const winAbs = path.join(root, ...targetRel.split("/"));
+        const variantFiles = [
+          targetRel.replaceAll("/", "\\"),
+          `./${targetRel.replaceAll("/", "\\")}`.replace("src\\", "src/"),
+          winAbs,
+          winAbs.replaceAll("\\", "/"),
+          ...(path.sep === "\\" ? [winAbs.toUpperCase()] : []),
+        ];
+        for (const candidate of variantFiles) {
+          const strictVariant = yield* runCase(
+            { ...bareReq, taskFiles: [candidate] },
+            { [SIM_MEMORY_MODE_ENV]: "strict" },
+          );
+          const shadowVariant = yield* runCase({ ...bareReq, taskFiles: [candidate] }, {});
+          expect(strictVariant.selection.selectedSimMemory).toEqual([
+            { recordId: simLegacyRecordKey(projectA, "hand1111"), revision: 1 },
+          ]);
+          expectShadowCounts(shadowVariant, { taskPathCount: 2, strictKeptCount: 1 });
+        }
+
+        // 5. Foreign, outside, sibling-prefix, traversal, URL, drive-relative, drive-rooted, home, and UNC paths are rejected.
+        const rejectedFiles = [
+          "../outside/handlers.ts",
+          "apps/../../outside/handlers.ts",
+          "apps/server/../server/src/mcp/toolkits/lesson/handlers.ts",
+          `${root}${path.sep}apps${path.sep}..${path.sep}apps${path.sep}${targetRel.replaceAll("/", path.sep)}`,
+          path.join(foreignRoot, ...targetRel.split("/")),
+          `${root}-sibling/${targetRel}`,
+          "Z:\\other-drive\\apps\\server\\src\\mcp\\toolkits\\lesson\\handlers.ts",
+          "C:apps/server/src/mcp/toolkits/lesson/handlers.ts",
+          "\\apps\\server\\src\\mcp\\toolkits\\lesson\\handlers.ts",
+          "\\\\evil\\share\\apps\\server\\src\\mcp\\toolkits\\lesson\\handlers.ts",
+          "~/apps/server/src/mcp/toolkits/lesson/handlers.ts",
+          `file:///${targetRel}`,
+          "/foreign/root/apps/server/src/mcp/toolkits/lesson/handlers.ts",
+          ".",
+          "apps",
+        ];
+        const strictRejected = yield* runCase(
+          { ...bareReq, taskFiles: rejectedFiles },
+          { [SIM_MEMORY_MODE_ENV]: "strict" },
+        );
+        const shadowRejected = yield* runCase({ ...bareReq, taskFiles: rejectedFiles }, {});
+        expect(strictRejected.selection.selectedSimMemory).toEqual([]);
+        expect(strictRejected.selection.text ?? "").not.toContain("unique-handler-strict-advice");
+        expectShadowCounts(shadowRejected, {
+          taskPathCount: 0,
+          strictKeptCount: 0,
+          pathMissing: 5,
+        });
+
+        // 6. Non-coder, omitPeerNotes, foreign item, missing activeId, and solo never inherit assignedItem.files.
+        for (const [req, expectedReason] of [
+          [{ ...assignedReq, role: "reviewer", delegatedRole: "reviewer" }, "role_mismatch"],
+          [{ ...assignedReq, role: "planner", delegatedRole: "planner" }, "role_mismatch"],
+          [{ ...assignedReq, omitPeerNotes: true }, "path_missing"],
+          [{ ...assignedReq, activeChecklistItemId: "item-foreign" }, "path_missing"],
+          [{ ...assignedReq, activeChecklistItemId: undefined }, "path_missing"],
+        ] as const) {
+          const strictDenied = yield* runCase(req, { [SIM_MEMORY_MODE_ENV]: "strict" });
+          const shadowDenied = yield* runCase(req, {});
+          expect(strictDenied.selection.selectedSimMemory).toEqual([]);
+          expectShadowCounts(shadowDenied, {
+            taskPathCount: 0,
+            strictKeptCount: 0,
+            ...(expectedReason === "role_mismatch" ? { roleMismatch: 5 } : { pathMissing: 5 }),
+          });
+        }
+
+        // Solo performs zero checklist reads and ignores fallbackRoot for explicit taskFiles.
+        const fallbackAbs = path.join(fallbackRoot, ...fallbackRel.split("/"));
+        const nonSoloFallback = yield* runCase(
+          { ...bareReq, fallbackRoot, taskFiles: [fallbackAbs] },
+          { [SIM_MEMORY_MODE_ENV]: "strict" },
+        );
+        expect(nonSoloFallback.selection.selectedSimMemory).toEqual([
+          { recordId: simLegacyRecordKey(projectA, "fal55555"), revision: 1 },
+        ]);
+        const soloRun = yield* runCase(
+          {
+            ...assignedReq,
+            fallbackRoot,
+            solo: true,
+            taskFiles: [fallbackAbs],
+          },
+          { [SIM_MEMORY_MODE_ENV]: "strict" },
+        );
+        expect(soloRun.checklistReads).toBe(0);
+        expect(soloRun.selection.selectedSimMemory).toEqual([]);
+        const soloAssignedOnly = yield* runCase(
+          { ...assignedReq, solo: true },
+          { [SIM_MEMORY_MODE_ENV]: "strict" },
+        );
+        expect(soloAssignedOnly.checklistReads).toBe(0);
+        expect(soloAssignedOnly.selection.selectedSimMemory).toEqual([]);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+effectIt.live(
+  "accepts structured workspace-relative and in-root taskFiles containing $, spaces, and brackets",
+  () =>
+    Effect.gen(function* () {
+      const { fs, path, root, layer } = yield* fixture;
+      const foreignRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-sim-struct-foreign-" });
+      const dollarRel = "apps/web/src/routes/_chat.$environmentId.$threadId.tsx";
+      const spaceRel = "apps/web/src/my routes/chat view.tsx";
+      const bracketRel = "apps/web/src/routes/[environmentId]/[threadId].tsx";
+      const simpleRel = "apps/web/src/routes/simple.tsx";
+      yield* fs.writeFileString(
+        path.join(root, ".agents", "lessons.md"),
+        [
+          "## 2026-12-05",
+          "- [dlar1111] unique-dollar-route-advice",
+          `  <!-- ec_lesson: {"domain":"coding","roles":["coder"],"paths":["${dollarRel}"]} -->`,
+          "## 2026-12-04",
+          "- [spac2222] unique-space-route-advice",
+          `  <!-- ec_lesson: {"domain":"coding","roles":["coder"],"paths":["${spaceRel}"]} -->`,
+          "## 2026-12-03",
+          "- [brkt3333] unique-bracket-route-advice",
+          `  <!-- ec_lesson: {"domain":"coding","roles":["coder"],"paths":["${bracketRel}"]} -->`,
+          "## 2026-12-02",
+          "- [simp4444] unique-simple-route-advice",
+          `  <!-- ec_lesson: {"domain":"coding","roles":["coder"],"paths":["${simpleRel}"]} -->`,
+          "",
+        ].join("\n"),
+      );
+
+      const forbiddenInShadow = [
+        "unique-dollar-route-advice",
+        "unique-space-route-advice",
+        "unique-bracket-route-advice",
+        "unique-simple-route-advice",
+        dollarRel,
+        spaceRel,
+        bracketRel,
+        simpleRel,
+        "dlar1111",
+        "spac2222",
+        "brkt3333",
+        "simp4444",
+        root,
+        foreignRoot,
+      ] as const;
+      const targetSpanNames = [
+        "DelegatedRootContext.loadPreinjectedRootContextWithSelection",
+        "DelegatedRootContext.loadWithSelection",
+      ] as const;
+
+      yield* Effect.gen(function* () {
+        const loader = createDelegatedRootContextLoader();
+        const bareReq = {
+          task: "Check the assigned route file",
+          role: "coder",
+          domain: "coding",
+          root,
+          projectId: projectA,
+        } as const;
+        const runCase = (taskFiles: ReadonlyArray<string>, env: Readonly<Record<string, string>>) =>
+          Effect.gen(function* () {
+            const logs: Array<unknown> = [];
+            const spans: Array<Tracer.NativeSpan> = [];
+            const captureLogger = Logger.make(({ message }) => {
+              logs.push(message);
+            });
+            const tracer = Tracer.make({
+              span: (options) => {
+                const span = new Tracer.NativeSpan(options);
+                spans.push(span);
+                return span;
+              },
+            });
+            const selection = yield* loadPreinjectedRootContextWithSelection(loader, {
+              ...bareReq,
+              taskFiles,
+            }).pipe(
+              Effect.provide(
+                Layer.mergeAll(
+                  ConfigProvider.layer(ConfigProvider.fromEnv({ env })),
+                  Logger.layer([captureLogger], { mergeWithExisting: false }),
+                ),
+              ),
+              Effect.provideService(Tracer.Tracer, tracer),
+            );
+            return { selection, logs, spans };
+          });
+
+        const expectShadowCounts = (
+          run: {
+            readonly logs: ReadonlyArray<unknown>;
+            readonly spans: ReadonlyArray<Tracer.NativeSpan>;
+          },
+          expected: {
+            readonly taskPathCount: number;
+            readonly strictKeptCount: number;
+            readonly pathMissing?: number;
+          },
+        ) => {
+          expect(run.logs).toHaveLength(1);
+          const serialized = JSON.stringify(run.logs[0]);
+          for (const forbidden of forbiddenInShadow) {
+            expect(serialized).not.toContain(forbidden);
+          }
+          const report = Array.isArray(run.logs[0])
+            ? (run.logs[0][1] as {
+                readonly taskPathCount?: number;
+                readonly strictKeptCount?: number;
+                readonly filteredByReason?: Record<string, number>;
+              })
+            : undefined;
+          expect(report?.taskPathCount).toBe(expected.taskPathCount);
+          expect(report?.strictKeptCount).toBe(expected.strictKeptCount);
+          if (expected.pathMissing !== undefined) {
+            expect(report?.filteredByReason?.path_missing).toBe(expected.pathMissing);
+          } else {
+            expect(report?.filteredByReason?.path_missing).toBeUndefined();
+          }
+          for (const spanName of targetSpanNames) {
+            const span = run.spans.find((candidate) => candidate.name === spanName);
+            expect(span).toBeDefined();
+            expect(span?.attributes.get("simMemoryMode")).toBe("shadow");
+            expect(span?.attributes.get("simMemoryTaskPathCount")).toBe(expected.taskPathCount);
+            expect(span?.attributes.get("simMemoryStrictKeptCount")).toBe(expected.strictKeptCount);
+          }
+          for (const span of run.spans) {
+            for (const value of span.attributes.values()) {
+              for (const forbidden of forbiddenInShadow) {
+                expect(String(value)).not.toContain(forbidden);
+              }
+            }
+          }
+        };
+
+        const legacyBaseline = yield* runCase([], { [SIM_MEMORY_MODE_ENV]: "legacy" });
+        const dollarShadow = yield* runCase([dollarRel], {});
+        expect(dollarShadow.selection.text).toBe(legacyBaseline.selection.text);
+        expect(dollarShadow.selection.selectedSimMemory).toEqual(
+          legacyBaseline.selection.selectedSimMemory,
+        );
+        expect(dollarShadow.selection.selectedSimMemorySpans).toEqual(
+          legacyBaseline.selection.selectedSimMemorySpans,
+        );
+        expect(dollarShadow.selection.preinjectedLessons).toEqual(
+          legacyBaseline.selection.preinjectedLessons,
+        );
+        expectShadowCounts(dollarShadow, { taskPathCount: 1, strictKeptCount: 1 });
+
+        for (const [rel, lessonId, taskPathCount] of [
+          [dollarRel, "dlar1111", 1],
+          [spaceRel, "spac2222", 1],
+          [bracketRel, "brkt3333", 1],
+          [simpleRel, "simp4444", 2],
+        ] as const) {
+          for (const candidate of [
+            rel,
+            rel.replaceAll("/", "\\"),
+            path.join(root, ...rel.split("/")),
+          ]) {
+            const strictRun = yield* runCase([candidate], { [SIM_MEMORY_MODE_ENV]: "strict" });
+            const shadowRun = yield* runCase([candidate], {});
+            expect(strictRun.selection.selectedSimMemory).toEqual([
+              { recordId: simLegacyRecordKey(projectA, lessonId), revision: 1 },
+            ]);
+            expectShadowCounts(shadowRun, { taskPathCount, strictKeptCount: 1 });
+          }
+        }
+
+        const rejectedFiles = [
+          `\\${dollarRel.replaceAll("/", "\\")}`,
+          path.join(foreignRoot, ...dollarRel.split("/")),
+          `${root}-sibling/${dollarRel}`,
+          "apps/web/src/../src/routes/_chat.$environmentId.$threadId.tsx",
+          "../outside/_chat.$environmentId.$threadId.tsx",
+          "apps/web/src/routes/_chat.$environmentId.\u0000$threadId.tsx",
+          "apps/web/src/routes/chat\nview.tsx",
+          "apps/web/src/routes/chat\tview.tsx",
+          `apps/web/src/${"a".repeat(230)}.tsx`,
+          `file:///${dollarRel}`,
+          `~/${dollarRel}`,
+          `C:${dollarRel}`,
+          `\\\\evil\\share\\${dollarRel.replaceAll("/", "\\")}`,
+          "./ C:/evil.ts",
+          "apps",
+          "routes",
+        ];
+        const strictRejected = yield* runCase(rejectedFiles, { [SIM_MEMORY_MODE_ENV]: "strict" });
+        const shadowRejected = yield* runCase(rejectedFiles, {});
+        expect(strictRejected.selection.selectedSimMemory).toEqual([]);
+        expectShadowCounts(shadowRejected, {
+          taskPathCount: 0,
+          strictKeptCount: 0,
+          pathMissing: 4,
+        });
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+effectIt.live(
+  "matches structured workspace-root filenames with spaces, $, and brackets for relative and in-root absolute taskFiles",
+  () =>
+    Effect.gen(function* () {
+      const { fs, path, root, layer } = yield* fixture;
+      const foreignRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-sim-root-foreign-" });
+      const dollarRootFile = "_chat.$threadId.tsx";
+      const spaceRootFile = "chat view.tsx";
+      const bracketRootFile = "[threadId].tsx";
+      const simpleRootFile = "simple.tsx";
+      yield* fs.writeFileString(
+        path.join(root, ".agents", "lessons.md"),
+        [
+          "## 2026-12-05",
+          "- [rdlr1111] unique-root-dollar-advice",
+          `  <!-- ec_lesson: {"domain":"coding","roles":["coder"],"paths":["${dollarRootFile}"]} -->`,
+          "## 2026-12-04",
+          "- [rspc2222] unique-root-space-advice",
+          `  <!-- ec_lesson: {"domain":"coding","roles":["coder"],"paths":["${spaceRootFile}"]} -->`,
+          "## 2026-12-03",
+          "- [rbrk3333] unique-root-bracket-advice",
+          `  <!-- ec_lesson: {"domain":"coding","roles":["coder"],"paths":["${bracketRootFile}"]} -->`,
+          "## 2026-12-02",
+          "- [rsmp4444] unique-root-simple-advice",
+          `  <!-- ec_lesson: {"domain":"coding","roles":["coder"],"paths":["${simpleRootFile}"]} -->`,
+          "",
+        ].join("\n"),
+      );
+
+      const forbiddenInShadow = [
+        "unique-root-dollar-advice",
+        "unique-root-space-advice",
+        "unique-root-bracket-advice",
+        "unique-root-simple-advice",
+        dollarRootFile,
+        spaceRootFile,
+        bracketRootFile,
+        simpleRootFile,
+        "rdlr1111",
+        "rspc2222",
+        "rbrk3333",
+        "rsmp4444",
+        root,
+        foreignRoot,
+      ] as const;
+      const targetSpanNames = [
+        "DelegatedRootContext.loadPreinjectedRootContextWithSelection",
+        "DelegatedRootContext.loadWithSelection",
+      ] as const;
+
+      yield* Effect.gen(function* () {
+        const loader = createDelegatedRootContextLoader();
+        const bareReq = {
+          task: "Check the assigned route file",
+          role: "coder",
+          domain: "coding",
+          root,
+          projectId: projectA,
+        } as const;
+        const runCase = (taskFiles: ReadonlyArray<string>, env: Readonly<Record<string, string>>) =>
+          Effect.gen(function* () {
+            const logs: Array<unknown> = [];
+            const spans: Array<Tracer.NativeSpan> = [];
+            const captureLogger = Logger.make(({ message }) => {
+              logs.push(message);
+            });
+            const tracer = Tracer.make({
+              span: (options) => {
+                const span = new Tracer.NativeSpan(options);
+                spans.push(span);
+                return span;
+              },
+            });
+            const selection = yield* loadPreinjectedRootContextWithSelection(loader, {
+              ...bareReq,
+              taskFiles,
+            }).pipe(
+              Effect.provide(
+                Layer.mergeAll(
+                  ConfigProvider.layer(ConfigProvider.fromEnv({ env })),
+                  Logger.layer([captureLogger], { mergeWithExisting: false }),
+                ),
+              ),
+              Effect.provideService(Tracer.Tracer, tracer),
+            );
+            return { selection, logs, spans };
+          });
+
+        const expectShadowCounts = (
+          run: {
+            readonly logs: ReadonlyArray<unknown>;
+            readonly spans: ReadonlyArray<Tracer.NativeSpan>;
+          },
+          expected: {
+            readonly taskPathCount: number;
+            readonly strictKeptCount: number;
+            readonly pathMissing?: number;
+          },
+        ) => {
+          expect(run.logs).toHaveLength(1);
+          const serialized = JSON.stringify(run.logs[0]);
+          for (const forbidden of forbiddenInShadow) {
+            expect(serialized).not.toContain(forbidden);
+          }
+          const report = Array.isArray(run.logs[0])
+            ? (run.logs[0][1] as {
+                readonly taskPathCount?: number;
+                readonly strictKeptCount?: number;
+                readonly filteredByReason?: Record<string, number>;
+              })
+            : undefined;
+          expect(report?.taskPathCount).toBe(expected.taskPathCount);
+          expect(report?.strictKeptCount).toBe(expected.strictKeptCount);
+          if (expected.pathMissing !== undefined) {
+            expect(report?.filteredByReason?.path_missing).toBe(expected.pathMissing);
+          } else {
+            expect(report?.filteredByReason?.path_missing).toBeUndefined();
+          }
+          for (const spanName of targetSpanNames) {
+            const span = run.spans.find((candidate) => candidate.name === spanName);
+            expect(span).toBeDefined();
+            expect(span?.attributes.get("simMemoryMode")).toBe("shadow");
+            expect(span?.attributes.get("simMemoryTaskPathCount")).toBe(expected.taskPathCount);
+            expect(span?.attributes.get("simMemoryStrictKeptCount")).toBe(expected.strictKeptCount);
+          }
+          for (const span of run.spans) {
+            for (const value of span.attributes.values()) {
+              for (const forbidden of forbiddenInShadow) {
+                expect(String(value)).not.toContain(forbidden);
+              }
+            }
+          }
+        };
+
+        const legacyBaseline = yield* runCase([], { [SIM_MEMORY_MODE_ENV]: "legacy" });
+        for (const [rel, lessonId] of [
+          [dollarRootFile, "rdlr1111"],
+          [spaceRootFile, "rspc2222"],
+          [bracketRootFile, "rbrk3333"],
+          [simpleRootFile, "rsmp4444"],
+        ] as const) {
+          for (const candidate of [rel, path.join(root, rel)]) {
+            const strictRun = yield* runCase([candidate], { [SIM_MEMORY_MODE_ENV]: "strict" });
+            const shadowRun = yield* runCase([candidate], {});
+            expect(shadowRun.selection.text).toBe(legacyBaseline.selection.text);
+            expect(shadowRun.selection.selectedSimMemory).toEqual(
+              legacyBaseline.selection.selectedSimMemory,
+            );
+            expect(shadowRun.selection.selectedSimMemorySpans).toEqual(
+              legacyBaseline.selection.selectedSimMemorySpans,
+            );
+            expect(shadowRun.selection.preinjectedLessons).toEqual(
+              legacyBaseline.selection.preinjectedLessons,
+            );
+            expect(strictRun.selection.selectedSimMemory).toEqual([
+              { recordId: simLegacyRecordKey(projectA, lessonId), revision: 1 },
+            ]);
+            expectShadowCounts(shadowRun, { taskPathCount: 1, strictKeptCount: 1 });
+          }
+        }
+
+        const rejectedRootFiles = [
+          "apps",
+          "routes",
+          ".tsx",
+          "..tsx",
+          " .tsx",
+          `\\${dollarRootFile}`,
+          `\\${spaceRootFile}`,
+          `\\${bracketRootFile}`,
+          `/${spaceRootFile}`,
+          path.join(foreignRoot, spaceRootFile),
+          `${root}-sibling/${spaceRootFile}`,
+          `../${spaceRootFile}`,
+          `file:///${spaceRootFile}`,
+          `~/${spaceRootFile}`,
+          `C:${spaceRootFile}`,
+          `\\\\evil\\share\\${spaceRootFile}`,
+          "chat\nview.tsx",
+          "chat\tview.tsx",
+          "chat\u0000view.tsx",
+        ];
+        const strictRejected = yield* runCase(rejectedRootFiles, {
+          [SIM_MEMORY_MODE_ENV]: "strict",
+        });
+        const shadowRejected = yield* runCase(rejectedRootFiles, {});
+        expect(strictRejected.selection.selectedSimMemory).toEqual([]);
+        expectShadowCounts(shadowRejected, {
+          taskPathCount: 0,
+          strictKeptCount: 0,
+          pathMissing: 4,
+        });
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(NodeServices.layer)),
 );

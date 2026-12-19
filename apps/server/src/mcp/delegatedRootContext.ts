@@ -23,9 +23,12 @@ import { resolveAdaptiveContextByteBudget } from "@egresscode/provider-core/adap
 import { normalizeDelegatedRole } from "@egresscode/shared/delegatedPrompt";
 import {
   isAbsolutePath,
+  isNetworkPath,
   isWindowsAbsolutePath,
   normalizeProjectPathForComparison,
   normalizeProjectPathForDispatch,
+  stripSlashPrefixedWindowsDrive,
+  workspaceRelativeFilePath,
 } from "@egresscode/shared/path";
 import * as Cause from "effect/Cause";
 import * as Config from "effect/Config";
@@ -74,6 +77,7 @@ import {
   exactLessonRootPath,
   LESSON_SEED_PATH,
   mergeProjectLessons,
+  normalizeLessonPath,
   normalizeLessonText,
   parseLessonsDocument,
   resolveRegisteredProjectLessonPath,
@@ -1417,6 +1421,7 @@ export interface SimMemoryContextSelectionInput {
   readonly lessons: ReadonlyArray<ParsedRootLesson>;
   readonly taskSignals: TextSignals;
   readonly taskPaths: ReadonlySet<string>;
+  readonly strictTaskPaths?: ReadonlySet<string> | undefined;
   readonly role: LessonRole | undefined;
   readonly maxBytes: number;
   readonly maxEntries?: number | undefined;
@@ -1465,12 +1470,14 @@ export interface SimMemoryShadowReport {
 const decodeSimInjectionPolicy = Schema.decodeUnknownOption(SimInjectionPolicy);
 const SIM_MEMORY_MODE_CONFIG = Config.option(Config.String(SIM_MEMORY_MODE_ENV));
 
-const resolveSimMemoryMode = Effect.fn("DelegatedRootContext.resolveSimMemoryMode")(function* () {
-  const configured = yield* SIM_MEMORY_MODE_CONFIG.pipe(
-    Effect.orElseSucceed(() => Option.none<string>()),
-  );
-  return parseSimMemoryMode(Option.getOrUndefined(configured));
-});
+export const resolveSimMemoryMode = Effect.fn("DelegatedRootContext.resolveSimMemoryMode")(
+  function* () {
+    const configured = yield* SIM_MEMORY_MODE_CONFIG.pipe(
+      Effect.orElseSucceed(() => Option.none<string>()),
+    );
+    return parseSimMemoryMode(Option.getOrUndefined(configured));
+  },
+);
 
 export interface SimMemoryContextSelection {
   readonly text: string;
@@ -2365,17 +2372,19 @@ function selectSimMemoryContextWithSpans(input: SimMemoryContextSelectionInput):
   readonly shadowReport?: SimMemoryShadowReport;
 } {
   const mode = input.mode ?? SIM_MEMORY_DEFAULT_MODE;
+  const strictInput =
+    input.strictTaskPaths === undefined ? input : { ...input, taskPaths: input.strictTaskPaths };
   if (mode === "strict") {
-    return { selection: runSimMemorySelection(input, "strict").selection };
+    return { selection: runSimMemorySelection(strictInput, "strict").selection };
   }
   const legacy = runSimMemorySelection(input, "legacy");
   if (mode === "legacy") {
     return { selection: legacy.selection };
   }
-  const strict = runSimMemorySelection(input, "strict");
+  const strict = runSimMemorySelection(strictInput, "strict");
   return {
     selection: legacy.selection,
-    shadowReport: buildShadowReport(input, legacy, strict),
+    shadowReport: buildShadowReport(strictInput, legacy, strict),
   };
 }
 
@@ -3029,6 +3038,7 @@ function renderPreinjectedContext(
     solo,
     maxBytes,
     inlineMaxBytes,
+    taskFiles,
   }: DelegatedRootContextLoadInput,
 ): {
   readonly selection: PreinjectedRootContextSelection;
@@ -3132,10 +3142,26 @@ function renderPreinjectedContext(
       Math.max(0, lessonsMaxBytes - utf8ByteLength(skillsSection) - 2),
     );
   }
+  const trustedRoots =
+    solo !== true && fallbackRoot !== undefined && fallbackRoot.trim().length > 0
+      ? [root, fallbackRoot.trim()]
+      : [root];
+  const strictExtraPaths = extractStrictTaskFilePaths(taskFiles, trustedRoots);
+  const strictTaskPaths = strictExtraPaths.length === 0 ? undefined : new Set(taskPaths);
+  if (strictTaskPaths !== undefined) {
+    for (const filePath of strictExtraPaths) {
+      strictTaskPaths.add(filePath);
+      const last = filePath.slice(filePath.lastIndexOf("/") + 1);
+      if (FILE_EXTENSION_RE.test(last)) {
+        strictTaskPaths.add(last);
+      }
+    }
+  }
   const { selection: lessons, shadowReport } = selectSimMemoryContextWithSpans({
     lessons: snapshot.lessons,
     taskSignals,
     taskPaths,
+    ...(strictTaskPaths === undefined ? {} : { strictTaskPaths }),
     role: effectiveRole,
     maxBytes: lessonsMaxBytes,
     providerInstanceId,
@@ -3354,6 +3380,7 @@ interface DelegatedRootContextLoadInput {
   readonly solo?: boolean | undefined;
   readonly maxBytes?: number | undefined;
   readonly inlineMaxBytes?: number | undefined;
+  readonly taskFiles?: ReadonlyArray<string> | undefined;
 }
 
 export interface DelegatedRootContextLoader {
@@ -3387,6 +3414,71 @@ function extractTaskFilePaths(
     const captured = match[1];
     if (captured !== undefined) push(captured);
     if (collected.length >= 24) break;
+  }
+  return collected;
+}
+
+const STRICT_ROOT_FILE_SUFFIX_RE =
+  /^[.\s]*[^\s.].*\.(?:ts|tsx|js|jsx|mjs|cjs|rs|py|go|json|jsonc|md|yml|yaml|toml|sql|sh|ps1|cmd|bat|css|scss|html|po|sqlite|db)$/i;
+
+function normalizeStrictTaskFilePath(
+  raw: string,
+  trustedRoots: ReadonlyArray<string>,
+): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  if (trimmed === "~" || trimmed.startsWith("~/") || trimmed.startsWith("~\\")) return null;
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(trimmed)) return null;
+  // Reject drive-relative Windows paths like `C:foo.ts` before stripping `:line[:col]`.
+  if (/^[A-Za-z]:(?![/\\])/.test(trimmed)) return null;
+  // `isAbsolutePath` ignores single leading `\`, which Windows treats as drive-rooted.
+  if (/^\\(?![\\/])/.test(trimmed)) return null;
+  const withoutLineSuffix = trimmed.replace(/:\d+(?::\d+)?$/, "");
+  let relative = withoutLineSuffix;
+  const isAbsoluteCandidate =
+    isAbsolutePath(withoutLineSuffix) ||
+    isNetworkPath(withoutLineSuffix) ||
+    /^\/[A-Za-z]:[\\/]/.test(withoutLineSuffix);
+  if (isAbsoluteCandidate) {
+    let matched: string | null = null;
+    for (const root of trustedRoots) {
+      const trimmedRoot = root.trim();
+      if (trimmedRoot.length === 0) continue;
+      const rootIsWinOrNetwork =
+        isWindowsAbsolutePath(stripSlashPrefixedWindowsDrive(trimmedRoot)) ||
+        isNetworkPath(trimmedRoot);
+      if (!rootIsWinOrNetwork && !trimmedRoot.startsWith("/")) continue;
+      if (isNetworkPath(withoutLineSuffix) && !isNetworkPath(trimmedRoot)) continue;
+      const candidateForRoot = rootIsWinOrNetwork
+        ? withoutLineSuffix
+        : withoutLineSuffix.replaceAll("\\", "/");
+      const rel = workspaceRelativeFilePath(candidateForRoot, trimmedRoot);
+      if (rel !== null && rel !== ".") {
+        matched = rel;
+        break;
+      }
+    }
+    if (matched === null) return null;
+    relative = matched;
+  }
+  const normalized = normalizeLessonPath(relative);
+  if (normalized === undefined) return null;
+  if (!normalized.includes("/") && !STRICT_ROOT_FILE_SUFFIX_RE.test(normalized)) return null;
+  return normalized.toLowerCase();
+}
+
+function extractStrictTaskFilePaths(
+  rawFiles: ReadonlyArray<string> | undefined,
+  trustedRoots: ReadonlyArray<string>,
+): ReadonlyArray<string> {
+  if (rawFiles === undefined || rawFiles.length === 0) return [];
+  const seen = new Set<string>();
+  const collected: Array<string> = [];
+  for (const file of rawFiles) {
+    const normalized = normalizeStrictTaskFilePath(file, trustedRoots);
+    if (normalized === null || seen.has(normalized)) continue;
+    seen.add(normalized);
+    collected.push(normalized);
   }
   return collected;
 }
@@ -3796,6 +3888,53 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
   const explicitInlineMaxBytes =
     input.inlineMaxBytes === undefined ? undefined : Math.max(0, Math.floor(input.inlineMaxBytes));
   const workspaceInlineCap = resolveWorkspaceInlineMaxBytes(input.maxBytes, input.inlineMaxBytes);
+  const hasTeamScope = input.teamScope !== undefined && input.solo !== true;
+  let teamStateReadFailed = false;
+  const independentReviewer = hasTeamScope
+    ? isIndependentReviewerRole(input.delegatedRole ?? input.role, input.task)
+    : false;
+  const omitPeerNotes = independentReviewer || input.omitPeerNotes === true;
+  const canonicalRoot =
+    input.root !== undefined ? normalizeProjectPathForDispatch(input.root) : undefined;
+  const rawActiveId = input.activeChecklistItemId?.trim();
+  const activeId = rawActiveId !== undefined && rawActiveId.length > 0 ? rawActiveId : undefined;
+  const explicitRole = (input.delegatedRole?.trim() || input.role?.trim() || "").toLowerCase();
+  const isExplicitCoderRole =
+    hasTeamScope &&
+    !omitPeerNotes &&
+    (explicitRole === "coder" ||
+      explicitRole === "implementer" ||
+      explicitRole === "implementation");
+  const trustedItemRoots = new Set<string>();
+  if (canonicalRoot !== undefined && canonicalRoot.length > 0) {
+    trustedItemRoots.add(normalizeProjectPathForComparison(canonicalRoot));
+  }
+  const trimmedFallbackRoot = input.fallbackRoot?.trim();
+  if (trimmedFallbackRoot !== undefined && trimmedFallbackRoot.length > 0) {
+    trustedItemRoots.add(normalizeProjectPathForComparison(trimmedFallbackRoot));
+  }
+  const isItemInTrustedRoot = (item: OrchestrationV2ThreadScratchpadItem): boolean => {
+    if (item.root === undefined) return true;
+    const trimmed = item.root.trim();
+    if (trimmed.length === 0) return false;
+    return trustedItemRoots.has(normalizeProjectPathForComparison(trimmed));
+  };
+  const checklist = hasTeamScope
+    ? yield* readTeamChecklist(input.teamScope!).pipe(
+        catchNonInterruptCause(() => {
+          teamStateReadFailed = true;
+          return Effect.succeed({
+            items: [] as ReadonlyArray<OrchestrationV2ThreadScratchpadItem>,
+          });
+        }),
+      )
+    : { items: [] as ReadonlyArray<OrchestrationV2ThreadScratchpadItem> };
+  const assignedItem =
+    isExplicitCoderRole && activeId !== undefined
+      ? checklist.items.find((item) => item.id === activeId && isItemInTrustedRoot(item))
+      : undefined;
+  const effectiveTaskFiles = input.taskFiles ?? assignedItem?.files;
+
   let shadowReport: SimMemoryShadowReport | undefined;
   const selection: PreinjectedRootContextSelection =
     input.root === undefined
@@ -3803,11 +3942,13 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
           ...emptyRootContext,
           inlineMaxBytes: workspaceInlineCap,
         }
-      : yield* loader.loadWithSelection({ ...input, root: input.root }).pipe(
-          Effect.provideService(SimMemoryShadowReportSink, (report) => {
-            shadowReport = report;
-          }),
-        );
+      : yield* loader
+          .loadWithSelection({ ...input, root: input.root, taskFiles: effectiveTaskFiles })
+          .pipe(
+            Effect.provideService(SimMemoryShadowReportSink, (report) => {
+              shadowReport = report;
+            }),
+          );
   const shadowSpanAttributes =
     shadowReport === undefined ? {} : buildSimMemoryShadowSpanAttributes(shadowReport);
   const workspaceContext = selection.text;
@@ -3850,7 +3991,6 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
     return enriched;
   });
 
-  let teamStateReadFailed = false;
   let adaptiveDecision = input.adaptiveDecision;
   if (adaptiveDecision === undefined) {
     const adaptiveResult = yield* readTeamAdaptiveDecision(teamScope).pipe(
@@ -3861,11 +4001,6 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
       teamStateReadFailed = true;
     }
   }
-  const independentReviewer = isIndependentReviewerRole(
-    input.delegatedRole ?? input.role,
-    input.task,
-  );
-  const omitPeerNotes = independentReviewer || input.omitPeerNotes === true;
   const effectiveUsageSaver: UsageSaverSettings | undefined =
     input.usageSaver ??
     (adaptiveDecision !== undefined
@@ -3884,14 +4019,6 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
         })
       : 4_096;
 
-  const canonicalRoot =
-    input.root !== undefined ? normalizeProjectPathForDispatch(input.root) : undefined;
-  const checklist = yield* readTeamChecklist(teamScope).pipe(
-    catchNonInterruptCause(() => {
-      teamStateReadFailed = true;
-      return Effect.succeed({ items: [] as ReadonlyArray<OrchestrationV2ThreadScratchpadItem> });
-    }),
-  );
   const baseSectionBudget = Math.max(1_024, adaptiveBudgetBytes);
   const sectionBudget =
     explicitInlineMaxBytes === undefined
@@ -3927,38 +4054,12 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
     return anyReadFailed ? "failed" : anyPartial ? "partial" : "missing";
   };
 
-  const rawActiveId = input.activeChecklistItemId?.trim();
-  const activeId = rawActiveId !== undefined && rawActiveId.length > 0 ? rawActiveId : undefined;
-  const explicitRole = (input.delegatedRole?.trim() || input.role?.trim() || "").toLowerCase();
-  const isExplicitCoderRole =
-    !omitPeerNotes &&
-    (explicitRole === "coder" ||
-      explicitRole === "implementer" ||
-      explicitRole === "implementation");
-  const trustedItemRoots = new Set<string>();
-  if (canonicalRoot !== undefined && canonicalRoot.length > 0) {
-    trustedItemRoots.add(normalizeProjectPathForComparison(canonicalRoot));
-  }
-  const trimmedFallbackRoot = input.fallbackRoot?.trim();
-  if (trimmedFallbackRoot !== undefined && trimmedFallbackRoot.length > 0) {
-    trustedItemRoots.add(normalizeProjectPathForComparison(trimmedFallbackRoot));
-  }
-  const isItemInTrustedRoot = (item: OrchestrationV2ThreadScratchpadItem): boolean => {
-    if (item.root === undefined) return true;
-    const trimmed = item.root.trim();
-    if (trimmed.length === 0) return false;
-    return trustedItemRoots.has(normalizeProjectPathForComparison(trimmed));
-  };
-  const assignedItem =
-    isExplicitCoderRole && activeId !== undefined
-      ? checklist.items.find((item) => item.id === activeId && isItemInTrustedRoot(item))
-      : undefined;
   const reviewItem =
     independentReviewer && activeId !== undefined
       ? checklist.items.find((item) => item.id === activeId)
       : undefined;
   const dependencies = new Set((assignedItem ?? reviewItem)?.dependsOn);
-  const taskFiles = extractTaskFilePaths(input.task, input.taskFiles ?? assignedItem?.files);
+  const taskFiles = extractTaskFilePaths(input.task, effectiveTaskFiles);
   const scratchpadQuery =
     sliceUtf8Cleanly(input.task.trim(), DELEGATED_ROOT_SCRATCHPAD_QUERY_MAX_BYTES).trimEnd() ||
     undefined;
