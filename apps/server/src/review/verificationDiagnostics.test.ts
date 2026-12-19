@@ -16,6 +16,7 @@ import {
   parseVitestVerifyDiagnostics,
   resolveAffectedVerificationPlan,
   resolveDirectTypecheckDirs,
+  stripTypeScriptSuggestionLines,
   toWorkspaceRelativePosixPath,
 } from "./verificationDiagnostics.ts";
 
@@ -170,20 +171,11 @@ describe("parseTypeScriptVerifyDiagnostics", () => {
         code: "TS2322",
         message: "Type 'x' is bad.",
       },
-      {
-        id: expect.any(String),
-        source: "typecheck",
-        severity: "info",
-        file: "src/qux.ts",
-        line: 1,
-        column: 1,
-        code: "TS377141",
-        message: "Add a brand.",
-      },
     ]);
     expect(result.errorCount).toBe(3);
     expect(result.warningCount).toBe(1);
     expect(result.outOfScopeErrorCount).toBe(0);
+    expect(result.totalDiagnostics).toBe(4);
     expect(result.truncated).toBe(false);
   });
 
@@ -640,5 +632,40 @@ describe("resolveDirectTypecheckDirs", () => {
         expect(resolveDirectTypecheckDirs(dir, ["README.md"])).toEqual([]);
       },
     );
+  });
+});
+
+describe("stripTypeScriptSuggestionLines", () => {
+  it("strips paren, colon, fileless, and ANSI-colored TS suggestion lines while keeping errors, warnings, and messages", () => {
+    const input = [
+      "\u001b[31msrc/err.ts(1,2): error TS2322: bad type\u001b[0m",
+      "\u001b[90msrc/a.ts(3,4): suggestion TS377141: Add a brand. effect(schemaClassMissingBrand)\u001b[0m",
+      "src/b.ts:5:6: suggestion TS377141: Add a brand.",
+      "src/c.ts:7:8 - suggestion TS6133: Unused.",
+      "  suggestion TS7006: Parameter implicitly has an any type.",
+      "src/warn.ts(9,1): warning TS6133: unused var",
+      "src/msg.ts:10:1: message TS2345: extra detail",
+    ].join("\r\n");
+
+    expect(stripTypeScriptSuggestionLines(input)).toBe(
+      [
+        "\u001b[31msrc/err.ts(1,2): error TS2322: bad type\u001b[0m",
+        "src/warn.ts(9,1): warning TS6133: unused var",
+        "src/msg.ts:10:1: message TS2345: extra detail",
+      ].join("\n"),
+    );
+
+    const parsed = parseTypeScriptVerifyDiagnostics(parseInput(input));
+    expect(parsed.diagnostics.map((diag) => [diag.file, diag.severity, diag.code])).toEqual([
+      ["src/err.ts", "error", "TS2322"],
+      ["src/msg.ts", "info", "TS2345"],
+      ["src/warn.ts", "warning", "TS6133"],
+    ]);
+    expect(parsed.errorCount).toBe(1);
+    expect(parsed.warningCount).toBe(1);
+    expect(parsed.totalDiagnostics).toBe(3);
+
+    const clean = "src/ok.ts(1,1): error TS2322: keep\r\nline 2";
+    expect(stripTypeScriptSuggestionLines(clean)).toBe(clean);
   });
 });

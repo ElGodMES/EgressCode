@@ -8209,4 +8209,239 @@ describe("ReviewVerificationService checklist strike attribution", () => {
       assert.deepStrictEqual(outcome.destructiveGitCalls, []);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  const THREE_UNRELATED_RELATIVE = [
+    "src/unrelated1.ts(1,14): error TS2322: Pre-existing unrelated error 1.\n",
+    "src/unrelated2.ts(1,14): error TS2322: Pre-existing unrelated error 2.\n",
+    "src/unrelated3.ts(1,14): error TS2322: Pre-existing unrelated error 3.\n",
+  ].join("");
+  // Positions the tail window directly at "TS377141: Add a brand." so display clipping
+  // drops the preceding file, severity, and earlier errors from logTail.
+  const makeClippedSuggestionStdout = (
+    prefix: string,
+    suggestionFile: string,
+    totalLength: number,
+  ) => {
+    const suggestionHead = `${suggestionFile}:1:1: suggestion `;
+    const suggestionTail = "TS377141: Add a brand.\n";
+    const targetTailStart = Math.min(totalLength, 4 * 1024 * 1024) - 4_000;
+    const padLen = targetTailStart - prefix.length - suggestionHead.length;
+    const afterSuggestionLen = totalLength - (targetTailStart + suggestionTail.length);
+    assert.isAtLeast(padLen, 1);
+    assert.isAtLeast(afterSuggestionLen, 1);
+    return (
+      prefix +
+      "p".repeat(padLen - 1) +
+      "\n" +
+      suggestionHead +
+      suggestionTail +
+      "t".repeat(afterSuggestionLen)
+    );
+  };
+
+  it.effect(
+    "scoped verify_diff parses full output before logTail and ignores clipped suggestion TS377141",
+    () =>
+      Effect.gen(function* () {
+        for (const suggestionFile of ["src/unrelated4.ts", "src/target.ts"] as const) {
+          const diffResults: Array<ReviewVerifyDiffResult> = [];
+          const outcome = yield* runAttributionScenario({
+            name: `clipped suggestion ${suggestionFile}`,
+            run: verifyDiffRun({
+              paths: ["apps/app/src/target.ts"],
+              onResult: (result) => diffResults.push(result),
+            }),
+            outputs: [
+              {
+                exitCode: 2,
+                stdout: makeClippedSuggestionStdout(
+                  THREE_UNRELATED_RELATIVE,
+                  suggestionFile,
+                  5_000,
+                ),
+              },
+            ],
+          });
+          const result = diffResults[0]!;
+          const typecheck = result.checks.find((check) => check.source === "typecheck")!;
+          assert.notInclude(typecheck.logTail ?? "", "TS377141");
+          assert.notInclude(typecheck.logTail ?? "", "Add a brand");
+          assert.notInclude(typecheck.logTail ?? "", "unrelated1.ts");
+          assert.strictEqual(result.status, "passed");
+          assert.strictEqual(result.truncated, false);
+          assert.strictEqual(typecheck.status, "passed");
+          assert.strictEqual(typecheck.errorCount, 0);
+          assert.strictEqual(typecheck.warningCount, 0);
+          assert.strictEqual(typecheck.outOfScopeErrorCount, 3);
+          assert.deepStrictEqual(result.diagnostics, []);
+          assert.strictEqual(outcome.item?.verificationRetryCount ?? 0, 0);
+          assert.deepStrictEqual(outcome.simResults, []);
+        }
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "full verify_diff counts three unrelated errors without counting suggestion TS377141 or implicating target",
+    () =>
+      Effect.gen(function* () {
+        const diffResults: Array<ReviewVerifyDiffResult> = [];
+        const outcome = yield* runAttributionScenario({
+          name: "full clipped suggestion",
+          run: verifyDiffRun({ onResult: (result) => diffResults.push(result) }),
+          outputs: [
+            {
+              exitCode: 2,
+              stdout: makeClippedSuggestionStdout(THREE_UNRELATED_RELATIVE, "src/target.ts", 5_000),
+            },
+          ],
+        });
+        const result = diffResults[0]!;
+        const typecheck = result.checks.find((check) => check.source === "typecheck")!;
+        assert.notInclude(typecheck.logTail ?? "", "TS377141");
+        assert.notInclude(typecheck.logTail ?? "", "Add a brand");
+        assert.notInclude(typecheck.logTail ?? "", "unrelated1.ts");
+        assert.strictEqual(result.status, "failed");
+        assert.strictEqual(typecheck.status, "failed");
+        assert.strictEqual(typecheck.errorCount, 3);
+        assert.strictEqual(typecheck.warningCount, 0);
+        assert.deepStrictEqual(
+          result.diagnostics.filter((diag) => diag.severity === "error").map((diag) => diag.file),
+          [
+            "apps/app/src/unrelated1.ts",
+            "apps/app/src/unrelated2.ts",
+            "apps/app/src/unrelated3.ts",
+          ],
+        );
+        assert.deepStrictEqual(
+          result.diagnostics.filter((diag) => diag.file === "apps/app/src/target.ts"),
+          [],
+        );
+        assert.strictEqual(outcome.item?.verificationRetryCount ?? 0, 0);
+        assert.deepStrictEqual(outcome.simResults, []);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "scoped verify_diff keeps capture truncation fail-closed without implicating target or promoting clipped TS377141",
+    () =>
+      Effect.gen(function* () {
+        const diffResults: Array<ReviewVerifyDiffResult> = [];
+        const outcome = yield* runAttributionScenario({
+          name: "capture truncated clipped suggestion",
+          run: verifyDiffRun({
+            paths: ["apps/app/src/target.ts"],
+            onResult: (result) => diffResults.push(result),
+          }),
+          outputs: [
+            {
+              exitCode: 2,
+              stdout: makeClippedSuggestionStdout(
+                THREE_UNRELATED_RELATIVE,
+                "src/unrelated4.ts",
+                4 * 1024 * 1024 + 64,
+              ),
+            },
+          ],
+        });
+        const result = diffResults[0]!;
+        const typecheck = result.checks.find((check) => check.source === "typecheck")!;
+        assert.notInclude(typecheck.logTail ?? "", "TS377141");
+        assert.notInclude(typecheck.logTail ?? "", "Add a brand");
+        assert.strictEqual(result.status, "failed");
+        assert.strictEqual(result.truncated, true);
+        assert.strictEqual(typecheck.status, "failed");
+        assert.strictEqual(typecheck.errorCount, 1);
+        assert.strictEqual(typecheck.outOfScopeErrorCount, 3);
+        const typecheckErrors = result.diagnostics.filter(
+          (diag) => diag.source === "typecheck" && diag.severity === "error",
+        );
+        assert.strictEqual(typecheckErrors.length, 1);
+        assert.strictEqual(typecheckErrors[0]?.file, "");
+        assert.notInclude(typecheckErrors[0]?.message ?? "", "TS377141");
+        assert.notInclude(typecheckErrors[0]?.message ?? "", "Add a brand");
+        assert.strictEqual(outcome.item?.verificationRetryCount ?? 0, 0);
+        assert.deepStrictEqual(outcome.simResults, []);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "scoped verify_diff keeps unexplained nonzero typecheck fail-closed without implicating target or promoting clipped TS377141",
+    () =>
+      Effect.gen(function* () {
+        const diffResults: Array<ReviewVerifyDiffResult> = [];
+        const outcome = yield* runAttributionScenario({
+          name: "unexplained package clipped suggestion",
+          run: verifyDiffRun({
+            paths: BOTH_PACKAGES,
+            onResult: (result) => diffResults.push(result),
+          }),
+          outputs: [
+            perPackage(
+              { exitCode: 2, stdout: THREE_UNRELATED_RELATIVE },
+              {
+                exitCode: 2,
+                stdout: makeClippedSuggestionStdout("", "src/clean.ts", 5_000),
+              },
+            ),
+          ],
+          checklistFiles: BOTH_PACKAGES,
+          otherPackage: true,
+        });
+        const result = diffResults[0]!;
+        const typecheck = result.checks.find((check) => check.source === "typecheck")!;
+        assert.notInclude(typecheck.logTail ?? "", "TS377141");
+        assert.notInclude(typecheck.logTail ?? "", "Add a brand");
+        assert.strictEqual(result.status, "failed");
+        assert.strictEqual(result.truncated, false);
+        assert.strictEqual(typecheck.status, "failed");
+        assert.strictEqual(typecheck.errorCount, 1);
+        assert.strictEqual(typecheck.outOfScopeErrorCount, 3);
+        const typecheckErrors = result.diagnostics.filter(
+          (diag) => diag.source === "typecheck" && diag.severity === "error",
+        );
+        assert.strictEqual(typecheckErrors.length, 1);
+        assert.strictEqual(typecheckErrors[0]?.file, "");
+        assert.notInclude(typecheckErrors[0]?.message ?? "", "TS377141");
+        assert.notInclude(typecheckErrors[0]?.message ?? "", "Add a brand");
+        assert.strictEqual(outcome.item?.verificationRetryCount ?? 0, 0);
+        assert.deepStrictEqual(outcome.simResults, []);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "scoped verify_diff keeps single-package suggestion-only nonzero exit unlocated and drops TS377141",
+    () =>
+      Effect.gen(function* () {
+        const diffResults: Array<ReviewVerifyDiffResult> = [];
+        const outcome = yield* runAttributionScenario({
+          name: "single package suggestion only",
+          run: verifyDiffRun({
+            paths: ["apps/app/src/target.ts"],
+            onResult: (result) => diffResults.push(result),
+          }),
+          outputs: [
+            {
+              exitCode: 2,
+              stdout: "src/target.ts:1:1: suggestion TS377141: Add a brand.\n",
+            },
+          ],
+        });
+        const result = diffResults[0]!;
+        const typecheck = result.checks.find((check) => check.source === "typecheck")!;
+        assert.strictEqual(result.status, "failed");
+        assert.strictEqual(result.truncated, false);
+        assert.strictEqual(typecheck.status, "failed");
+        assert.strictEqual(typecheck.errorCount, 1);
+        assert.strictEqual(typecheck.warningCount, 0);
+        assert.isUndefined(typecheck.logTail);
+        assert.deepStrictEqual(
+          result.diagnostics.map((diag) => [diag.file, diag.severity, diag.code ?? ""]),
+          [["", "error", ""]],
+        );
+        const typecheckError = result.diagnostics.find((diag) => diag.severity === "error")!;
+        assert.notInclude(typecheckError.message, "TS377141");
+        assert.strictEqual(outcome.item?.verificationRetryCount ?? 0, 0);
+        assert.deepStrictEqual(outcome.simResults, []);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

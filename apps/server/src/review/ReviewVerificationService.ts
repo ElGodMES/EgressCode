@@ -127,6 +127,7 @@ import {
   parseVitestVerifyDiagnostics,
   resolveAffectedVerificationPlan,
   resolveDirectTypecheckDirs,
+  stripTypeScriptSuggestionLines,
   toWorkspaceRelativePosixPath,
   type VerifyDiagnostic,
   type VerifyDiagnosticsResult,
@@ -465,7 +466,7 @@ function extractLogTail(stdoutText: string, stderrText: string): string | undefi
   const combined = [stdoutText.trim(), stderrText.trim()]
     .filter((part) => part.length > 0)
     .join("\n");
-  const stripped = stripAnsi(combined).trim();
+  const stripped = stripTypeScriptSuggestionLines(stripAnsi(combined)).trim();
   return suffixByCodeUnits(stripped, MAX_LOG_TAIL_CHARS) || undefined;
 }
 
@@ -1807,7 +1808,9 @@ const runCandidateGate = Effect.fn("CandidateVerification.runGate")(function* (p
           errorCount: stored ? errorCount : errorCount + 1,
           warningCount: parsed?.warningCount ?? 0,
           logTail: suffixByCodeUnits(
-            stripAnsi(normalizeUtf8ProcessOutput(output)),
+            stage.id === "typecheck" || stage.id === "verify_cmd"
+              ? stripTypeScriptSuggestionLines(stripAnsi(normalizeUtf8ProcessOutput(output)))
+              : stripAnsi(normalizeUtf8ProcessOutput(output)),
             MAX_LOG_TAIL_CHARS,
           ),
         });
@@ -3477,12 +3480,19 @@ export const make = Effect.gen(function* () {
       const stepTruncated = params.parsed.truncated || params.outputTruncated === true;
       if (unparsedCrash) {
         errorCount = 1;
+        // Never assign an unparsed, truncated, or unexplained typecheck failure to a target
+        // file or promote clipped logTail text into a diagnostic message.
+        const syntheticFile = params.source === "typecheck" ? "" : params.fallbackFile;
+        const syntheticMessage =
+          params.source === "typecheck"
+            ? params.outputTruncated === true
+              ? `Typecheck output exceeded the capture limit before all diagnostics could be parsed (exit code ${params.exitCode}).`
+              : params.unexplainedStepFailure === true
+                ? `Typecheck command exited with code ${params.exitCode} without a parsed error in its output.`
+                : summarizeCommandFailure(params.source, params.exitCode, undefined)
+            : summarizeCommandFailure(params.source, params.exitCode, params.logTail);
         diagnostics.push(
-          syntheticFailureDiagnostic(
-            params.source,
-            params.fallbackFile,
-            summarizeCommandFailure(params.source, params.exitCode, params.logTail),
-          ),
+          syntheticFailureDiagnostic(params.source, syntheticFile, syntheticMessage),
         );
       }
 

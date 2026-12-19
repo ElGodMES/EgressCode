@@ -289,45 +289,85 @@ const severityOf = (value: string): VerifyDiagnosticSeverity => {
 
 // TypeScript / effect-tsgo / tsc
 
-const TS_SEVERITY = "(error|warning|message|suggestion|info)";
+const TS_PAREN_RE =
+  /^(.*)\((\d+),(\d+)\):\s+(error|warning|message|suggestion|info)\s+(TS\d+):\s*(.*)$/;
+const TS_COLON_RE =
+  /^(.*):(\d+):(\d+)\s*[:-]?\s*(error|warning|message|suggestion|info)\s+(TS\d+):\s*(.*)$/;
+const TS_FILELESS_RE = /^\s*(error|warning|message|suggestion|info)\s+(TS\d+):\s*(.*)$/;
+
+interface MatchedTypeScriptDiagnosticLine {
+  readonly severityRaw: string;
+  readonly file: string;
+  readonly line?: number;
+  readonly column?: number;
+  readonly code: string;
+  readonly message: string;
+}
+
+const matchTypeScriptDiagnosticLine = (
+  plainLine: string,
+): MatchedTypeScriptDiagnosticLine | undefined => {
+  const paren = TS_PAREN_RE.exec(plainLine);
+  const colon = paren === null ? TS_COLON_RE.exec(plainLine) : null;
+  if (paren !== null || colon !== null) {
+    const match = (paren ?? colon)!;
+    return {
+      severityRaw: match[4]!,
+      file: match[1]!.trim(),
+      line: Number(match[2]),
+      column: Number(match[3]),
+      code: match[5]!,
+      message: match[6]!.trim(),
+    };
+  }
+  const fileless = TS_FILELESS_RE.exec(plainLine);
+  if (fileless !== null) {
+    return {
+      severityRaw: fileless[1]!,
+      file: "",
+      code: fileless[2]!,
+      message: fileless[3]!.trim(),
+    };
+  }
+  return undefined;
+};
+
+/**
+ * Drops TypeScript suggestion lines (for example `suggestion TS377141: ...`)
+ * before display clipping or preview extraction, leaving errors, warnings, and
+ * informational messages intact.
+ */
+export const stripTypeScriptSuggestionLines = (text: string): string => {
+  if (!text.includes("suggestion") || !text.includes("TS")) return text;
+  const lines = text.split(/\r?\n/);
+  const kept: Array<string> = [];
+  let removed = false;
+  for (const line of lines) {
+    const match = matchTypeScriptDiagnosticLine(line.replace(ANSI_ESCAPE, ""));
+    if (match?.severityRaw === "suggestion") {
+      removed = true;
+      continue;
+    }
+    kept.push(line);
+  }
+  return removed ? kept.join("\n") : text;
+};
 
 export const parseTypeScriptVerifyDiagnostics = (
   input: VerifyParseInput,
 ): VerifyDiagnosticsResult => {
   const raw: Array<RawDiagnostic> = [];
   for (const line of outputLines(input.output)) {
-    const paren =
-      /^(.*)\((\d+),(\d+)\):\s+(error|warning|message|suggestion|info)\s+(TS\d+):\s*(.*)$/.exec(
-        line,
-      );
-    const colon =
-      paren === null
-        ? /^(.*):(\d+):(\d+)\s*[:-]?\s*(error|warning|message|suggestion|info)\s+(TS\d+):\s*(.*)$/.exec(
-            line,
-          )
-        : null;
-    const fileless =
-      paren === null && colon === null
-        ? new RegExp(`^\\s*${TS_SEVERITY}\\s+(TS\\d+):\\s*(.*)$`).exec(line)
-        : null;
-    if (paren !== null || colon !== null) {
-      const match = (paren ?? colon)!;
-      raw.push({
-        severity: severityOf(match[4]!),
-        file: match[1]!.trim(),
-        line: Number(match[2]),
-        column: Number(match[3]),
-        code: match[5]!,
-        message: match[6]!.trim(),
-      });
-    } else if (fileless !== null) {
-      raw.push({
-        severity: severityOf(fileless[1]!),
-        file: "",
-        code: fileless[2]!,
-        message: fileless[3]!.trim(),
-      });
-    }
+    const match = matchTypeScriptDiagnosticLine(line);
+    if (match === undefined || match.severityRaw === "suggestion") continue;
+    raw.push({
+      severity: severityOf(match.severityRaw),
+      file: match.file,
+      ...(match.line === undefined ? {} : { line: match.line }),
+      ...(match.column === undefined ? {} : { column: match.column }),
+      code: match.code,
+      message: match.message,
+    });
   }
   return finishDiagnostics("typecheck", raw, input);
 };
