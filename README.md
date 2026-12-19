@@ -58,15 +58,15 @@ Egress Code is an open-source, local-first control plane for coding agents built
 
 ### Desktop App (Coming Soon)
 
-Prebuilt desktop installers are coming soon pending `v0.1.51` (no `v0.1.51` installer is published on
-[GitHub Releases](https://github.com/ElGodMES/EgressCode/releases) yet). Until then, use
+Check [GitHub Releases](https://github.com/ElGodMES/EgressCode/releases) for available prebuilt desktop
+installers. If none are available yet, use
 [Build and Run from Source](#build-and-run-from-source).
 
 Once published, choose the Windows `x64` or `arm64` NSIS installer (`.exe`) for your machine. It includes the local server and `ec` command, with support for WSL environments. On macOS and Linux, use the standalone CLI and web app.
 
 ### Standalone CLI (`ec`) (Coming Soon)
 
-Prebuilt standalone CLI downloads are coming soon pending `v0.1.51`. Until then, use
+Prebuilt standalone CLI downloads are coming soon. Until then, use
 [Build and Run from Source](#build-and-run-from-source).
 
 Once published, the standalone CLI needs no Node.js, npm, or compiler. It downloads the standalone runtime archive from [GitHub Releases](https://github.com/ElGodMES/EgressCode/releases) into `~/.ec/runtime` and links `ec` into `~/.local/bin`:
