@@ -50,7 +50,10 @@ import { providerMessageTextWithAttachmentPaths } from "@egresscode/provider-cor
 import { mcpToolPresentation } from "@egresscode/provider-core/server/mcpToolPresentation";
 import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
 import { parsePiCompactCommand, type PiCompactCommand } from "./commands.ts";
-import { mergeProviderInstanceEnvironment } from "@egresscode/provider-core/server/instanceEnvironment";
+import {
+  mergeProviderInstanceEnvironment,
+  mergeSourceControlAgentEnvironment,
+} from "@egresscode/provider-core/server/instanceEnvironment";
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
 import * as ProviderContinuationRequests from "@egresscode/provider-core/server/ProviderContinuationRequests";
@@ -499,6 +502,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: options.instanceId,
     driver: PI_PROVIDER,
+    // Dedicated local Pi RPC child process per session.
+    isolatesSessionEnvironment: true,
     getCapabilities: Effect.fn("PiAdapter.getCapabilities")(function () {
       return Effect.succeed(PiProviderCapabilitiesV2);
     }),
@@ -509,6 +514,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       input: ProviderAdapter.ProviderAdapterV2OpenSessionInput,
     ) {
       const scope = yield* Effect.scope;
+      const hostPlatform = yield* HostProcess.Platform;
       const cwd = input.runtimePolicy.cwd ?? host.paths.cwd;
       const mcpSession = yield* mcpSessions.read(input.threadId);
       const provideCacheFs = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem>) =>
@@ -558,7 +564,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           const launch = buildPiRpcLaunch({
             launchArgs: resolvedLaunchArgs.args,
             // PortScanner.AGENT_THREAD_ENV, as a literal because this package cannot reach apps/server.
-            environment: { ...options.environment, ECCODE_THREAD_ID: input.threadId },
+            environment: mergeSourceControlAgentEnvironment(
+              { ...options.environment, ECCODE_THREAD_ID: input.threadId },
+              input.sourceControlEnvironment,
+              hostPlatform,
+            ),
             mcpSession,
             extensionPath,
             sessionPath,

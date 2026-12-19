@@ -34,6 +34,7 @@ import * as Exit from "effect/Exit";
 import * as Queue from "effect/Queue";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Scope from "effect/Scope";
@@ -5674,4 +5675,87 @@ it.effect(
       Effect.scoped,
       Effect.provide(Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer)),
     ),
+);
+
+const decodeOpenCodeSettingsSync = Schema.decodeSync(OpenCodeSettings);
+
+it.effect.each([
+  { label: "local OpenCode receives redacted sourceControlEnvironment", external: false },
+  { label: "external serverUrl OpenCode fails closed", external: true },
+])("$label", ({ external }) =>
+  Effect.gen(function* () {
+    const seenServerEnvs: Array<NodeJS.ProcessEnv | undefined> = [];
+    const seenMarketplaceInputs: MarketplaceMcp.MarketplaceMcpReadInput[] = [];
+    const secret = "synthetic-opencode-gh-token";
+    const instanceId = ProviderInstanceId.make(
+      external ? "opencode-sc-external" : "opencode-sc-local",
+    );
+    const threadId = ThreadId.make(
+      external ? "thread-opencode-sc-external" : "thread-opencode-sc-local",
+    );
+    const adapter = yield* makeOpenCodeAdapterV2({
+      instanceId,
+      settings: decodeOpenCodeSettingsSync(
+        external ? { serverUrl: "https://remote.example/opencode" } : {},
+      ),
+      environment: { PATH: "/bin" },
+    }).pipe(
+      Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, {
+        connectToOpenCodeServer: (connectInput: { readonly environment?: NodeJS.ProcessEnv }) => {
+          seenServerEnvs.push(connectInput.environment);
+          return Effect.succeed({
+            url: "http://test.invalid",
+            external,
+            exitCode: external ? null : Effect.never,
+          });
+        },
+        createOpenCodeSdkClient: () => ({
+          event: {
+            subscribe: async () => ({
+              stream: (async function* () {})(),
+            }),
+          },
+          mcp: {
+            status: async () => ({ data: {} }),
+            add: async () => ({ data: {} }),
+          },
+          session: {
+            create: async () => ({
+              data: { id: "native-sc-session", time: { created: 1, updated: 1 } },
+            }),
+          },
+        }),
+      } as unknown as OpenCodeRuntime.OpenCodeRuntime["Service"]),
+      Effect.provideService(ProviderHost.ProviderHost, {
+        paths: { cwd: "/workspace/opencode" },
+        resolveAttachmentPath: () => null,
+      } as unknown as ProviderHost.ProviderHost["Service"]),
+      Effect.provideService(MarketplaceMcp.MarketplaceMcp, {
+        servers: (input) => {
+          seenMarketplaceInputs.push(input);
+          return Effect.succeed([]);
+        },
+      }),
+    );
+
+    assert.equal(adapter.isolatesSessionEnvironment, !external);
+    yield* adapter.openSession({
+      threadId,
+      providerSessionId: ProviderSessionId.make(
+        external ? "session-opencode-sc-external" : "session-opencode-sc-local",
+      ),
+      modelSelection: { instanceId, model: "anthropic/claude-sonnet", options: [] },
+      runtimePolicy: runtimePolicy("full-access", { cwd: "/workspace/opencode" }),
+      sourceControlEnvironment: { GH_TOKEN: Redacted.make(secret) },
+    });
+
+    assert.equal(seenServerEnvs.length, 1);
+    assert.equal(seenServerEnvs[0]?.GH_TOKEN, external ? undefined : secret);
+    if (!external) {
+      assert.isUndefined(seenMarketplaceInputs[0]?.env.GH_TOKEN);
+    }
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer)),
+  ),
 );

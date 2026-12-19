@@ -242,6 +242,7 @@ import {
 } from "@egresscode/provider-core/server/failure";
 import { turnScopedSelectionTransition } from "@egresscode/provider-core/server/selectionTransition";
 import { providerMessageTextWithAttachmentPaths } from "@egresscode/provider-core/server/attachmentPrompt";
+import { mergeSourceControlAgentEnvironment } from "@egresscode/provider-core/server/instanceEnvironment";
 import * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
 import {
   ProviderAdapterDriverCreateError,
@@ -6077,6 +6078,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: adapterOptions.instanceId,
     driver: CLAUDE_PROVIDER,
+    // Dedicated local Claude SDK query process per session.
+    isolatesSessionEnvironment: true,
     getCapabilities: Effect.fn("ClaudeAdapterV2.getCapabilities")(function () {
       return Effect.succeed(ClaudeProviderCapabilitiesV2);
     }),
@@ -13313,13 +13316,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ...(launchArgSettings === undefined
               ? {}
               : { sdkSettings: claudeSdkLaunchArgSettings(launchArgSettings) }),
-            environment: claudeQueryEnvironment(
-              adapterOptions.environment,
-              turnInput.appThread,
-              turnInput.appThread.lineage.relationshipToParent === "subagent"
-                ? yield* resolveSubagentPromptCacheTtl(turnInput.runtimePolicy.cwd)
-                : undefined,
-              shouldResume,
+            environment: mergeSourceControlAgentEnvironment(
+              claudeQueryEnvironment(
+                adapterOptions.environment,
+                turnInput.appThread,
+                turnInput.appThread.lineage.relationshipToParent === "subagent"
+                  ? yield* resolveSubagentPromptCacheTtl(turnInput.runtimePolicy.cwd)
+                  : undefined,
+                shouldResume,
+              ),
+              input.sourceControlEnvironment,
+              hostPlatform,
             ),
             tools: effectiveQueryPolicy.tools ?? CLAUDE_CODE_PRESET_TOOLS,
             ...(mcpOverrides.allowedTools === undefined

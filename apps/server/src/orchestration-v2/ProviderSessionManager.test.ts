@@ -17,7 +17,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
-  type ProviderSessionId,
+  ProviderSessionId,
   RunId,
   ThreadId,
   TurnItemId,
@@ -33,6 +33,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Redacted from "effect/Redacted";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 import { HttpServer } from "effect/http";
@@ -54,6 +55,7 @@ import {
   normalizeCodexThreadLoadModelSelection,
 } from "./Adapters/CodexAdapterV2.ts";
 import * as EventSink from "./EventSink.ts";
+import * as AgentSourceControlEnvironment from "./AgentSourceControlEnvironment.ts";
 import * as EventStore from "./EventStore.ts";
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -480,10 +482,10 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
     readonly mcpConfigs?: Ref.Ref<
       ReadonlyArray<McpProviderSession.McpProviderSessionConfig | undefined>
     >;
-    readonly beforeOpen?: (input: {
-      readonly providerSessionId: ProviderSessionId;
-      readonly initialProviderItemIdentityVersion?: 2;
-    }) => Effect.Effect<void>;
+    readonly isolatesSessionEnvironment?: boolean;
+    readonly beforeOpen?: (
+      input: ProviderAdapter.ProviderAdapterV2OpenSessionInput,
+    ) => Effect.Effect<void>;
     readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
     readonly hasPendingBackgroundWorkForThread?: Effect.Effect<boolean>;
     readonly backgroundTasksEndWithProcess?: boolean;
@@ -519,6 +521,9 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: ProviderInstanceId.make("codex"),
     driver: CODEX_DRIVER,
+    ...(options.isolatesSessionEnvironment === undefined
+      ? {}
+      : { isolatesSessionEnvironment: options.isolatesSessionEnvironment }),
     getCapabilities: () => Effect.succeed(options.capabilities ?? CodexCapabilities),
     planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
     openSession: (input) =>
@@ -659,10 +664,10 @@ function layerTest(input: {
   readonly mcpConfigs?: Ref.Ref<
     ReadonlyArray<McpProviderSession.McpProviderSessionConfig | undefined>
   >;
-  readonly beforeOpen?: (input: {
-    readonly providerSessionId: ProviderSessionId;
-    readonly initialProviderItemIdentityVersion?: 2;
-  }) => Effect.Effect<void>;
+  readonly isolatesSessionEnvironment?: boolean;
+  readonly beforeOpen?: (
+    input: ProviderAdapter.ProviderAdapterV2OpenSessionInput,
+  ) => Effect.Effect<void>;
   readonly failReleaseEventWrites?: boolean;
   readonly flakyReleaseWrites?: FlakyReleaseWrites;
   readonly pauseAttachWrite?: Parameters<typeof layerPausingAttachEventSink>[0];
@@ -688,6 +693,7 @@ function layerTest(input: {
   readonly serverSettingsLayer?: ReturnType<typeof ServerSettings.layerTest>;
   readonly projectServiceLayer?: Layer.Layer<ProjectService.ProjectService>;
   readonly installationGateLayer?: Layer.Layer<ProviderInstallationGate.ProviderInstallationGate>;
+  readonly agentSourceControlEnvironmentLayer?: Layer.Layer<AgentSourceControlEnvironment.AgentSourceControlEnvironment>;
 }) {
   const layerConfiguredEventSink =
     input.flakyReleaseWrites !== undefined
@@ -715,6 +721,9 @@ function layerTest(input: {
         ? {}
         : { extensionStatuses: input.extensionStatuses }),
       ...(input.mcpConfigs === undefined ? {} : { mcpConfigs: input.mcpConfigs }),
+      ...(input.isolatesSessionEnvironment === undefined
+        ? {}
+        : { isolatesSessionEnvironment: input.isolatesSessionEnvironment }),
       ...(input.beforeOpen === undefined ? {} : { beforeOpen: input.beforeOpen }),
       ...(input.hasPendingBackgroundWork === undefined
         ? {}
@@ -786,6 +795,9 @@ function layerTest(input: {
           input.installationGateLayer ?? ProviderInstallationGate.layer,
           ...(input.serverSettingsLayer === undefined ? [] : [input.serverSettingsLayer]),
           ...(input.projectServiceLayer === undefined ? [] : [input.projectServiceLayer]),
+          ...(input.agentSourceControlEnvironmentLayer === undefined
+            ? []
+            : [input.agentSourceControlEnvironmentLayer]),
         ),
       ),
     ),
@@ -6197,4 +6209,344 @@ it.effect(
         ),
       );
     }),
+);
+
+it.effect(
+  "passes redacted sourceControlEnvironment only to eligible isolated sessions and skips shared/ineligible adapters",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "ec-psm-sc-elig-" });
+      const secret = "synthetic-psm-token";
+      const makeScenario = (
+        label: string,
+        adapterConfig: {
+          readonly isolatesSessionEnvironment?: boolean;
+          readonly capabilities: OrchestrationV2ProviderCapabilities;
+        },
+      ) =>
+        Effect.gen(function* () {
+          const state = yield* Ref.make(emptyState);
+          const resolveCalls: Array<string> = [];
+          const openedInputs: Array<ProviderAdapter.ProviderAdapterV2OpenSessionInput> = [];
+          const key = Buffer.alloc(32, 3);
+          const scLayer = Layer.succeed(
+            AgentSourceControlEnvironment.AgentSourceControlEnvironment,
+            AgentSourceControlEnvironment.AgentSourceControlEnvironment.of({
+              resolve: (targetCwd) =>
+                Effect.sync(() => {
+                  resolveCalls.push(targetCwd);
+                  return { GH_TOKEN: Redacted.make(secret) };
+                }),
+              fingerprint: (env) =>
+                AgentSourceControlEnvironment.fingerprintAgentSourceControlEnvironment(env, key),
+            }),
+          );
+          const stateDuringSession = yield* Ref.make(emptyState);
+          yield* Effect.gen(function* () {
+            const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+            const eventSink = yield* EventSink.EventSinkV2;
+            const idAllocator = yield* IdAllocator.IdAllocatorV2;
+            const threadId = ThreadId.make(`thread-psm-sc-${label}`);
+            const providerSessionId = ProviderSessionId.make(`session-psm-sc-${label}`);
+            yield* eventSink.write({
+              events: [
+                yield* makeThreadCreatedEvent({
+                  idAllocator,
+                  threadId,
+                  now: yield* DateTime.now,
+                }),
+              ],
+            });
+            yield* manager.open({
+              threadId,
+              providerSessionId,
+              modelSelection,
+              runtimePolicy: { ...runtimePolicy, cwd },
+            });
+            if (label === "shared") {
+              yield* manager.open({
+                threadId,
+                providerSessionId,
+                modelSelection,
+                runtimePolicy: { ...runtimePolicy, cwd },
+              });
+            }
+            yield* Ref.set(stateDuringSession, yield* Ref.get(state));
+          }).pipe(
+            Effect.provide(
+              layerTest({
+                state,
+                idleTimeoutMs: 1000,
+                capabilities: adapterConfig.capabilities,
+                ...(adapterConfig.isolatesSessionEnvironment === undefined
+                  ? {}
+                  : { isolatesSessionEnvironment: adapterConfig.isolatesSessionEnvironment }),
+                beforeOpen: (openInput) =>
+                  Effect.sync(() => {
+                    openedInputs.push(openInput);
+                  }),
+                agentSourceControlEnvironmentLayer: scLayer,
+              }),
+            ),
+          );
+          return { resolveCalls, openedInputs, liveState: yield* Ref.get(stateDuringSession) };
+        });
+
+      const ineligible = yield* makeScenario("ineligible", {
+        capabilities: ExclusiveCapabilities,
+      });
+      assert.deepEqual(ineligible.resolveCalls, []);
+      assert.isUndefined(ineligible.openedInputs[0]?.sourceControlEnvironment);
+
+      const shared = yield* makeScenario("shared", {
+        isolatesSessionEnvironment: true,
+        capabilities: CodexCapabilities,
+      });
+      assert.deepEqual(shared.resolveCalls, []);
+      assert.isUndefined(shared.openedInputs[0]?.sourceControlEnvironment);
+      assert.equal(shared.liveState.openCount, 1);
+      assert.equal(shared.liveState.closeCount, 0);
+
+      const eligible = yield* makeScenario("eligible", {
+        isolatesSessionEnvironment: true,
+        capabilities: ExclusiveCapabilities,
+      });
+      assert.deepEqual(eligible.resolveCalls, [cwd]);
+      assert.isTrue(
+        Redacted.isRedacted(eligible.openedInputs[0]?.sourceControlEnvironment?.GH_TOKEN),
+      );
+      assert.notInclude(
+        String(eligible.openedInputs[0]?.sourceControlEnvironment?.GH_TOKEN),
+        secret,
+      );
+      assert.equal(
+        Redacted.value(eligible.openedInputs[0]!.sourceControlEnvironment!.GH_TOKEN!),
+        secret,
+      );
+      assert.notInclude(JSON.stringify(eligible.openedInputs[0]?.runtimePolicy), secret);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "reopens an idle isolated session when its sourceControlEnvironment changes or clears, keeps it when unchanged, and isolates distinct sessions",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const cwdA = yield* fs.makeTempDirectoryScoped({ prefix: "ec-psm-sc-a-" });
+      const cwdB = yield* fs.makeTempDirectoryScoped({ prefix: "ec-psm-sc-b-" });
+      const state = yield* Ref.make(emptyState);
+      const opened: Array<{
+        readonly sessionId: ProviderSessionId;
+        readonly token: string | undefined;
+      }> = [];
+      const resolveCalls: Array<string> = [];
+      const currentByCwd = new Map<string, string | undefined>([
+        [cwdA, "synthetic-alice"],
+        [cwdB, "synthetic-carol"],
+      ]);
+      const key = Buffer.alloc(32, 9);
+      const scLayer = Layer.succeed(
+        AgentSourceControlEnvironment.AgentSourceControlEnvironment,
+        AgentSourceControlEnvironment.AgentSourceControlEnvironment.of({
+          resolve: (targetCwd) =>
+            Effect.sync(() => {
+              resolveCalls.push(targetCwd);
+              const token = currentByCwd.get(targetCwd);
+              return token === undefined ? {} : { GH_TOKEN: Redacted.make(token) };
+            }),
+          fingerprint: (env) =>
+            AgentSourceControlEnvironment.fingerprintAgentSourceControlEnvironment(env, key),
+        }),
+      );
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const now = yield* DateTime.now;
+        const threadA = ThreadId.make("thread-psm-sc-reuse-a");
+        const sessionA = ProviderSessionId.make("session-psm-sc-reuse-a");
+        const threadB = ThreadId.make("thread-psm-sc-reuse-b");
+        const sessionB = ProviderSessionId.make("session-psm-sc-reuse-b");
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: threadA, now }),
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: threadB, now }),
+          ],
+        });
+
+        // Initial opens isolate session A and session B independently.
+        const runtimeAInitial = yield* manager.open({
+          threadId: threadA,
+          providerSessionId: sessionA,
+          modelSelection,
+          runtimePolicy: { ...runtimePolicy, cwd: cwdA },
+        });
+        const runtimeBInitial = yield* manager.open({
+          threadId: threadB,
+          providerSessionId: sessionB,
+          modelSelection,
+          runtimePolicy: { ...runtimePolicy, cwd: cwdB },
+        });
+        assert.deepEqual(opened, [
+          { sessionId: sessionA, token: "synthetic-alice" },
+          { sessionId: sessionB, token: "synthetic-carol" },
+        ]);
+
+        // Unchanged choice reuses session A without reopening.
+        const runtimeAUnchanged = yield* manager.open({
+          threadId: threadA,
+          providerSessionId: sessionA,
+          modelSelection,
+          runtimePolicy: { ...runtimePolicy, cwd: cwdA },
+        });
+        assert.strictEqual(runtimeAUnchanged, runtimeAInitial);
+        assert.equal((yield* Ref.get(state)).openCount, 2);
+        assert.equal((yield* Ref.get(state)).closeCount, 0);
+
+        // Changed choice reopens only session A with Bob's redacted token (resolving once).
+        currentByCwd.set(cwdA, "synthetic-bob");
+        const runtimeABob = yield* manager.open({
+          threadId: threadA,
+          providerSessionId: sessionA,
+          modelSelection,
+          runtimePolicy: { ...runtimePolicy, cwd: cwdA },
+        });
+        assert.notStrictEqual(runtimeABob, runtimeAInitial);
+        assert.equal((yield* Ref.get(state)).openCount, 3);
+        assert.equal((yield* Ref.get(state)).closeCount, 1);
+        assert.deepEqual(opened[2], { sessionId: sessionA, token: "synthetic-bob" });
+
+        // Clearing the choice reopens session A with no sourceControlEnvironment (resolving once).
+        currentByCwd.set(cwdA, undefined);
+        const runtimeACleared = yield* manager.open({
+          threadId: threadA,
+          providerSessionId: sessionA,
+          modelSelection,
+          runtimePolicy: { ...runtimePolicy, cwd: cwdA },
+        });
+        assert.notStrictEqual(runtimeACleared, runtimeABob);
+        assert.equal((yield* Ref.get(state)).openCount, 4);
+        assert.equal((yield* Ref.get(state)).closeCount, 2);
+        assert.deepEqual(opened[3], { sessionId: sessionA, token: undefined });
+
+        // Distinct session B remains open and reused with its original runtime.
+        const runtimeBAfter = yield* manager.open({
+          threadId: threadB,
+          providerSessionId: sessionB,
+          modelSelection,
+          runtimePolicy: { ...runtimePolicy, cwd: cwdB },
+        });
+        assert.strictEqual(runtimeBAfter, runtimeBInitial);
+        assert.equal((yield* Ref.get(state)).openCount, 4);
+        assert.equal((yield* Ref.get(state)).closeCount, 2);
+        assert.deepEqual(resolveCalls, [cwdA, cwdB, cwdA, cwdA, cwdA, cwdB]);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 1000,
+            capabilities: ExclusiveCapabilities,
+            isolatesSessionEnvironment: true,
+            beforeOpen: (openInput) =>
+              Effect.sync(() => {
+                const token = openInput.sourceControlEnvironment?.GH_TOKEN;
+                opened.push({
+                  sessionId: openInput.providerSessionId,
+                  token: token === undefined ? undefined : Redacted.value(token),
+                });
+              }),
+            agentSourceControlEnvironmentLayer: scLayer,
+          }),
+        ),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "does not release an exclusive session with pending background work when account changes",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "ec-psm-sc-busy-" });
+      const state = yield* Ref.make(emptyState);
+      const hasPendingWork = yield* Ref.make(true);
+      const pendingWorkChecks = yield* Ref.make(0);
+      const openedTokens: Array<string | undefined> = [];
+      let token: string | undefined = "synthetic-alice";
+      const key = Buffer.alloc(32, 11);
+      const scLayer = Layer.succeed(
+        AgentSourceControlEnvironment.AgentSourceControlEnvironment,
+        AgentSourceControlEnvironment.AgentSourceControlEnvironment.of({
+          resolve: () =>
+            Effect.sync(() => (token === undefined ? {} : { GH_TOKEN: Redacted.make(token) })),
+          fingerprint: (env) =>
+            AgentSourceControlEnvironment.fingerprintAgentSourceControlEnvironment(env, key),
+        }),
+      );
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const threadId = ThreadId.make("thread-psm-sc-busy");
+        const providerSessionId = ProviderSessionId.make("session-psm-sc-busy");
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({
+              idAllocator,
+              threadId,
+              now: yield* DateTime.now,
+            }),
+          ],
+        });
+        const initialRuntime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy: { ...runtimePolicy, cwd },
+        });
+        token = "synthetic-bob";
+        const busyRuntime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy: { ...runtimePolicy, cwd },
+        });
+        assert.strictEqual(busyRuntime, initialRuntime);
+        assert.isAtLeast(yield* Ref.get(pendingWorkChecks), 1);
+        assert.equal((yield* Ref.get(state)).openCount, 1);
+        assert.equal((yield* Ref.get(state)).closeCount, 0);
+
+        // Once pending background work finishes, the changed account reopens the idle session.
+        yield* Ref.set(hasPendingWork, false);
+        const reopenedRuntime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy: { ...runtimePolicy, cwd },
+        });
+        assert.notStrictEqual(reopenedRuntime, initialRuntime);
+        assert.equal((yield* Ref.get(state)).openCount, 2);
+        assert.equal((yield* Ref.get(state)).closeCount, 1);
+        assert.deepEqual(openedTokens, ["synthetic-alice", "synthetic-bob"]);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 1000,
+            capabilities: ExclusiveCapabilities,
+            isolatesSessionEnvironment: true,
+            beforeOpen: (openInput) =>
+              Effect.sync(() => {
+                const ghToken = openInput.sourceControlEnvironment?.GH_TOKEN;
+                openedTokens.push(ghToken === undefined ? undefined : Redacted.value(ghToken));
+              }),
+            hasPendingBackgroundWork: Ref.update(pendingWorkChecks, (count) => count + 1).pipe(
+              Effect.andThen(Ref.get(hasPendingWork)),
+            ),
+            agentSourceControlEnvironmentLayer: scLayer,
+          }),
+        ),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

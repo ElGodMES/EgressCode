@@ -3,9 +3,13 @@ import { describe, expect, it } from "@effect/vitest";
 import { SecretProviderId } from "@egresscode/contracts";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
+import * as Redacted from "effect/Redacted";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 
-import { mergeProviderInstanceEnvironment } from "./instanceEnvironment.ts";
+import {
+  mergeProviderInstanceEnvironment,
+  mergeSourceControlAgentEnvironment,
+} from "./instanceEnvironment.ts";
 
 describe("mergeProviderInstanceEnvironment", () => {
   it.effect.each([
@@ -126,4 +130,87 @@ describe("mergeProviderInstanceEnvironment", () => {
       });
     }).pipe(Effect.provide(NodeServices.layer)),
   );
+});
+
+describe("mergeSourceControlAgentEnvironment", () => {
+  it("returns baseEnv untouched when empty or undefined", () => {
+    const baseEnv = { PATH: "/bin" };
+    expect(mergeSourceControlAgentEnvironment(baseEnv, undefined, "linux")).toBe(baseEnv);
+    expect(mergeSourceControlAgentEnvironment(baseEnv, {}, "linux")).toBe(baseEnv);
+  });
+
+  it("injects redacted values into a cloned env without mutating baseEnv", () => {
+    const secret = "synthetic-gh-token";
+    const baseEnv = { PATH: "/bin" };
+    const merged = mergeSourceControlAgentEnvironment(
+      baseEnv,
+      { GH_TOKEN: Redacted.make(secret) },
+      "linux",
+    );
+    expect(merged).toEqual({ PATH: "/bin", GH_TOKEN: secret });
+    expect(baseEnv).toEqual({ PATH: "/bin" });
+  });
+
+  it("preserves host or provider GH_TOKEN and GITHUB_TOKEN without shadowing", () => {
+    const withGhToken = { GH_TOKEN: "provider-gh-token", PATH: "/bin" };
+    expect(
+      mergeSourceControlAgentEnvironment(
+        withGhToken,
+        { GH_TOKEN: Redacted.make("chosen-login-token") },
+        "linux",
+      ),
+    ).toBe(withGhToken);
+
+    const withGithubToken = { GITHUB_TOKEN: "provider-github-token", PATH: "/bin" };
+    expect(
+      mergeSourceControlAgentEnvironment(
+        withGithubToken,
+        { GH_TOKEN: Redacted.make("chosen-login-token") },
+        "linux",
+      ),
+    ).toBe(withGithubToken);
+  });
+
+  it("checks token precedence case-insensitively on Windows only", () => {
+    const winLowerGh = { gh_token: "host-win-token", PATH: "C:\\bin" };
+    expect(
+      mergeSourceControlAgentEnvironment(
+        winLowerGh,
+        { GH_TOKEN: Redacted.make("chosen-login-token") },
+        "win32",
+      ),
+    ).toBe(winLowerGh);
+
+    const winMixedGithub = { GitHub_Token: "host-win-github-token", PATH: "C:\\bin" };
+    expect(
+      mergeSourceControlAgentEnvironment(
+        winMixedGithub,
+        { GH_TOKEN: Redacted.make("chosen-login-token") },
+        "win32",
+      ),
+    ).toBe(winMixedGithub);
+
+    const posixLowerGh = { gh_token: "unrelated-lower", PATH: "/bin" };
+    expect(
+      mergeSourceControlAgentEnvironment(
+        posixLowerGh,
+        { GH_TOKEN: Redacted.make("chosen-login-token") },
+        "linux",
+      ),
+    ).toEqual({ gh_token: "unrelated-lower", PATH: "/bin", GH_TOKEN: "chosen-login-token" });
+  });
+
+  it("skips blank redacted values and existing non-token keys", () => {
+    const baseEnv = { PATH: "/bin", GH_HOST: "github.example.com" };
+    expect(
+      mergeSourceControlAgentEnvironment(
+        baseEnv,
+        {
+          GH_TOKEN: Redacted.make("   "),
+          GH_HOST: Redacted.make("github.com"),
+        },
+        "linux",
+      ),
+    ).toBe(baseEnv);
+  });
 });

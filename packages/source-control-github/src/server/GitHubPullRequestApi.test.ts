@@ -133,12 +133,35 @@ const mockedStackMemberships = vi.fn<(call: ApiCall) => ApiAnswer>(() =>
   Effect.succeed(output('{"data":{}}')),
 );
 
+const mockAppCredential = (host: string) =>
+  mockedAppToken(host).pipe(
+    Effect.map(
+      Option.map((token) => ({
+        source: "app" as const,
+        token: Redacted.make(token),
+        fingerprint: `${host}:${token}`,
+      })),
+    ),
+  );
+
 const mockApi = Layer.succeed(
   GitHubRest.GitHubRest,
   GitHubRest.GitHubRest.of({
     rest: (input) => mockedExecute({ kind: "rest", ...input }),
-    credential: (host) => mockedCredential(host),
-    appCredential: () => Effect.succeedNone,
+    // Mirror GitHubRequestPolicy.credential: saved is absent in this layer, so the app outranks
+    // personal lookups unless `personal` is set.
+    credential: (host, options) =>
+      options?.personal === true
+        ? mockedCredential(host)
+        : mockAppCredential(host).pipe(
+            Effect.flatMap(
+              Option.match({
+                onNone: () => mockedCredential(host),
+                onSome: Effect.succeed,
+              }),
+            ),
+          ),
+    appCredential: mockAppCredential,
   }),
 );
 
@@ -1563,8 +1586,9 @@ layer("GitHubPullRequestApi.layer", (it) => {
   );
 
   /**
-   * Lists a repository GitHub will not return, answering credential lookups in turn (the last
-   * answer repeats; `undefined` is no credential), and returns the error with the tokens sent.
+   * Lists a repository GitHub will not return under a fresh GitHub App access cache covering
+   * `acme`, answering non-app credential lookups in turn (the last answer repeats; `undefined` is
+   * no credential), and returns the error with the GraphQL tokens sent.
    */
   const listUnreadableRepository = (
     ...lookups: ReadonlyArray<
@@ -1574,6 +1598,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
   ) => {
     mockedExecute.mockClear();
     let lookup = 0;
+    const installationReads: Array<string | undefined> = [];
     mockedCredential.mockImplementation((host) =>
       Effect.suspend(() => {
         const held = lookups[Math.min(lookup++, lookups.length - 1)];
@@ -1591,23 +1616,59 @@ layer("GitHubPullRequestApi.layer", (it) => {
             });
       }),
     );
-    route(
-      ["PullRequestSearch", { data: { search: { pageInfo: lastPage, nodes: [] } } }],
-      [
-        "PullRequestList",
-        {
-          data: { repository: null },
-          errors: [
-            {
-              type: "NOT_FOUND",
-              path: ["repository"],
-              message: "Could not resolve to a Repository with the name 'acme/private'.",
-            },
-          ],
-        },
-      ],
+    mockedExecute.mockImplementation((call) => {
+      if (call.kind === "rest" && call.path.startsWith("user/installations")) {
+        return Effect.gen(function* () {
+          const pinned = yield* GitHubRequestPolicy.PinnedGitHubCredential;
+          installationReads.push(pinned?.credentialFingerprint);
+          return output(
+            encodeJson({
+              installations: [{ id: 1, repository_selection: "all", account: { login: "acme" } }],
+            }),
+          );
+        });
+      }
+      if (matches(call, "PullRequestSearch")) {
+        return Effect.succeed(
+          output(encodeJson({ data: { search: { pageInfo: lastPage, nodes: [] } } })),
+        );
+      }
+      if (matches(call, "PullRequestList")) {
+        return Effect.succeed(
+          output(
+            encodeJson({
+              data: { repository: null },
+              errors: [
+                {
+                  type: "NOT_FOUND",
+                  path: ["repository"],
+                  message: "Could not resolve to a Repository with the name 'acme/private'.",
+                },
+              ],
+            }),
+          ),
+        );
+      }
+      return Effect.succeed(output("{}"));
+    });
+    const appAccess = GitHubAppAccess.make.pipe(
+      Effect.provide(
+        Layer.merge(
+          mockApi,
+          Layer.mock(GitHubAppSignIn.GitHubAppSignIn)({
+            enabled: true,
+            token: (host) => mockedAppToken(host),
+            invalidate: () => Effect.void,
+          }),
+        ),
+      ),
     );
-    return GitHubPullRequestProvider.make.pipe(
+    return appAccess.pipe(
+      Effect.flatMap((access) =>
+        GitHubPullRequestProvider.make.pipe(
+          Effect.provideService(GitHubAppAccess.GitHubAppAccess, access),
+        ),
+      ),
       Effect.flatMap((provider) =>
         Effect.flip(
           provider.listChangeRequests({
@@ -1623,8 +1684,10 @@ layer("GitHubPullRequestApi.layer", (it) => {
       ),
       Effect.map((error) => ({
         error,
-        sentWith: mockedExecute.mock.calls.map(([call]) =>
-          call.kind === "graphql" ? call.authorization : undefined,
+        installationReads,
+        personalLookups: lookup,
+        sentWith: mockedExecute.mock.calls.flatMap(([call]) =>
+          call.kind === "graphql" ? [call.authorization] : [],
         ),
       })),
     );
@@ -1637,21 +1700,25 @@ layer("GitHubPullRequestApi.layer", (it) => {
         { token: "first", source: "settings" },
         { token: "replaced", source: "settings" },
       );
+      expect(saved.installationReads).toEqual([]);
       expect(saved.error.accessHint).toContain("saved GitHub token");
       assert.isAbove(saved.sentWith.length, 1);
       for (const authorization of saved.sentWith) expect(authorization).toContain("first");
 
-      // The policy hands what the app cannot see to the gh login, which GitHub refuses too.
+      // The policy hands what the covered app cannot see to the gh login, which GitHub refuses too.
       mockedAppToken.mockReturnValue(Effect.succeedSome("app"));
-      const app = { token: "app", source: "app" } as const;
       const gh = { token: "personal", source: "gh" } as const;
-      const retried = yield* listUnreadableRepository(app, gh);
+      const retried = yield* listUnreadableRepository(gh);
+      expect(retried.installationReads).toEqual(["github.com:app"]);
+      expect(retried.personalLookups).toBe(1);
       expect(retried.error.accessHint).toContain("gh login");
       expect(retried.sentWith).toEqual(["Bearer app", "Bearer app", "Bearer personal"]);
 
       // With no gh login when the app is refused, the app made the last request; a login that
       // turns up afterwards is not named.
-      const appOnly = yield* listUnreadableRepository(app, undefined, gh);
+      const appOnly = yield* listUnreadableRepository(undefined, gh);
+      expect(appOnly.installationReads).toEqual(["github.com:app"]);
+      expect(appOnly.personalLookups).toBe(1);
       assert.isUndefined(appOnly.error.accessHint);
       expect(appOnly.sentWith).toEqual(["Bearer app", "Bearer app"]);
     }),

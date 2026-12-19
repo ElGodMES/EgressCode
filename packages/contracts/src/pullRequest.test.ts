@@ -72,6 +72,24 @@ describe("PullRequestListResult", () => {
 
     expect(decoded).toStrictEqual(LIST_RESULT);
   });
+
+  it("preserves optional entry viewer and rejects blank values", () => {
+    const codec = Schema.toCodecJson(PullRequestListResult);
+    const withViewer: PullRequestListResult = {
+      ...LIST_RESULT,
+      entries: [{ ...LIST_RESULT.entries[0]!, viewer: "alice" }],
+    };
+
+    expect(Schema.decodeSync(codec)(Schema.encodeUnknownSync(codec)(withViewer))).toStrictEqual(
+      withViewer,
+    );
+    expect(() =>
+      Schema.decodeUnknownSync(codec)({
+        ...LIST_RESULT,
+        entries: [{ ...LIST_RESULT.entries[0]!, viewer: "   " }],
+      }),
+    ).toThrow();
+  });
 });
 
 describe("PullRequestCapabilities", () => {

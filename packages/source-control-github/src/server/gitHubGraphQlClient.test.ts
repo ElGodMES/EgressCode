@@ -12,6 +12,7 @@ import * as GitHubRest from "./GitHubRest.ts";
 import * as GitHubCredentials from "./GitHubCredentials.ts";
 import * as GitHubGraphQlClient from "./gitHubGraphQlClient.ts";
 import * as GitHubQuota from "./GitHubQuota.ts";
+import * as GitHubRequestPolicy from "./GitHubRequestPolicy.ts";
 import { PullRequestBatchesGraphQLGroup } from "./pullRequestBatches.graphql.ts";
 import * as GitHubAppSignIn from "./GitHubAppSignIn.ts";
 
@@ -142,6 +143,49 @@ describe("GitHubGraphQlAuth", () => {
         ]);
         expect(requests[0]?.headers["authorization"]).toBe("Bearer secret");
         expect(requests[0]?.headers["x-github-api-version"]).toBe("2022-11-28");
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "isolates GraphQL batches by repository credential scope while keeping unruled repos batched",
+    () => {
+      const { layer, requests } = harness(() =>
+        json({
+          data: { _0_repository: { pullRequest: stats }, _1_repository: { pullRequest: stats } },
+        }),
+      );
+      return Effect.gen(function* () {
+        const client = yield* GraphQLClient.make(
+          PullRequestBatchesGraphQLGroup.middleware(GitHubGraphQlClient.GitHubGraphQlAuth),
+        ).pipe(Effect.provide(GitHubGraphQlClient.layer));
+        const resolver = GraphQLResolver.aliased(client.PullRequestStats, {
+          batchKey: GitHubGraphQlClient.batchKey,
+        });
+        const lookup = (repository: string, number: number, batchKey?: string) => {
+          const [owner, name] = repository.split("/");
+          return GraphQLResolver.request({ owner: owner!, name: name!, number }, resolver).pipe(
+            Effect.provideService(GitHubGraphQlClient.GitHubGraphQlTarget, {
+              host: "github.com",
+              operation: "stats",
+            }),
+            Effect.provideService(GitHubRequestPolicy.GitHubRepositoryScope, {
+              host: "github.com",
+              repository,
+              ...(batchKey === undefined ? {} : { batchKey }),
+            }),
+          );
+        };
+        yield* Effect.all(
+          [
+            lookup("org-a/repo-a", 1, "fp:alice"),
+            lookup("org-b/repo-b", 2, "fp:bob"),
+            lookup("org-c/repo-c", 3),
+            lookup("org-d/repo-d", 4),
+          ],
+          { concurrency: "unbounded" },
+        );
+        expect(requests).toHaveLength(3);
       }).pipe(Effect.provide(layer));
     },
   );

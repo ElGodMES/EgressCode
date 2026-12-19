@@ -156,6 +156,7 @@ import {
   makeSubagentConversationArtifacts,
   subagentThreadTitle,
 } from "@egresscode/provider-core/server/subagentProjection";
+import type * as Redacted from "effect/Redacted";
 import * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
 
 export const ACP_PROTOCOL = "acp.ndjson-jsonrpc" as const;
@@ -313,6 +314,8 @@ export interface AcpAdapterV2RuntimeInput {
   readonly acpMcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
   readonly httpMcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
   readonly processEnvironment?: NodeJS.ProcessEnv;
+  /** Redacted per-session source-control env, forwarded only for isolated local flavors. */
+  readonly sourceControlEnvironment?: Readonly<Record<string, Redacted.Redacted<string>>>;
   readonly resumeSessionId?: string;
   readonly interruptPromptOnCancel?: boolean;
   readonly sessionMeta?: NonNullable<AcpSessionRuntime.AcpSessionRuntimeOptions["sessionMeta"]>;
@@ -676,6 +679,12 @@ interface AcpPromptOutcomeFailure {
 }
 
 export interface AcpAdapterV2Flavor {
+  /**
+   * True only when this flavor spawns an isolated local process per session and consumes
+   * `sourceControlEnvironment` safely without leaking it to shared/remote servers, client
+   * terminals, argv, logs, or recorded protocol frames. Defaults to false (fail closed).
+   */
+  readonly isolatesSessionEnvironment?: boolean;
   readonly buildAttachmentPrompt?: (input: {
     readonly text: string;
     readonly attachments: ReadonlyArray<ChatAttachment>;
@@ -2469,6 +2478,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: options.instanceId,
     driver,
+    // Fail closed unless the flavor explicitly opts in as an isolated local per-session process.
+    isolatesSessionEnvironment: flavor.isolatesSessionEnvironment === true,
     getCapabilities: Effect.fn("AcpAdapter.getCapabilities")(function* () {
       return yield* readCapabilities;
     }),
@@ -3297,6 +3308,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             ...(mcpContext.processEnvironment === undefined
               ? {}
               : { processEnvironment: mcpContext.processEnvironment }),
+            ...(flavor.isolatesSessionEnvironment === true &&
+            input.sourceControlEnvironment !== undefined
+              ? { sourceControlEnvironment: input.sourceControlEnvironment }
+              : {}),
             ...(resumeSessionId === undefined ? {} : { resumeSessionId }),
             interruptPromptOnCancel: flavor.interruptPromptOnCancel ?? false,
             clientCapabilities: {

@@ -22,6 +22,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Redacted from "effect/Redacted";
 import * as Stream from "effect/Stream";
 
 import {
@@ -391,5 +392,137 @@ describe("AcpAdapterV2 marketplace MCP context", () => {
         ),
       );
     },
+  );
+});
+
+describe("AcpAdapterV2 sourceControlEnvironment isolation", () => {
+  const makeNoopRuntime = () => {
+    const noopHandler = () => Effect.void;
+    return {
+      handleRequestPermission: noopHandler,
+      handleElicitation: noopHandler,
+      handleMcpConnect: noopHandler,
+      handleMcpMessage: noopHandler,
+      handleMcpDisconnect: noopHandler,
+      handleMcpNotification: noopHandler,
+      handleReadTextFile: noopHandler,
+      handleWriteTextFile: noopHandler,
+      handleCreateTerminal: noopHandler,
+      handleTerminalOutput: noopHandler,
+      handleTerminalWaitForExit: noopHandler,
+      handleTerminalKill: noopHandler,
+      handleTerminalRelease: noopHandler,
+      handleSessionUpdate: noopHandler,
+      handleElicitationComplete: noopHandler,
+      handleUnknownExtRequest: noopHandler,
+      handleUnknownExtNotification: noopHandler,
+      handleExtRequest: noopHandler,
+      handleExtNotification: noopHandler,
+      initialize: () => Effect.succeed({ protocolVersion: 1 }),
+      start: () =>
+        Effect.succeed({
+          sessionId: "acp-sc-env-session",
+          initializeResult: { protocolVersion: 1 },
+          sessionSetupResult: {
+            sessionId: "acp-sc-env-session",
+            modes: null,
+            models: null,
+            configOptions: [],
+          },
+          modelConfigId: undefined,
+        }),
+      getEvents: () => Stream.empty,
+      drainEvents: Effect.void,
+      getModeState: Effect.undefined,
+      getConfigOptions: Effect.succeed([]),
+      configOptionChanges: Stream.empty,
+      prompt: () => Effect.succeed({ stopReason: "end_turn" }),
+      cancel: Effect.void,
+      closeSession: () => Effect.succeed({}),
+    } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
+  };
+
+  it.effect.each([
+    { label: "withholds when flavor does not opt in", isolatesSessionEnvironment: false },
+    { label: "forwards redacted separately when flavor opts in", isolatesSessionEnvironment: true },
+  ])("$label", ({ isolatesSessionEnvironment }) =>
+    Effect.gen(function* () {
+      const seenRuntimeInputs: AcpAdapterV2RuntimeInput[] = [];
+      const secret = "synthetic-acp-sc-token";
+      const adapter = yield* makeAcpAdapterV2({
+        instanceId: ProviderInstanceId.make(
+          isolatesSessionEnvironment ? "acp-sc-opt-in" : "acp-sc-default",
+        ),
+        selfInvocation: { command: process.execPath, entrypoint: undefined },
+        flavor: {
+          driver: ProviderDriverKind.make("acp"),
+          capabilities: AcpProviderCapabilitiesV2,
+          ...(isolatesSessionEnvironment ? { isolatesSessionEnvironment: true } : {}),
+          makeRuntime: (runtimeInput) => {
+            seenRuntimeInputs.push(runtimeInput);
+            return Effect.succeed(makeNoopRuntime());
+          },
+        },
+      });
+      assert.equal(adapter.isolatesSessionEnvironment, isolatesSessionEnvironment);
+      const threadId = ThreadId.make("thread-acp-sc-env");
+      const session = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("session-acp-sc-env"),
+        modelSelection: {
+          instanceId: adapter.instanceId,
+          model: "mock-model",
+        },
+        runtimePolicy: {
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          cwd: "/workspace/repo",
+        },
+        sourceControlEnvironment: {
+          GH_TOKEN: Redacted.make(secret),
+        },
+      });
+      yield* session.ensureThread({
+        threadId,
+        modelSelection: {
+          instanceId: adapter.instanceId,
+          model: "mock-model",
+        },
+        runtimePolicy: {
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          cwd: "/workspace/repo",
+        },
+      });
+      assert.equal(seenRuntimeInputs.length, 1);
+      const runtimeInput = seenRuntimeInputs[0]!;
+      assert.isUndefined(runtimeInput.processEnvironment?.GH_TOKEN);
+      if (isolatesSessionEnvironment) {
+        assert.isDefined(runtimeInput.sourceControlEnvironment?.GH_TOKEN);
+        assert.isTrue(Redacted.isRedacted(runtimeInput.sourceControlEnvironment!.GH_TOKEN));
+        assert.notInclude(String(runtimeInput.sourceControlEnvironment!.GH_TOKEN), secret);
+        assert.equal(Redacted.value(runtimeInput.sourceControlEnvironment!.GH_TOKEN!), secret);
+      } else {
+        assert.isUndefined(runtimeInput.sourceControlEnvironment);
+      }
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          Layer.succeed(AgentScope, { currentThreadId: () => Effect.undefined } as never),
+          Layer.succeed(ProviderHost.ProviderHost, {
+            paths: { cwd: "/workspace/repo" },
+            resolveAttachmentPath: () => null,
+          } as unknown as ProviderHost.ProviderHost["Service"]),
+          Layer.succeed(MarketplaceMcp.MarketplaceMcp, {
+            servers: () => Effect.succeed([]),
+          }),
+        ),
+      ),
+    ),
   );
 });

@@ -194,3 +194,84 @@ it.effect("leaves users without the app sign-in, other hosts, and refusals to po
     assert.equal(missing.posts.length, 2, "other pull requests on the host still subscribe");
   }),
 );
+
+it.effect(
+  "scopes event subscriptions to the repository credential and skips non-app ruled repositories",
+  () =>
+    Effect.gen(function* () {
+      const credentialRepos: Array<string | undefined> = [];
+      const restRepos: Array<string | undefined> = [];
+      const rest = GitHubRest.GitHubRest.of({
+        rest: (input) =>
+          Effect.sync(() => {
+            restRepos.push(input.repository);
+            return {
+              status: input.method === "DELETE" ? 204 : 201,
+              headers: {},
+              body:
+                input.method === "DELETE"
+                  ? ""
+                  : JSON.stringify({
+                      id: 99,
+                      events_url: "https://api.github.com/event-subscriptions/99/events",
+                    }),
+              truncated: false,
+              invalidUtf8: false,
+            };
+          }),
+        credential: (_host, options) =>
+          Effect.sync(() => {
+            credentialRepos.push(options?.repository);
+            return options?.repository === "org-b/repo-b"
+              ? {
+                  token: Redacted.make("syn-ruled-token"),
+                  fingerprint: "fp:ruled",
+                  source: "gh" as const,
+                }
+              : {
+                  token: Redacted.make("syn-app-token"),
+                  fingerprint: "fp:app",
+                  source: "app" as const,
+                };
+          }),
+        appCredential: () =>
+          Effect.succeedSome({
+            token: Redacted.make("syn-app-token"),
+            fingerprint: "fp:app",
+            source: "app" as const,
+          }),
+      });
+      const sseAuth: Array<string | undefined> = [];
+      const httpClient = HttpClient.make((request) => {
+        sseAuth.push(request.headers.authorization);
+        return Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            new Response(": heartbeat\n\n", {
+              status: 200,
+              headers: { "content-type": "text/event-stream" },
+            }),
+          ),
+        );
+      });
+      const events = yield* eventsOf(rest, httpClient);
+      assert.equal(
+        yield* Stream.runCount(
+          events({ host: "github.com", repository: "org-b/repo-b", number: 4 }),
+        ),
+        0,
+      );
+      assert.deepStrictEqual(restRepos, []);
+      assert.equal(
+        yield* events({ host: "github.com", repository: "org-a/repo-a", number: 4 }).pipe(
+          Stream.take(1),
+          Stream.runCount,
+        ),
+        1,
+      );
+      assert.deepStrictEqual(restRepos, ["org-a/repo-a", "org-a/repo-a"]);
+      assert.deepStrictEqual(sseAuth, ["Bearer syn-app-token"]);
+      assert.isTrue(credentialRepos.includes("org-b/repo-b"));
+      assert.isTrue(credentialRepos.includes("org-a/repo-a"));
+    }),
+);

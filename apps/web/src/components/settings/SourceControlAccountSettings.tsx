@@ -1,42 +1,32 @@
+import { thrownErrorMessage } from "@egresscode/client-runtime/errors";
+import { squashAtomCommandFailure } from "@egresscode/client-runtime/state/runtime";
 import type { EnvironmentId, SourceControlProviderAuth } from "@egresscode/contracts";
 import { EyeIcon, EyeOffIcon } from "lucide-react";
 import { useState } from "react";
 import { T, useGT, Var } from "gt-react";
 
+import { useBroadcastModeEnabled } from "../../hooks/useBroadcastMode";
 import { useEnvironmentSettings } from "../../hooks/useSettings";
+import { m as resolveMessage } from "../../i18n/messages";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
-import { groupHostAccounts, nextHostAccountChoices } from "./SourceControlAccountSettings.logic";
+import {
+  hostAccountGroupsWithSaved,
+  nextHostAccountChoices,
+  type HostAccountChoiceChange,
+} from "./SourceControlAccountSettings.logic";
 import {
   readHostCredentialSettings,
   type SourceControlDefinition,
   type SourceControlHostCredentials,
 } from "@egresscode/client-runtime/source-control-clients";
-import { redactedPlaceholder } from "./RedactedSensitiveText";
+import { RedactedLogin, SourceControlAccountRules } from "./SourceControlAccountRules";
 
 /** Sentinel select value for "follow the CLI's active login"; logins never contain spaces. */
 const ACTIVE_ACCOUNT = "active cli account";
-
-function RedactedLogin(props: {
-  readonly account: string;
-  readonly revealed: boolean;
-  readonly label?: string;
-}) {
-  const gt = useGT();
-  return props.revealed ? (
-    <span className="min-w-0 truncate font-mono text-2xs">{props.account}</span>
-  ) : (
-    <span className="min-w-0 truncate font-mono text-2xs">
-      <span className="select-none blur-xs" aria-hidden>
-        {redactedPlaceholder(props.account)}
-      </span>
-      <span className="sr-only">{props.label ?? gt("Hidden account")}</span>
-    </span>
-  );
-}
 
 export function SourceControlAccountSettings({
   environmentId,
@@ -52,6 +42,7 @@ export function SourceControlAccountSettings({
   readonly onSaved: () => void;
 }) {
   const gt = useGT();
+  const broadcasting = useBroadcastModeEnabled();
   const { hosts } = useEnvironmentSettings(environmentId, (settings) =>
     readHostCredentialSettings(settings, definition.kind),
   );
@@ -62,13 +53,13 @@ export function SourceControlAccountSettings({
   });
   const [saving, setSaving] = useState(false);
   const [revealed, setRevealed] = useState(false);
-  const groups = groupHostAccounts(auth.accounts ?? []);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const effectivelyRevealed = revealed && !broadcasting;
+  const groups = hostAccountGroupsWithSaved(auth.accounts ?? [], hosts);
 
-  const save = async (
-    host: string,
-    change: { readonly enabled?: boolean; readonly account?: string | null },
-  ) => {
+  const save = async (host: string, change: HostAccountChoiceChange): Promise<boolean> => {
     setSaving(true);
+    setSaveError(null);
     const result = await updateSettings({
       environmentId,
       input: {
@@ -80,7 +71,17 @@ export function SourceControlAccountSettings({
       },
     });
     setSaving(false);
-    if (result._tag === "Success") onSaved();
+    if (result._tag === "Success") {
+      onSaved();
+      return true;
+    }
+    const failure = squashAtomCommandFailure(result);
+    setSaveError(
+      failure instanceof Error
+        ? (thrownErrorMessage(failure, resolveMessage) ?? failure.message)
+        : gt("Could not save account settings."),
+    );
+    return false;
   };
 
   if (groups.length === 0) {
@@ -112,19 +113,26 @@ export function SourceControlAccountSettings({
         <Button
           size="icon-xs"
           variant="ghost-muted"
+          disabled={broadcasting}
           onClick={() => setRevealed((current) => !current)}
           aria-label={
-            revealed
+            effectivelyRevealed
               ? gt("Hide {label} accounts", { label })
               : gt("Reveal {label} accounts", { label })
           }
-          aria-pressed={revealed}
+          aria-pressed={effectivelyRevealed}
         >
-          {revealed ? <EyeOffIcon /> : <EyeIcon />}
+          {effectivelyRevealed ? <EyeOffIcon /> : <EyeIcon />}
         </Button>
       </div>
+      {saveError ? (
+        <p role="alert" className="text-xs text-destructive">
+          {saveError}
+        </p>
+      ) : null}
       {groups.map((group) => {
-        const choice = hosts[group.host];
+        const hostKey = group.host.trim().toLowerCase();
+        const choice = Object.hasOwn(hosts, hostKey) ? hosts[hostKey] : undefined;
         const enabled = choice?.enabled ?? true;
         const stalePin =
           choice?.account !== undefined && !group.selectable.includes(choice.account);
@@ -139,7 +147,13 @@ export function SourceControlAccountSettings({
                     <span>
                       <T>Signed in as</T>
                     </span>
-                    <RedactedLogin revealed={revealed} account={group.selectable[0]} />
+                    <RedactedLogin revealed={effectivelyRevealed} account={group.selectable[0]} />
+                  </p>
+                ) : group.selectable.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">
+                    <T>
+                      No signed-in <Var>{cliName}</Var> accounts on this host.
+                    </T>
                   </p>
                 ) : null}
               </div>
@@ -178,7 +192,7 @@ export function SourceControlAccountSettings({
                                 <T>
                                   Active <Var>{cliName}</Var> account (
                                   <RedactedLogin
-                                    revealed={revealed}
+                                    revealed={effectivelyRevealed}
                                     account={group.activeAccount}
                                   />
                                   )
@@ -190,7 +204,7 @@ export function SourceControlAccountSettings({
                               )}
                             </span>
                           ) : (
-                            <RedactedLogin revealed={revealed} account={value} />
+                            <RedactedLogin revealed={effectivelyRevealed} account={value} />
                           )
                         }
                       </SelectValue>
@@ -201,7 +215,11 @@ export function SourceControlAccountSettings({
                           {group.activeAccount ? (
                             <T>
                               Active <Var>{cliName}</Var> account (
-                              <RedactedLogin revealed={revealed} account={group.activeAccount} />)
+                              <RedactedLogin
+                                revealed={effectivelyRevealed}
+                                account={group.activeAccount}
+                              />
+                              )
                             </T>
                           ) : (
                             <T>
@@ -213,7 +231,7 @@ export function SourceControlAccountSettings({
                       {group.selectable.map((account, index) => (
                         <SelectItem key={account} value={account}>
                           <RedactedLogin
-                            revealed={revealed}
+                            revealed={effectivelyRevealed}
                             account={account}
                             label={gt("Account {number}", { number: index + 1 })}
                           />
@@ -249,14 +267,14 @@ export function SourceControlAccountSettings({
               >
                 {entry.error ? (
                   <T>
-                    <RedactedLogin revealed={revealed} account={entry.account} />{" "}
+                    <RedactedLogin revealed={effectivelyRevealed} account={entry.account} />{" "}
                     <span>
                       can&apos;t be used: <Var>{entry.error}</Var>
                     </span>
                   </T>
                 ) : (
                   <T>
-                    <RedactedLogin revealed={revealed} account={entry.account} />{" "}
+                    <RedactedLogin revealed={effectivelyRevealed} account={entry.account} />{" "}
                     <span>
                       can&apos;t be used: <Var>{cliName}</Var> reports this login as invalid.
                     </span>
@@ -271,6 +289,20 @@ export function SourceControlAccountSettings({
                   account chosen here until it is unset.
                 </T>
               </p>
+            ) : null}
+            {credentials.accountRules ? (
+              <SourceControlAccountRules
+                host={group.host}
+                cliName={cliName}
+                choice={choice}
+                group={group}
+                enabled={enabled}
+                revealed={effectivelyRevealed}
+                saving={saving}
+                onSaveRule={(scope, key, account) =>
+                  save(group.host, { [scope]: { [key]: account } })
+                }
+              />
             ) : null}
           </div>
         );

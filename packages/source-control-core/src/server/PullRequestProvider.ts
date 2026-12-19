@@ -166,6 +166,8 @@ export interface ProviderChangeRequestPage {
    */
   readonly resumeAfter?: string;
   readonly continues: boolean;
+  /** Viewer login for this repository credential when it differs from the host default. */
+  readonly viewer?: string;
 }
 
 export interface ProviderListCursor {

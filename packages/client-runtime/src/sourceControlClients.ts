@@ -4,11 +4,13 @@ import {
   readSourceControlHostSettings,
   type SourceControlAppSignIn,
   type SourceControlDefinition,
+  type SourceControlHostCredentials,
 } from "@egresscode/source-control-core/shared/definition";
 import type { ServerSettings, SourceControlAppAccessInput } from "@egresscode/contracts";
 import { parseGitRemoteRepository } from "@egresscode/shared/git";
 
 export {
+  hostAccountsFor,
   isMonochromeSourceControlIcon,
   UNKNOWN_SOURCE_CONTROL_CLIENT,
   type ChangeRequestLink,
@@ -62,5 +64,29 @@ export function appSignInTargetForRemote(remoteUrl: string): {
     definition,
     appSignIn,
     input: { provider: definition.kind, host: parsed.host, repository },
+  };
+}
+
+/** The host and `owner/repo` a remote names, when its provider supports owner/repository account rules. */
+export function accountRuleTargetForRemote(remoteUrl: string): {
+  readonly definition: SourceControlDefinition;
+  readonly credentials: SourceControlHostCredentials;
+  readonly host: string;
+  readonly owner: string;
+  readonly repository: string;
+} | null {
+  const parsed = parseGitRemoteRepository(remoteUrl);
+  const provider = sourceControlClients.recognizeRemote(remoteUrl);
+  const definition = provider ? sourceControlClients.find(provider.kind) : undefined;
+  const credentials = definition?.credentials;
+  if (parsed === null || definition === undefined || !credentials?.accountRules) return null;
+  const segments = parsed.path.split("/");
+  if (segments.length !== 2 || !segments[0] || !segments[1]) return null;
+  return {
+    definition,
+    credentials,
+    host: parsed.host,
+    owner: segments[0],
+    repository: parsed.path,
   };
 }

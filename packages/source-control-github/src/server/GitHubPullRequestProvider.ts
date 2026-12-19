@@ -17,6 +17,7 @@ import type {
 } from "@egresscode/contracts";
 
 import * as SourceControlRateLimit from "@egresscode/source-control-core/server/SourceControlRateLimit";
+import * as GitHubAppAccess from "./GitHubAppAccess.ts";
 import * as GitHubPullRequestApi from "./GitHubPullRequestApi.ts";
 import {
   PullRequestProviderError,
@@ -271,11 +272,23 @@ const rendersEmpty = (body: string): boolean =>
 export const make = Effect.gen(function* () {
   const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
   const credentials = yield* Effect.serviceOption(GitHubCredentials.GitHubCredentials);
+  const requestPolicy = yield* Effect.serviceOption(GitHubRequestPolicy.GitHubRequestPolicy);
+  const appAccess = yield* Effect.serviceOption(GitHubAppAccess.GitHubAppAccess);
 
   const resolveScope = Effect.fnUntraced(function* (host: string, repository: string | undefined) {
     const repo = repository?.trim();
     if (!repo) return null;
     const normalizedHost = normalizeHost(host);
+    const pinned = yield* GitHubRequestPolicy.PinnedGitHubCredential;
+    if (pinned !== null) {
+      return {
+        host: normalizedHost,
+        repository: repo,
+        ...(normalizeHost(pinned.host) === normalizedHost
+          ? { batchKey: pinned.credentialFingerprint }
+          : {}),
+      };
+    }
     if (
       Option.isSome(credentials) &&
       credentials.value.hasRule !== undefined &&
@@ -309,14 +322,22 @@ export const make = Effect.gen(function* () {
           );
 
   const withCredentialPin =
-    (host: string, repository: string, held: GitHubCredentials.GitHubCredential) =>
+    (
+      host: string,
+      repository: string,
+      held: {
+        readonly token: GitHubCredentials.GitHubCredential["token"];
+        readonly fingerprint: string;
+        readonly source?: GitHubCredentialSource;
+      },
+    ) =>
     <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
       effect.pipe(
         Effect.provideService(GitHubRequestPolicy.PinnedGitHubCredential, {
           host,
           token: held.token,
           credentialFingerprint: held.fingerprint,
-          source: held.source,
+          ...(held.source === undefined ? {} : { source: held.source }),
         }),
         Effect.provideService(SourceControlRateLimit.CredentialScope, held.fingerprint),
         Effect.provideService(GitHubRequestPolicy.GitHubRepositoryScope, {
@@ -386,43 +407,108 @@ export const make = Effect.gen(function* () {
   });
 
   const groupRepositoriesByCredential = Effect.fnUntraced(function* (
+    operation: string,
     rawHost: string,
     repositories: ReadonlyArray<string>,
   ) {
     if (
       Option.isNone(credentials) ||
-      credentials.value.hasRule === undefined ||
       (yield* GitHubRequestPolicy.PinnedGitHubCredential) !== null
     ) {
       return null;
     }
     const host = normalizeHost(rawHost);
-    const unique = [...new Set(repositories)];
-    const ruled = yield* Effect.filter(unique, (repository) =>
-      credentials.value.hasRule!(host, repository),
-    );
-    if (ruled.length === 0) return null;
+    const unique: Array<string> = [];
+    const seen = new Set<string>();
+    for (const repository of repositories) {
+      const normalized = repository.trim().toLowerCase();
+      if (!seen.has(normalized)) {
+        seen.add(normalized);
+        unique.push(repository);
+      }
+    }
+    if (unique.length === 0) return null;
+    const saved = yield* credentials.value.saved(host).pipe(Effect.mapError(fail(operation)));
+    if (Option.isSome(saved)) return null;
+    const ruled =
+      credentials.value.hasRule === undefined
+        ? []
+        : yield* Effect.filter(unique, (repository) =>
+            credentials.value.hasRule!(host, repository),
+          );
+    const app = Option.isSome(requestPolicy)
+      ? yield* requestPolicy.value
+          .appCredential(host)
+          .pipe(Effect.orElseSucceed(() => Option.none()))
+      : Option.none();
+    if (ruled.length === 0 && Option.isNone(app)) return null;
+    if (Option.isSome(app) && Option.isNone(appAccess)) {
+      return yield* new PullRequestProviderError({
+        provider: SourceControlProviderKind.make("github"),
+        operation,
+        reason: "failed",
+        detail: `GitHub App installation coverage is unavailable for ${host}. Cannot route ${
+          ruled.length > 0 ? "ruled " : ""
+        }repositories safely.`,
+      });
+    }
+    const ruledSet = new Set(ruled.map((repository) => repository.trim().toLowerCase()));
     const groups = new Map<
       string,
       {
-        readonly credential: GitHubCredentials.GitHubCredential;
+        readonly credential: {
+          readonly host: string;
+          readonly token: GitHubCredentials.GitHubCredential["token"];
+          readonly fingerprint: string;
+          readonly source?: GitHubCredentialSource;
+          readonly ruled?: boolean;
+        };
         readonly repositories: Array<string>;
       }
     >();
-    for (const repository of repositories) {
-      const held = yield* credentials.value.get(host, repository).pipe(Effect.option);
-      if (Option.isNone(held)) return null;
-      const existing = groups.get(held.value.fingerprint);
+    let allApp = Option.isSome(app);
+    for (const repository of unique) {
+      let held: {
+        readonly host: string;
+        readonly token: GitHubCredentials.GitHubCredential["token"];
+        readonly fingerprint: string;
+        readonly source?: GitHubCredentialSource;
+        readonly ruled?: boolean;
+      };
+      if (Option.isSome(app) && Option.isSome(appAccess)) {
+        // Verify installation coverage once per host (cached in GitHubAppAccess) before pinning.
+        const resolved = yield* appAccess.value
+          .credentialFor(host, repository)
+          .pipe(Effect.mapError(fail(operation)));
+        if (resolved.source !== "app" || resolved.fingerprint !== app.value.fingerprint) {
+          allApp = false;
+        }
+        const isRuled = ruledSet.has(repository.trim().toLowerCase()) && resolved.source !== "app";
+        held = {
+          host,
+          token: resolved.token,
+          fingerprint: resolved.fingerprint,
+          ...(resolved.source === undefined ? {} : { source: resolved.source }),
+          ...(isRuled ? { ruled: true } : {}),
+        };
+      } else {
+        allApp = false;
+        held = yield* credentials.value
+          .get(host, repository)
+          .pipe(Effect.mapError(fail(operation)));
+      }
+      const existing = groups.get(held.fingerprint);
       if (existing !== undefined) {
         existing.repositories.push(repository);
       } else {
-        groups.set(held.value.fingerprint, {
-          credential: held.value,
+        groups.set(held.fingerprint, {
+          credential: held,
           repositories: [repository],
         });
       }
     }
-    return { host, groups: [...groups.values()] };
+    if (ruled.length === 0 && allApp) return null;
+    return { host, hasApp: Option.isSome(app), groups: [...groups.values()] };
   });
 
   const fail = (operation: string) => (error: GitHubPullRequestApi.GitHubPullRequestApiError) =>
@@ -520,40 +606,88 @@ export const make = Effect.gen(function* () {
 
     getViewer: (input) =>
       cli
-        .getViewerLogin({ cwd: input.cwd, host: input.host ?? "github.com" })
+        .getViewerLogin({
+          cwd: input.cwd,
+          host: input.host ?? "github.com",
+          ...(input.repository === undefined ? {} : { repository: input.repository }),
+        })
         .pipe(
           withRepoScope(input.host ?? "github.com", input.repository),
           Effect.mapError(fail("getViewer")),
         ),
 
-    listChangeRequests: (input) =>
-      cli
-        .listPullRequests({
-          cwd: input.cwd,
-          repository: input.repository,
-          host: input.host,
-          state: input.state,
-          involvement: input.involvement,
-          viewer: input.viewer,
-          limit: input.limit,
-          query: input.query,
-          cursor: input.cursor,
-          filters: input.filters,
-        })
-        .pipe(
-          withRepoScope(input.host, input.repository),
-          Effect.mapError(fail("listChangeRequests")),
-          Effect.map((page) => ({
+    listChangeRequests: Effect.fn("GitHubPullRequestProvider.listChangeRequests")(
+      function* (input) {
+        const grouped = yield* groupRepositoriesByCredential("listChangeRequests", input.host, [
+          input.repository,
+        ]);
+        const group = grouped?.groups[0];
+        if (grouped === null || group === undefined) {
+          return yield* cli
+            .listPullRequests({
+              cwd: input.cwd,
+              repository: input.repository,
+              host: input.host,
+              state: input.state,
+              involvement: input.involvement,
+              viewer: input.viewer,
+              limit: input.limit,
+              query: input.query,
+              cursor: input.cursor,
+              filters: input.filters,
+            })
+            .pipe(
+              withRepoScope(input.host, input.repository),
+              Effect.mapError(fail("listChangeRequests")),
+              Effect.map((page) => ({
+                ...page,
+                items: page.items.map((item) => ({
+                  ...item,
+                  author: withAvatar(item.author, new Map<string, string>(), input.host),
+                })),
+              })),
+            );
+        }
+        return yield* Effect.gen(function* () {
+          const resolveViewer =
+            group.credential.ruled === true || !grouped.hasApp || group.credential.source !== "app";
+          const repoViewer = resolveViewer
+            ? yield* cli
+                .getViewerLogin({ cwd: input.cwd, host: input.host })
+                .pipe(Effect.mapError(fail("getViewer")))
+            : input.viewer;
+          const page = yield* cli
+            .listPullRequests({
+              cwd: input.cwd,
+              repository: input.repository,
+              host: input.host,
+              state: input.state,
+              involvement: input.involvement,
+              viewer: repoViewer,
+              limit: input.limit,
+              query: input.query,
+              cursor: input.cursor,
+              filters: input.filters,
+            })
+            .pipe(Effect.mapError(fail("listChangeRequests")));
+          return {
             ...page,
+            ...(resolveViewer ? { viewer: repoViewer } : {}),
             items: page.items.map((item) => ({
               ...item,
               author: withAvatar(item.author, new Map<string, string>(), input.host),
             })),
-          })),
-        ),
+          };
+        }).pipe(withCredentialPin(grouped.host, input.repository, group.credential));
+      },
+    ),
 
     listChangeRequestsAcross: (input) =>
-      groupRepositoriesByCredential(input.host, input.repositories).pipe(
+      groupRepositoriesByCredential(
+        "listChangeRequestsAcross",
+        input.host,
+        input.repositories,
+      ).pipe(
         Effect.flatMap((grouped) => {
           if (grouped === null) {
             return cli
@@ -588,7 +722,10 @@ export const make = Effect.gen(function* () {
             const pin = withCredentialPin(grouped.host, firstRepo, group.credential);
             return Effect.gen(function* () {
               const groupViewer =
-                grouped.groups.length === 1 && group.credential.ruled !== true
+                grouped.groups.length === 1 &&
+                group.credential.ruled !== true &&
+                grouped.hasApp &&
+                group.credential.source === "app"
                   ? input.viewer
                   : yield* cli
                       .getViewerLogin({ cwd: input.cwd, host: input.host })
@@ -649,6 +786,7 @@ export const make = Effect.gen(function* () {
 
     listChangeRequestStats: (input) =>
       groupRepositoriesByCredential(
+        "listChangeRequestStats",
         input.host,
         input.changeRequests.map((entry) => entry.repository),
       ).pipe(
@@ -663,9 +801,11 @@ export const make = Effect.gen(function* () {
               .pipe(Effect.mapError(fail("listChangeRequestStats")));
           }
           return Effect.forEach(grouped.groups, (group) => {
-            const allowed = new Set(group.repositories);
+            const allowed = new Set(
+              group.repositories.map((repository) => repository.trim().toLowerCase()),
+            );
             const changeRequests = input.changeRequests.filter((entry) =>
-              allowed.has(entry.repository),
+              allowed.has(entry.repository.trim().toLowerCase()),
             );
             return cli
               .listPullRequestStats({

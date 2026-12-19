@@ -54,7 +54,10 @@ import { useSearchableSetting, sourceControlHostSettingsSearchId } from "./setti
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 import { sourceControlInstallHintText } from "@egresscode/client-runtime/contract-labels";
 import { isSourceControlProviderOffered } from "@egresscode/client-runtime/operations/projects";
-import { sourceControlClients } from "@egresscode/client-runtime/source-control-clients";
+import {
+  readHostCredentialSettings,
+  sourceControlClients,
+} from "@egresscode/client-runtime/source-control-clients";
 import { sourceControlIcon } from "~/sourceControlPresentation";
 
 const EMPTY_DISCOVERY_RESULT: SourceControlDiscoveryResult = {
@@ -539,7 +542,12 @@ export function SourceControlSettingsPanel() {
               credentials={credentials}
               onSaved={handleScan}
             />
-            {item.status === "available" ? (
+            {item.status === "available" ||
+            (environment?.serverConfig != null &&
+              Object.keys(
+                readHostCredentialSettings(environment.serverConfig.settings, definition.kind)
+                  .hosts,
+              ).length > 0) ? (
               <SourceControlAccountSettings
                 key={environmentId}
                 environmentId={environmentId}

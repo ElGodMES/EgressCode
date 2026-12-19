@@ -16,7 +16,9 @@ import {
   findProjectForRepository,
   findScopedProject,
   mergePullRequestLists,
+  matchesPullRequestFilters,
   pullRequestEntryKey,
+  pullRequestEntryViewer,
   groupPullRequestsByInvolvement,
   pullRequestStatsBatches,
   pullRequestStatsKeysToRequest,
@@ -622,6 +624,71 @@ describe('who "I" am, per server', () => {
         (row) => row.number,
       ),
     ).toEqual([1]);
+  });
+
+  it("prefers each row's viewer over host viewers across filters, actions, and fallback", () => {
+    const alice = { login: "alice", name: null, avatarUrl: null };
+    const bob = { login: "bob", name: null, avatarUrl: null };
+    const merged = mergePullRequestLists([
+      [
+        ENV_1,
+        answer({ "github.com": "alice" }, [
+          entry({ number: 1, repository: "org-a/repo-a", author: alice, viewer: "alice" }),
+          entry({ number: 2, repository: "org-b/repo-b", author: alice, viewer: "bob" }),
+          entry({ number: 3, repository: "org-b/repo-b", author: bob, viewer: "bob" }),
+          entry({ number: 4, repository: "org-a/repo-a", author: alice, viewer: "   " }),
+        ]),
+      ],
+    ])!;
+
+    expect(
+      merged.entries.map((row) => [row.number, pullRequestEntryViewer(row, merged.viewers)]),
+    ).toEqual([
+      [1, "alice"],
+      [2, "bob"],
+      [3, "bob"],
+      [4, "alice"],
+    ]);
+    expect(
+      filterPullRequestsByInvolvement(merged.entries, merged.viewers, "authored").map(
+        (row) => row.number,
+      ),
+    ).toEqual([1, 3, 4]);
+    expect(
+      groupPullRequestsByInvolvement(merged.entries, merged.viewers)
+        .find((group) => group.key === "authored")
+        ?.entries.map((row) => row.number),
+    ).toEqual([1, 3, 4]);
+    expect(
+      merged.entries
+        .filter((row) =>
+          matchesPullRequestFilters(
+            row,
+            { author: "@me" },
+            pullRequestEntryViewer(row, merged.viewers),
+          ),
+        )
+        .map((row) => row.number),
+    ).toEqual([1, 3, 4]);
+
+    const overridden = applyPullRequestOverrides(
+      merged.entries,
+      new Map([
+        [
+          pullRequestEntryKey(merged.entries[1]!),
+          { state: "closed", updatedAt: "2026-07-05T00:00:00Z", token: 1, at: 1 },
+        ],
+      ]),
+      pullRequestEntryKey,
+      "all",
+    );
+    expect(overridden[1]?.viewer).toBe("bob");
+    const switched = merged.entries.map((row) =>
+      row.number === 2 ? { ...row, viewer: "carol" } : row,
+    );
+    expect(reusePullRequestEntries(merged.entries, switched, pullRequestEntryKey)[1]).not.toBe(
+      merged.entries[1],
+    );
   });
 });
 

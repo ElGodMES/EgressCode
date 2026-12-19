@@ -10308,5 +10308,184 @@
   "8cbef9d49220e19b": "Doppelter Schlüsselname",
   "8322e484448eb9c1": "Vorhandenen ersetzen",
   "12130d8eceec6b3f": "Deine nicht gespeicherte Bearbeitung konnte nicht in den Composer verschoben werden. Beide Entwürfe wurden beibehalten.",
-  "d20a5b0240df5ebf": "Deine nicht gespeicherte Bearbeitung in „{title}“ konnte nicht in den Composer verschoben werden. Beide Entwürfe wurden beibehalten."
+  "d20a5b0240df5ebf": "Deine nicht gespeicherte Bearbeitung in „{title}“ konnte nicht in den Composer verschoben werden. Beide Entwürfe wurden beibehalten.",
+  "49a72de70215193f": "Repository-Konto konnte nicht gespeichert werden.",
+  "3298555b9da2bb9e": "{label}-Konto für {repository} auf {host}",
+  "334d35fbd22967db": "Quellcodeverwaltungskonto",
+  "92806c6676c5d49c": "Quellcodeverwaltungskonten ausblenden",
+  "96a001c2a054c113": "Quellcodeverwaltungskonten anzeigen",
+  "affaa9baf4210546": "Standard",
+  "9229d6bf192f8192": [
+    "Standard (Eigentümer: ",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
+  "f1ade17c722aaeb2": [
+    "Standard (Host: ",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
+  "fb9e82a1457c6e19": [
+    "Standard (aktives ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    ": ",
+    {
+      "t": "RedactedLogin",
+      "i": 2
+    },
+    ")"
+  ],
+  "5acaf61225717fe3": "Standard verwenden",
+  "4da788ae58b61c5b": "Verbinde diese Umgebung erneut, um das Repository-Konto zu ändern.",
+  "9b05e4acc3de7112": "Diese Verbindung hat keine Berechtigung, Einstellungen in dieser Umgebung zu ändern.",
+  "6c5ab01f97cb941e": [
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " ist in dieser Umgebung deaktiviert. Aktiviere es in den Einstellungen, um hier ein Konto zu verwenden."
+  ],
+  "a8cb47ba341d0dac": [
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    " ist nicht mehr angemeldet, daher greift dieses Repository auf ",
+    {
+      "t": "InheritLabel",
+      "i": 2
+    },
+    " zurück."
+  ],
+  "f3a9f6f957605a3e": [
+    "Melde dich mit ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "k": "_gt_value_2",
+        "v": "v"
+      }
+    },
+    " auf diesem Server an, um ein Konto für dieses Repository auszuwählen."
+  ],
+  "a0c7b78aa2d1e96a": [
+    "Ein gespeichertes Token für ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " überschreibt das hier gewählte Konto, bis es entfernt wird."
+  ],
+  "76c01fa5dee51f6f": [
+    "Eine App-Anmeldung für ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " überschreibt das hier gewählte Konto, bis du dich abmeldest."
+  ],
+  "6805e78a95635a9d": "Repository-Überschreibung",
+  "4db6afaf5e7b7b40": "Eigentümer-Überschreibung",
+  "6efdd6a163402efe": "Konto für {target}",
+  "aa9085d229ed9cc1": "Kontoregel für {target} entfernen",
+  "e4a4f4e998e38058": "Regelbereich für {host}",
+  "e97e409bef7c68db": "Eigentümer",
+  "4c66b9b06a7aa24a": "Repository für Kontoregel auf {host}",
+  "6076ed0df39f3891": "Eigentümer für Kontoregel auf {host}",
+  "77b5a0f81e0faef6": "Konto für neue Regel auf {host}",
+  "c546b46e11bd22f1": "Gib ein gültiges Repository als owner/repo ein.",
+  "87493bdf34718410": "Gib einen gültigen Eigentümernamen ohne Schrägstriche ein.",
+  "7d7b484e2c98b418": [
+    "kein angemeldetes ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    "-Konto"
+  ],
+  "3777c900cf8b0f70": [
+    "Eigentümerregel (",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
+  "aba2522d880bf9c2": [
+    "Host-Standard (",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
+  "e2481947234d9237": [
+    "aktives ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    "-Konto (",
+    {
+      "t": "RedactedLogin",
+      "i": 2
+    },
+    ")"
+  ],
+  "3b3fa724522191f8": [
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    " ist nicht mehr angemeldet, daher wird ",
+    {
+      "t": "FallbackAccountText",
+      "i": 2
+    },
+    " verwendet."
+  ],
+  "9697985745ad7979": "Eigentümer- und Repository-Regeln",
+  "19ca65e9bdc6edc3": [
+    "Repository-Regeln überschreiben Eigentümerregeln, die den ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    "-Standard und die aktive ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    "-Anmeldung überschreiben."
+  ],
+  "17894372adb439a9": "Regel hinzufügen",
+  "affed20309d1e73a": "Kontoeinstellungen konnten nicht gespeichert werden.",
+  "462b830c54bd1b7c": [
+    "Keine angemeldeten ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    "-Konten auf diesem Host."
+  ]
 }

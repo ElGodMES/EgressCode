@@ -54,6 +54,7 @@ import {
 } from "./ProjectFaviconPickerDialog";
 import { ProjectActionsSettings } from "./ProjectActionsSettings";
 import { ProjectDefaultsSettings } from "./ProjectDefaultsSettings";
+import { ProjectSourceControlAccount } from "./ProjectSourceControlAccount";
 import {
   defaultProjectIcon,
   hasDefaultProjectIcon,
@@ -691,6 +692,7 @@ function ProjectDetail({
           ) : null}
         </SettingsSection>
         <ProjectDefaultsSettings category="project" />
+        <ProjectSourceControlAccount members={group.memberProjects} />
         <ProjectActionsSettings />
         {checkoutChoices}
         <SettingsSection title={gt("Danger")}>

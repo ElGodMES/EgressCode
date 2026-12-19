@@ -10308,5 +10308,184 @@
   "8cbef9d49220e19b": "Nom de clé en double",
   "8322e484448eb9c1": "Remplacer l'existant",
   "12130d8eceec6b3f": "Votre modification non enregistrée n'a pas pu être déplacée dans l'éditeur. Les deux brouillons ont été conservés.",
-  "d20a5b0240df5ebf": "Votre modification non enregistrée dans « {title} » n'a pas pu être déplacée dans l'éditeur. Les deux brouillons ont été conservés."
+  "d20a5b0240df5ebf": "Votre modification non enregistrée dans « {title} » n'a pas pu être déplacée dans l'éditeur. Les deux brouillons ont été conservés.",
+  "49a72de70215193f": "Impossible d’enregistrer le compte du dépôt.",
+  "3298555b9da2bb9e": "Compte {label} pour {repository} sur {host}",
+  "334d35fbd22967db": "Compte de gestion de versions",
+  "92806c6676c5d49c": "Masquer les comptes de gestion de versions",
+  "96a001c2a054c113": "Afficher les comptes de gestion de versions",
+  "affaa9baf4210546": "Par défaut",
+  "9229d6bf192f8192": [
+    "Par défaut (propriétaire : ",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
+  "f1ade17c722aaeb2": [
+    "Par défaut (hôte : ",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
+  "fb9e82a1457c6e19": [
+    "Par défaut (",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " actif : ",
+    {
+      "t": "RedactedLogin",
+      "i": 2
+    },
+    ")"
+  ],
+  "5acaf61225717fe3": "Utiliser par défaut",
+  "4da788ae58b61c5b": "Reconnectez cet environnement pour modifier son compte de dépôt.",
+  "9b05e4acc3de7112": "Cette connexion n’est pas autorisée à modifier les paramètres de cet environnement.",
+  "6c5ab01f97cb941e": [
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " est désactivé sur cet environnement. Réactivez-le dans les paramètres pour utiliser un compte ici."
+  ],
+  "a8cb47ba341d0dac": [
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    " n’est plus connecté ; ce dépôt se rabat donc sur ",
+    {
+      "t": "InheritLabel",
+      "i": 2
+    },
+    "."
+  ],
+  "f3a9f6f957605a3e": [
+    "Connectez-vous avec ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "k": "_gt_value_2",
+        "v": "v"
+      }
+    },
+    " sur ce serveur pour choisir un compte pour ce dépôt."
+  ],
+  "a0c7b78aa2d1e96a": [
+    "Un jeton enregistré pour ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " remplace le compte choisi ici jusqu’à sa suppression."
+  ],
+  "76c01fa5dee51f6f": [
+    "Une connexion par application pour ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " remplace le compte choisi ici jusqu’à la déconnexion."
+  ],
+  "6805e78a95635a9d": "Exception de dépôt",
+  "4db6afaf5e7b7b40": "Exception de propriétaire",
+  "6efdd6a163402efe": "Compte pour {target}",
+  "aa9085d229ed9cc1": "Supprimer la règle de compte pour {target}",
+  "e4a4f4e998e38058": "Portée de la règle pour {host}",
+  "e97e409bef7c68db": "Propriétaire",
+  "4c66b9b06a7aa24a": "Dépôt pour la règle de compte {host}",
+  "6076ed0df39f3891": "Propriétaire pour la règle de compte {host}",
+  "77b5a0f81e0faef6": "Compte pour la nouvelle règle {host}",
+  "c546b46e11bd22f1": "Saisissez un dépôt valide au format owner/repo.",
+  "87493bdf34718410": "Saisissez un nom de propriétaire valide sans barre oblique.",
+  "7d7b484e2c98b418": [
+    "aucun compte ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " connecté"
+  ],
+  "3777c900cf8b0f70": [
+    "règle de propriétaire (",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
+  "aba2522d880bf9c2": [
+    "valeur par défaut de l’hôte (",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
+  "e2481947234d9237": [
+    "compte ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " actif (",
+    {
+      "t": "RedactedLogin",
+      "i": 2
+    },
+    ")"
+  ],
+  "3b3fa724522191f8": [
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    " n’est plus connecté ; ",
+    {
+      "t": "FallbackAccountText",
+      "i": 2
+    },
+    " est donc utilisé."
+  ],
+  "9697985745ad7979": "Règles de propriétaire et de dépôt",
+  "19ca65e9bdc6edc3": [
+    "Les règles de dépôt priment sur celles de propriétaire, qui priment sur la valeur par défaut de ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " et la connexion ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    " active."
+  ],
+  "17894372adb439a9": "Ajouter une règle",
+  "affed20309d1e73a": "Impossible d’enregistrer les paramètres du compte.",
+  "462b830c54bd1b7c": [
+    "Aucun compte ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " connecté sur cet hôte."
+  ]
 }

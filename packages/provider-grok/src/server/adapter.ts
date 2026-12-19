@@ -58,7 +58,10 @@ import {
   XAiAskUserQuestionRequest,
   XAiExitPlanModeRequest,
 } from "./xaiAcpExtension.ts";
-import { mergeProviderInstanceEnvironment } from "@egresscode/provider-core/server/instanceEnvironment";
+import {
+  mergeProviderInstanceEnvironment,
+  mergeSourceControlAgentEnvironment,
+} from "@egresscode/provider-core/server/instanceEnvironment";
 import { acpPermissionDisposition } from "@egresscode/provider-acp/server/clientPolicy";
 import {
   findModelConfigOption,
@@ -367,6 +370,8 @@ export function makeGrokAcpAdapterFlavor(
     driver: GROK_PROVIDER,
     runtimeHarness: "Grok",
     capabilities: GrokProviderCapabilitiesV2,
+    // Dedicated local `grok agent stdio` process per session with no client terminals.
+    isolatesSessionEnvironment: true,
     interruptPromptOnCancel: false,
     // User Stop restarts the process group; steering cancels softly to preserve background work.
     restartRuntimeAfterInterrupt: true,
@@ -413,12 +418,16 @@ export function makeGrokAcpAdapterFlavor(
     ownedModelOptionIds: [GROK_REASONING_EFFORT_OPTION_ID],
     makeRuntime:
       options.makeRuntime ??
-      (({ runtimePolicy, ...input }) =>
+      (({ runtimePolicy, sourceControlEnvironment, ...input }) =>
         makeGrokAcpRuntime({
           ...input,
           interruptPromptOnCancel: input.interruptPromptOnCancel ?? false,
           grokSettings: options.settings,
-          environment: options.environment,
+          environment: mergeSourceControlAgentEnvironment(
+            options.environment,
+            sourceControlEnvironment,
+            options.hostPlatform,
+          ),
           runtimeMode: grokLaunchRuntimeMode(runtimePolicy),
         })),
     // Auto prompts represent classifier refusals and must reach the user.

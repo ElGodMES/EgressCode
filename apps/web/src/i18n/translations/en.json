@@ -10308,5 +10308,188 @@
   "8cbef9d49220e19b": "Duplicate key name",
   "8322e484448eb9c1": "Replace existing",
   "12130d8eceec6b3f": "Your unsaved edit could not be moved into the composer. Both drafts were preserved.",
-  "d20a5b0240df5ebf": "Your unsaved edit in “{title}” could not be moved into the composer. Both drafts were preserved."
+  "d20a5b0240df5ebf": "Your unsaved edit in “{title}” could not be moved into the composer. Both drafts were preserved.",
+  "49a72de70215193f": "Could not save repository account.",
+  "3298555b9da2bb9e": "{label} account for {repository} on {host}",
+  "334d35fbd22967db": "Source control account",
+  "92806c6676c5d49c": "Hide source control accounts",
+  "96a001c2a054c113": "Reveal source control accounts",
+  "affaa9baf4210546": "Default",
+  "9229d6bf192f8192": [
+    "Default (owner: ",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
+  "f1ade17c722aaeb2": [
+    "Default (host: ",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
+  "fb9e82a1457c6e19": [
+    "Default (active ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    ":",
+    " ",
+    {
+      "t": "RedactedLogin",
+      "i": 2
+    },
+    ")"
+  ],
+  "5acaf61225717fe3": "Use default",
+  "4da788ae58b61c5b": "Reconnect this environment to change its repository account.",
+  "9b05e4acc3de7112": "This connection lacks permission to change settings on this environment.",
+  "6c5ab01f97cb941e": [
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " is turned off on this environment. Turn it back on in Settings to use an account here."
+  ],
+  "a8cb47ba341d0dac": [
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    " is no longer signed in, so this repository falls back to",
+    " ",
+    {
+      "t": "InheritLabel",
+      "i": 2
+    },
+    "."
+  ],
+  "f3a9f6f957605a3e": [
+    "Sign in with",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "k": "_gt_value_2",
+        "v": "v"
+      }
+    },
+    " ",
+    "on this server to pick an account for this repository."
+  ],
+  "a0c7b78aa2d1e96a": [
+    "A saved token for ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " overrides the account chosen here until it is removed."
+  ],
+  "76c01fa5dee51f6f": [
+    "An app sign-in for ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " overrides the account chosen here until you sign out."
+  ],
+  "6805e78a95635a9d": "Repository override",
+  "4db6afaf5e7b7b40": "Owner override",
+  "6efdd6a163402efe": "Account for {target}",
+  "aa9085d229ed9cc1": "Remove account rule for {target}",
+  "e4a4f4e998e38058": "Rule scope for {host}",
+  "e97e409bef7c68db": "Owner",
+  "4c66b9b06a7aa24a": "Repository for {host} account rule",
+  "6076ed0df39f3891": "Owner for {host} account rule",
+  "77b5a0f81e0faef6": "Account for new {host} rule",
+  "c546b46e11bd22f1": "Enter a valid repository as owner/repo.",
+  "87493bdf34718410": "Enter a valid owner name without slashes.",
+  "7d7b484e2c98b418": [
+    "no signed-in ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " account"
+  ],
+  "3777c900cf8b0f70": [
+    "owner rule (",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
+  "aba2522d880bf9c2": [
+    "host default (",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
+  "e2481947234d9237": [
+    "active ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " account (",
+    {
+      "t": "RedactedLogin",
+      "i": 2
+    },
+    ")"
+  ],
+  "3b3fa724522191f8": [
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    " is no longer signed in, so this uses ",
+    {
+      "t": "FallbackAccountText",
+      "i": 2
+    },
+    "."
+  ],
+  "9697985745ad7979": "Owner and repository rules",
+  "19ca65e9bdc6edc3": [
+    "Repository rules override owner rules, which override the ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " default and active ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    " login."
+  ],
+  "17894372adb439a9": "Add rule",
+  "affed20309d1e73a": "Could not save account settings.",
+  "462b830c54bd1b7c": [
+    "No signed-in ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " accounts on this host."
+  ]
 }

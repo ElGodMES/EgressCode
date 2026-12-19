@@ -2,10 +2,20 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
+import { HttpClient, HttpClientResponse } from "effect/http";
 import * as TestClock from "effect/testing/TestClock";
-import { SourceControlProviderKind, type PullRequestReaction } from "@egresscode/contracts";
+import {
+  SettingsSecretUnresolvedError,
+  SourceControlProviderKind,
+  type PullRequestReaction,
+} from "@egresscode/contracts";
 
+import * as GitHubAppAccess from "./GitHubAppAccess.ts";
+import * as GitHubAppSignIn from "./GitHubAppSignIn.ts";
+import * as GitHubCredentials from "./GitHubCredentials.ts";
+import * as GitHubQuota from "./GitHubQuota.ts";
 import * as GitHubRequestPolicy from "./GitHubRequestPolicy.ts";
+import * as GitHubRest from "./GitHubRest.ts";
 import * as SourceControlRateLimit from "@egresscode/source-control-core/server/SourceControlRateLimit";
 import * as GitHubPullRequestApi from "./GitHubPullRequestApi.ts";
 import type {
@@ -1069,5 +1079,1104 @@ describe("listChangeRequestsAcross", () => {
       yield* read(across);
       expect(checks).toEqual(["acme/docs", "acme/docs"]);
     }),
+  );
+
+  it.effect(
+    "batches by repository credential, resolves each group viewer, isolates coverage, and prefers rules over app",
+    () =>
+      Effect.gen(function* () {
+        const searchCalls: Array<{
+          repos: ReadonlyArray<string>;
+          viewer: string;
+          pinned: string | null;
+          state: string;
+        }> = [];
+        const viewerPins: Array<string | null> = [];
+        const ghLookups: Array<string | undefined> = [];
+        const rules = new Set(["org-b/repo-b", "org-c/repo-c"]);
+        const credsByRepo: Record<string, GitHubCredentials.GitHubCredential> = {
+          "org-b/repo-b": {
+            host: "github.com",
+            token: Redacted.make("syn-bob"),
+            fingerprint: "fp:bob",
+            source: "gh",
+            account: "bob",
+            ruled: true,
+          },
+          "org-c/repo-c": {
+            host: "github.com",
+            token: Redacted.make("syn-carol"),
+            fingerprint: "fp:carol",
+            source: "gh",
+            account: "carol",
+            ruled: true,
+          },
+        };
+        const layer = Layer.mergeAll(
+          Layer.mock(GitHubCredentials.GitHubCredentials)({
+            saved: () => Effect.succeedNone,
+            hasRule: (_host, repo) => Effect.succeed(repo != null && rules.has(repo)),
+            get: (_host, repo) =>
+              Effect.sync(() => {
+                ghLookups.push(repo ?? undefined);
+                return (
+                  credsByRepo[repo ?? ""] ?? {
+                    host: "github.com",
+                    token: Redacted.make("syn-default"),
+                    fingerprint: "fp:default",
+                    source: "gh" as const,
+                  }
+                );
+              }),
+          }),
+          Layer.mock(GitHubRequestPolicy.GitHubRequestPolicy)({
+            appCredential: () =>
+              Effect.succeedSome({
+                token: Redacted.make("syn-app"),
+                fingerprint: "fp:app",
+                source: "app" as const,
+              }),
+          }),
+          Layer.mock(GitHubAppAccess.GitHubAppAccess)({
+            credentialFor: (host, repository) =>
+              Effect.gen(function* () {
+                if (rules.has(repository)) {
+                  const held = yield* GitHubCredentials.GitHubCredentials.pipe(
+                    Effect.flatMap((service) => service.get(host, repository)),
+                  );
+                  if (held.ruled === true) {
+                    return {
+                      token: held.token,
+                      fingerprint: held.fingerprint,
+                      ...(held.source === undefined ? {} : { source: held.source }),
+                    };
+                  }
+                }
+                return {
+                  token: Redacted.make("syn-app"),
+                  fingerprint: "fp:app",
+                  source: "app" as const,
+                };
+              }).pipe(
+                Effect.provide(
+                  Layer.mock(GitHubCredentials.GitHubCredentials)({
+                    get: (_h, repo) =>
+                      Effect.sync(() => {
+                        ghLookups.push(repo ?? undefined);
+                        return (
+                          credsByRepo[repo ?? ""] ?? {
+                            host: "github.com",
+                            token: Redacted.make("syn-default"),
+                            fingerprint: "fp:default",
+                            source: "gh" as const,
+                          }
+                        );
+                      }),
+                  }),
+                ),
+              ),
+          }),
+          Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
+            getViewerLogin: () =>
+              GitHubRequestPolicy.PinnedGitHubCredential.pipe(
+                Effect.map((pinned) => {
+                  const fp = pinned?.credentialFingerprint ?? null;
+                  viewerPins.push(fp);
+                  return fp === "fp:bob" ? "bob" : fp === "fp:carol" ? "carol" : "app-bot";
+                }),
+              ),
+            searchPullRequests: (search: Search) =>
+              GitHubRequestPolicy.PinnedGitHubCredential.pipe(
+                Effect.map((pinned) => {
+                  searchCalls.push({
+                    repos: search.repositories,
+                    viewer: search.viewer,
+                    pinned: pinned?.credentialFingerprint ?? null,
+                    state: search.state,
+                  });
+                  return {
+                    items: search.repositories.map((repository) => searched(repository)),
+                    truncated: false,
+                  };
+                }),
+              ),
+          }),
+        );
+        const provider = yield* make.pipe(Effect.provide(layer));
+        const page = yield* provider.listChangeRequestsAcross!({
+          ...across,
+          repositories: ["org-a/repo-a", "org-b/repo-b", "org-c/repo-c"],
+          viewer: "app-bot",
+        });
+
+        expect(ghLookups).toEqual(["org-b/repo-b", "org-c/repo-c"]);
+        expect(viewerPins).toEqual(["fp:app", "fp:bob", "fp:carol"]);
+        expect(searchCalls).toEqual([
+          { repos: ["org-a/repo-a"], viewer: "app-bot", pinned: "fp:app", state: "open" },
+          { repos: ["org-b/repo-b"], viewer: "bob", pinned: "fp:bob", state: "open" },
+          { repos: ["org-c/repo-c"], viewer: "carol", pinned: "fp:carol", state: "open" },
+        ]);
+        expect(page.items.map((item) => [item.repository, item.viewer])).toEqual([
+          ["org-a/repo-a", "app-bot"],
+          ["org-b/repo-b", "bob"],
+          ["org-c/repo-c", "carol"],
+        ]);
+      }),
+  );
+
+  it.effect(
+    "resolves and returns the repository viewer when listChangeRequests runs for a ruled repo",
+    () =>
+      Effect.gen(function* () {
+        const seen: Array<{ viewer: string; pinned: string | null }> = [];
+        const layer = Layer.mergeAll(
+          Layer.mock(GitHubCredentials.GitHubCredentials)({
+            saved: () => Effect.succeedNone,
+            hasRule: (_host, repo) => Effect.succeed(repo === "org-b/repo-b"),
+            get: (_host, repo) =>
+              Effect.succeed(
+                repo === "org-b/repo-b"
+                  ? {
+                      host: "github.com",
+                      token: Redacted.make("syn-bob"),
+                      fingerprint: "fp:bob",
+                      source: "gh" as const,
+                      account: "bob",
+                      ruled: true,
+                    }
+                  : {
+                      host: "github.com",
+                      token: Redacted.make("syn-alice"),
+                      fingerprint: "fp:alice",
+                      source: "gh" as const,
+                    },
+              ),
+          }),
+          Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
+            getViewerLogin: () =>
+              GitHubRequestPolicy.PinnedGitHubCredential.pipe(
+                Effect.map((pinned) =>
+                  pinned?.credentialFingerprint === "fp:bob" ? "bob" : "alice",
+                ),
+              ),
+            listPullRequests: (input) =>
+              GitHubRequestPolicy.PinnedGitHubCredential.pipe(
+                Effect.map((pinned) => {
+                  seen.push({
+                    viewer: input.viewer,
+                    pinned: pinned?.credentialFingerprint ?? null,
+                  });
+                  return { items: [], truncated: false, continues: true };
+                }),
+              ),
+          }),
+        );
+        const provider = yield* make.pipe(Effect.provide(layer));
+        const ruledPage = yield* provider.listChangeRequests({
+          cwd: "/w",
+          host: "github.com",
+          repository: "org-b/repo-b",
+          state: "open",
+          involvement: "authored",
+          viewer: "alice",
+          limit: 50,
+        });
+        const unruledPage = yield* provider.listChangeRequests({
+          cwd: "/w",
+          host: "github.com",
+          repository: "org-a/repo-a",
+          state: "open",
+          involvement: "authored",
+          viewer: "alice",
+          limit: 50,
+        });
+        expect(ruledPage.viewer).toBe("bob");
+        expect(unruledPage.viewer).toBeUndefined();
+        expect(seen).toEqual([
+          { viewer: "bob", pinned: "fp:bob" },
+          { viewer: "alice", pinned: null },
+        ]);
+      }),
+  );
+
+  it.effect(
+    "pins viewer and page to personal fallback when a stale rule is outside app coverage while preserving app coverage, saved precedence, verified pins, and no-rule fast path",
+    () =>
+      Effect.gen(function* () {
+        let installationReads = 0;
+        let savedToken: string | undefined;
+        let hasRuleCalls = 0;
+        const ghLookups: Array<string | undefined> = [];
+        const viewerCalls: Array<string | null> = [];
+        const listCalls: Array<{
+          repository: string;
+          viewer: string;
+          pinned: string | null;
+        }> = [];
+        const rules = new Set(["org-a/stale-covered", "org-b/ruled", "org-stale/uncovered"]);
+        const credsByRepo: Record<string, GitHubCredentials.GitHubCredential> = {
+          "org-a/stale-covered": {
+            host: "github.com",
+            token: Redacted.make("syn-alice"),
+            fingerprint: "fp:alice",
+            source: "gh",
+            account: "alice",
+            ruled: false,
+          },
+          "org-b/ruled": {
+            host: "github.com",
+            token: Redacted.make("syn-bob"),
+            fingerprint: "fp:bob",
+            source: "gh",
+            account: "bob",
+            ruled: true,
+          },
+          "org-stale/uncovered": {
+            host: "github.com",
+            token: Redacted.make("syn-alice"),
+            fingerprint: "fp:alice",
+            source: "gh",
+            account: "alice",
+            ruled: false,
+          },
+        };
+        const http = Layer.succeed(
+          HttpClient.HttpClient,
+          HttpClient.make((request) =>
+            Effect.sync(() => {
+              if (request.url.includes("/user/installations")) {
+                installationReads++;
+                return HttpClientResponse.fromWeb(
+                  request,
+                  new Response(
+                    JSON.stringify({
+                      installations: [
+                        {
+                          id: 1,
+                          repository_selection: "all",
+                          account: { login: "org-a" },
+                        },
+                      ],
+                    }),
+                    { headers: { "content-type": "application/json" } },
+                  ),
+                );
+              }
+              return HttpClientResponse.fromWeb(request, new Response("{}", { status: 404 }));
+            }),
+          ),
+        );
+        const credentials = Layer.succeed(
+          GitHubCredentials.GitHubCredentials,
+          GitHubCredentials.GitHubCredentials.of({
+            saved: (host) =>
+              savedToken === undefined
+                ? Effect.succeedNone
+                : Effect.succeedSome({
+                    host,
+                    token: Redacted.make(savedToken),
+                    fingerprint: `fp:${savedToken}`,
+                    source: "settings",
+                  }),
+            hasRule: (_host, repository) =>
+              Effect.sync(() => {
+                hasRuleCalls++;
+                return repository != null && rules.has(repository);
+              }),
+            get: (host, repository) =>
+              Effect.sync(() => {
+                if (savedToken !== undefined) {
+                  return {
+                    host,
+                    token: Redacted.make(savedToken),
+                    fingerprint: `fp:${savedToken}`,
+                    source: "settings" as const,
+                  };
+                }
+                ghLookups.push(repository ?? undefined);
+                return (
+                  credsByRepo[repository ?? ""] ?? {
+                    host,
+                    token: Redacted.make("syn-alice"),
+                    fingerprint: "fp:alice",
+                    source: "gh" as const,
+                    account: "alice",
+                  }
+                );
+              }),
+            fingerprint: (_host, token) => Effect.succeed(`fp:${token}`),
+            invalidate: () => Effect.void,
+          }),
+        );
+        const appSignIn = Layer.mock(GitHubAppSignIn.GitHubAppSignIn)({
+          enabled: true,
+          token: () => Effect.succeedSome("syn-app"),
+          invalidate: () => Effect.void,
+        });
+        const restLayer = GitHubRest.layer.pipe(
+          Layer.provideMerge(Layer.mergeAll(credentials, http, appSignIn)),
+          Layer.provideMerge(GitHubQuota.layer),
+          Layer.provideMerge(SourceControlRateLimit.layer),
+        );
+        const appAccessLayer = GitHubAppAccess.layer.pipe(Layer.provide(restLayer));
+        const apiLayer = Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
+          getViewerLogin: () =>
+            GitHubRequestPolicy.PinnedGitHubCredential.pipe(
+              Effect.map((pinned) => {
+                const fp = pinned?.credentialFingerprint ?? null;
+                viewerCalls.push(fp);
+                return fp === "fp:bob" ? "bob" : fp === "fp:alice" ? "alice" : "app-bot";
+              }),
+            ),
+          listPullRequests: (input) =>
+            GitHubRequestPolicy.PinnedGitHubCredential.pipe(
+              Effect.map((pinned) => {
+                listCalls.push({
+                  repository: input.repository,
+                  viewer: input.viewer,
+                  pinned: pinned?.credentialFingerprint ?? null,
+                });
+                return { items: [], truncated: false, continues: true };
+              }),
+            ),
+        });
+        const provider = yield* make.pipe(
+          Effect.provide(Layer.mergeAll(apiLayer, restLayer, appAccessLayer)),
+        );
+        const request = {
+          cwd: "/w",
+          host: "github.com",
+          state: "open" as const,
+          involvement: "authored" as const,
+          viewer: "app-bot",
+          limit: 50,
+        };
+
+        const staleUncovered = yield* provider.listChangeRequests({
+          ...request,
+          repository: "org-stale/uncovered",
+        });
+        const unruled = yield* provider.listChangeRequests({
+          ...request,
+          repository: "org-a/covered",
+        });
+        const staleCovered = yield* provider.listChangeRequests({
+          ...request,
+          repository: "org-a/stale-covered",
+        });
+        const ruled = yield* provider.listChangeRequests({
+          ...request,
+          repository: "org-b/ruled",
+        });
+
+        expect(staleUncovered.viewer).toBe("alice");
+        expect(unruled.viewer).toBeUndefined();
+        expect(staleCovered.viewer).toBeUndefined();
+        expect(ruled.viewer).toBe("bob");
+        expect(installationReads).toBe(1);
+        expect(viewerCalls).toEqual(["fp:alice", "fp:bob"]);
+        expect(ghLookups).toEqual(["org-stale/uncovered", "org-a/stale-covered", "org-b/ruled"]);
+        expect(listCalls).toEqual([
+          { repository: "org-stale/uncovered", viewer: "alice", pinned: "fp:alice" },
+          { repository: "org-a/covered", viewer: "app-bot", pinned: null },
+          { repository: "org-a/stale-covered", viewer: "app-bot", pinned: "fp:syn-app" },
+          { repository: "org-b/ruled", viewer: "bob", pinned: "fp:bob" },
+        ]);
+
+        savedToken = "syn-saved";
+        const ghLookupsBeforeSaved = ghLookups.length;
+        const viewerCallsBeforeSaved = viewerCalls.length;
+        const savedPage = yield* provider.listChangeRequests({
+          ...request,
+          repository: "org-stale/uncovered",
+          viewer: "saved-user",
+        });
+        expect(savedPage.viewer).toBeUndefined();
+        expect(installationReads).toBe(1);
+        expect(ghLookups.length).toBe(ghLookupsBeforeSaved);
+        expect(viewerCalls.length).toBe(viewerCallsBeforeSaved);
+
+        savedToken = undefined;
+        const hasRuleCallsBeforePin = hasRuleCalls;
+        const ghLookupsBeforePin = ghLookups.length;
+        const viewerCallsBeforePin = viewerCalls.length;
+        const pinnedPage = yield* provider
+          .listChangeRequests({
+            ...request,
+            repository: "org-stale/uncovered",
+            viewer: "pinned-user",
+          })
+          .pipe(
+            Effect.provideService(GitHubRequestPolicy.PinnedGitHubCredential, {
+              host: "github.com",
+              token: Redacted.make("syn-pin"),
+              credentialFingerprint: "fp:pin",
+              source: "gh",
+            }),
+          );
+        expect(pinnedPage.viewer).toBeUndefined();
+        expect(installationReads).toBe(1);
+        expect(hasRuleCalls).toBe(hasRuleCallsBeforePin);
+        expect(ghLookups.length).toBe(ghLookupsBeforePin);
+        expect(viewerCalls.length).toBe(viewerCallsBeforePin);
+        expect(listCalls.slice(4)).toEqual([
+          { repository: "org-stale/uncovered", viewer: "saved-user", pinned: null },
+          { repository: "org-stale/uncovered", viewer: "pinned-user", pinned: "fp:pin" },
+        ]);
+      }),
+  );
+
+  it.effect(
+    "checks app installation coverage once per host for mixed search and stats batches and falls back to personal for uncovered repos",
+    () =>
+      Effect.gen(function* () {
+        let installationReads = 0;
+        let savedToken: string | undefined;
+        const ghLookups: Array<string | undefined> = [];
+        const searchCalls: Array<{
+          repos: ReadonlyArray<string>;
+          viewer: string;
+          pinned: string | null;
+        }> = [];
+        const statsCalls: Array<{
+          repos: ReadonlyArray<string>;
+          pinned: string | null;
+        }> = [];
+        const rules = new Set(["org-b/ruled", "org-stale/uncovered"]);
+        const credsByRepo: Record<string, GitHubCredentials.GitHubCredential> = {
+          "org-b/ruled": {
+            host: "github.com",
+            token: Redacted.make("syn-bob"),
+            fingerprint: "fp:bob",
+            source: "gh",
+            account: "bob",
+            ruled: true,
+          },
+          "org-stale/uncovered": {
+            host: "github.com",
+            token: Redacted.make("syn-alice"),
+            fingerprint: "fp:alice",
+            source: "gh",
+            account: "alice",
+            ruled: false,
+          },
+        };
+        const http = Layer.succeed(
+          HttpClient.HttpClient,
+          HttpClient.make((request) =>
+            Effect.sync(() => {
+              if (request.url.includes("/user/installations")) {
+                installationReads++;
+                return HttpClientResponse.fromWeb(
+                  request,
+                  new Response(
+                    JSON.stringify({
+                      installations: [
+                        {
+                          id: 1,
+                          repository_selection: "all",
+                          account: { login: "org-a" },
+                        },
+                      ],
+                    }),
+                    { headers: { "content-type": "application/json" } },
+                  ),
+                );
+              }
+              return HttpClientResponse.fromWeb(request, new Response("{}", { status: 404 }));
+            }),
+          ),
+        );
+        const credentials = Layer.succeed(
+          GitHubCredentials.GitHubCredentials,
+          GitHubCredentials.GitHubCredentials.of({
+            saved: (host) =>
+              savedToken === undefined
+                ? Effect.succeedNone
+                : Effect.succeedSome({
+                    host,
+                    token: Redacted.make(savedToken),
+                    fingerprint: `fp:${savedToken}`,
+                    source: "settings",
+                  }),
+            hasRule: (_host, repository) =>
+              Effect.succeed(repository != null && rules.has(repository)),
+            get: (host, repository) =>
+              Effect.sync(() => {
+                ghLookups.push(repository ?? undefined);
+                return (
+                  credsByRepo[repository ?? ""] ?? {
+                    host,
+                    token: Redacted.make("syn-alice"),
+                    fingerprint: "fp:alice",
+                    source: "gh" as const,
+                    account: "alice",
+                  }
+                );
+              }),
+            fingerprint: (_host, token) => Effect.succeed(`fp:${token}`),
+            invalidate: () => Effect.void,
+          }),
+        );
+        const appSignIn = Layer.mock(GitHubAppSignIn.GitHubAppSignIn)({
+          enabled: true,
+          token: () => Effect.succeedSome("syn-app"),
+          invalidate: () => Effect.void,
+        });
+        const restLayer = GitHubRest.layer.pipe(
+          Layer.provideMerge(Layer.mergeAll(credentials, http, appSignIn)),
+          Layer.provideMerge(GitHubQuota.layer),
+          Layer.provideMerge(SourceControlRateLimit.layer),
+        );
+        const appAccessLayer = GitHubAppAccess.layer.pipe(Layer.provide(restLayer));
+        const apiLayer = Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
+          getViewerLogin: () =>
+            GitHubRequestPolicy.PinnedGitHubCredential.pipe(
+              Effect.map((pinned) =>
+                pinned?.credentialFingerprint === "fp:bob"
+                  ? "bob"
+                  : pinned?.credentialFingerprint === "fp:alice"
+                    ? "alice"
+                    : "app-bot",
+              ),
+            ),
+          searchPullRequests: (search: Search) =>
+            GitHubRequestPolicy.PinnedGitHubCredential.pipe(
+              Effect.map((pinned) => {
+                searchCalls.push({
+                  repos: search.repositories,
+                  viewer: search.viewer,
+                  pinned: pinned?.credentialFingerprint ?? null,
+                });
+                return {
+                  items: search.repositories.map((repository) => searched(repository)),
+                  truncated: false,
+                };
+              }),
+            ),
+          listPullRequestStats: (input) =>
+            GitHubRequestPolicy.PinnedGitHubCredential.pipe(
+              Effect.map((pinned) => {
+                statsCalls.push({
+                  repos: input.changeRequests.map((entry) => entry.repository),
+                  pinned: pinned?.credentialFingerprint ?? null,
+                });
+                return input.changeRequests.map((entry) => ({
+                  ...entry,
+                  additions: 1,
+                  deletions: 0,
+                }));
+              }),
+            ),
+        });
+        const provider = yield* make.pipe(
+          Effect.provide(Layer.mergeAll(apiLayer, restLayer, appAccessLayer)),
+        );
+
+        const page = yield* provider.listChangeRequestsAcross!({
+          ...across,
+          repositories: ["org-a/covered", "org-x/private", "org-b/ruled", "org-stale/uncovered"],
+          viewer: "app-bot",
+        });
+        const stats = yield* provider.listChangeRequestStats!({
+          cwd: "/w",
+          host: "github.com",
+          changeRequests: [
+            { repository: "org-a/covered", number: 1 },
+            { repository: "org-a/covered", number: 2 },
+            { repository: "org-x/private", number: 3 },
+            { repository: "org-x/private", number: 4 },
+            { repository: "org-b/ruled", number: 5 },
+            { repository: "org-stale/uncovered", number: 6 },
+          ],
+        });
+
+        expect(installationReads).toBe(1);
+        expect(searchCalls).toEqual([
+          { repos: ["org-a/covered"], viewer: "app-bot", pinned: "fp:syn-app" },
+          {
+            repos: ["org-x/private", "org-stale/uncovered"],
+            viewer: "alice",
+            pinned: "fp:alice",
+          },
+          { repos: ["org-b/ruled"], viewer: "bob", pinned: "fp:bob" },
+        ]);
+        expect(page.items.map((item) => [item.repository, item.viewer])).toEqual([
+          ["org-a/covered", "app-bot"],
+          ["org-b/ruled", "bob"],
+          ["org-stale/uncovered", "alice"],
+          ["org-x/private", "alice"],
+        ]);
+        expect(statsCalls).toEqual([
+          { repos: ["org-a/covered", "org-a/covered"], pinned: "fp:syn-app" },
+          {
+            repos: ["org-x/private", "org-x/private", "org-stale/uncovered"],
+            pinned: "fp:alice",
+          },
+          { repos: ["org-b/ruled"], pinned: "fp:bob" },
+        ]);
+        expect(stats).toHaveLength(6);
+
+        savedToken = "syn-saved";
+        const ghLookupsBeforeSaved = ghLookups.length;
+        searchCalls.length = 0;
+        yield* provider.listChangeRequestsAcross!({
+          ...across,
+          repositories: ["org-a/covered", "org-x/private", "org-b/ruled"],
+          viewer: "saved-user",
+        });
+        expect(searchCalls).toEqual([
+          {
+            repos: ["org-a/covered", "org-x/private", "org-b/ruled"],
+            viewer: "saved-user",
+            pinned: null,
+          },
+        ]);
+        expect(installationReads).toBe(1);
+        expect(ghLookups.length).toBe(ghLookupsBeforeSaved);
+      }),
+  );
+
+  it.effect(
+    "resolves actual pinned viewer when a stale rule falls back to host personal login without an app",
+    () =>
+      Effect.gen(function* () {
+        let savedToken: string | undefined;
+        let failViewer = false;
+        const ghLookups: Array<string | undefined> = [];
+        const viewerPins: Array<string | null> = [];
+        const listCalls: Array<{
+          repository: string;
+          viewer: string;
+          pinned: string | null;
+        }> = [];
+        const searchCalls: Array<{
+          repos: ReadonlyArray<string>;
+          viewer: string;
+          pinned: string | null;
+        }> = [];
+        const rules = new Set(["org-stale/repo"]);
+        const credentials = Layer.mock(GitHubCredentials.GitHubCredentials)({
+          saved: (host) =>
+            savedToken === undefined
+              ? Effect.succeedNone
+              : Effect.succeedSome({
+                  host,
+                  token: Redacted.make(savedToken),
+                  fingerprint: `fp:${savedToken}`,
+                  source: "settings",
+                }),
+          hasRule: (_host, repository) =>
+            Effect.succeed(repository != null && rules.has(repository)),
+          get: (host, repository) =>
+            Effect.sync(() => {
+              if (savedToken !== undefined) {
+                return {
+                  host,
+                  token: Redacted.make(savedToken),
+                  fingerprint: `fp:${savedToken}`,
+                  source: "settings" as const,
+                };
+              }
+              ghLookups.push(repository ?? undefined);
+              return {
+                host,
+                token: Redacted.make("syn-bob"),
+                fingerprint: "fp:bob",
+                source: "gh" as const,
+                account: "bob",
+                ruled: false,
+              };
+            }),
+        });
+        const api = Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
+          getViewerLogin: () =>
+            GitHubRequestPolicy.PinnedGitHubCredential.pipe(
+              Effect.flatMap((pinned) => {
+                viewerPins.push(pinned?.credentialFingerprint ?? null);
+                if (failViewer) {
+                  return Effect.fail(
+                    new GitHubPullRequestApi.GitHubViewerLoginUnavailableError({ cwd: "/w" }),
+                  );
+                }
+                return Effect.succeed(pinned?.credentialFingerprint === "fp:bob" ? "bob" : "alice");
+              }),
+            ),
+          listPullRequests: (input) =>
+            GitHubRequestPolicy.PinnedGitHubCredential.pipe(
+              Effect.map((pinned) => {
+                listCalls.push({
+                  repository: input.repository,
+                  viewer: input.viewer,
+                  pinned: pinned?.credentialFingerprint ?? null,
+                });
+                return { items: [], truncated: false, continues: true };
+              }),
+            ),
+          searchPullRequests: (search: Search) =>
+            GitHubRequestPolicy.PinnedGitHubCredential.pipe(
+              Effect.map((pinned) => {
+                searchCalls.push({
+                  repos: search.repositories,
+                  viewer: search.viewer,
+                  pinned: pinned?.credentialFingerprint ?? null,
+                });
+                return {
+                  items: search.repositories.map((repository) => searched(repository)),
+                  truncated: false,
+                };
+              }),
+            ),
+        });
+        const provider = yield* make.pipe(Effect.provide(Layer.mergeAll(credentials, api)));
+        const staleList = yield* provider.listChangeRequests({
+          cwd: "/w",
+          host: "github.com",
+          repository: "org-stale/repo",
+          state: "open",
+          involvement: "authored",
+          viewer: "alice",
+          limit: 50,
+        });
+        const staleBatch = yield* provider.listChangeRequestsAcross!({
+          ...across,
+          repositories: ["org-stale/repo", "org-unruled/repo"],
+          viewer: "alice",
+        });
+
+        expect(staleList.viewer).toBe("bob");
+        expect(listCalls).toEqual([
+          { repository: "org-stale/repo", viewer: "bob", pinned: "fp:bob" },
+        ]);
+        expect(searchCalls).toEqual([
+          { repos: ["org-stale/repo", "org-unruled/repo"], viewer: "bob", pinned: "fp:bob" },
+        ]);
+        expect(staleBatch.items.map((item) => [item.repository, item.viewer])).toEqual([
+          ["org-stale/repo", "bob"],
+          ["org-unruled/repo", "bob"],
+        ]);
+        expect(viewerPins).toEqual(["fp:bob", "fp:bob"]);
+
+        const ghBeforeFastPath = ghLookups.length;
+        const viewersBeforeFastPath = viewerPins.length;
+        const unruledList = yield* provider.listChangeRequests({
+          cwd: "/w",
+          host: "github.com",
+          repository: "org-unruled/repo",
+          state: "open",
+          involvement: "authored",
+          viewer: "alice",
+          limit: 50,
+        });
+        const unruledBatch = yield* provider.listChangeRequestsAcross!({
+          ...across,
+          repositories: ["org-unruled/repo"],
+          viewer: "alice",
+        });
+        expect(unruledList.viewer).toBeUndefined();
+        expect(ghLookups.length).toBe(ghBeforeFastPath);
+        expect(viewerPins.length).toBe(viewersBeforeFastPath);
+        expect(listCalls[1]).toEqual({
+          repository: "org-unruled/repo",
+          viewer: "alice",
+          pinned: null,
+        });
+        expect(searchCalls[1]).toEqual({
+          repos: ["org-unruled/repo"],
+          viewer: "alice",
+          pinned: null,
+        });
+        expect(unruledBatch.items[0]?.viewer).toBeUndefined();
+
+        savedToken = "syn-saved";
+        const savedList = yield* provider.listChangeRequests({
+          cwd: "/w",
+          host: "github.com",
+          repository: "org-stale/repo",
+          state: "open",
+          involvement: "authored",
+          viewer: "saved-user",
+          limit: 50,
+        });
+        expect(savedList.viewer).toBeUndefined();
+        expect(ghLookups.length).toBe(ghBeforeFastPath);
+        expect(viewerPins.length).toBe(viewersBeforeFastPath);
+        expect(listCalls[2]).toEqual({
+          repository: "org-stale/repo",
+          viewer: "saved-user",
+          pinned: null,
+        });
+
+        savedToken = undefined;
+        failViewer = true;
+        const listFailure = yield* provider
+          .listChangeRequests({
+            cwd: "/w",
+            host: "github.com",
+            repository: "org-stale/repo",
+            state: "open",
+            involvement: "authored",
+            viewer: "alice",
+            limit: 50,
+          })
+          .pipe(Effect.flip);
+        expect(listFailure.operation).toBe("getViewer");
+        const batchFailure = yield* provider.listChangeRequestsAcross!({
+          ...across,
+          repositories: ["org-stale/repo", "org-unruled/repo"],
+          viewer: "alice",
+        }).pipe(Effect.flip);
+        expect(batchFailure.operation).toBe("getViewer");
+      }),
+  );
+
+  it.effect("forwards optional repository to getViewerLogin and omits it when absent", () =>
+    Effect.gen(function* () {
+      const seen: Array<{ cwd: string; host: string; repository?: string }> = [];
+      const provider = yield* make.pipe(
+        Effect.provide(
+          Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
+            getViewerLogin: (input) => {
+              seen.push(input);
+              return Effect.succeed(input.repository === "org-b/repo-b" ? "bob" : "alice");
+            },
+          }),
+        ),
+      );
+      expect(yield* provider.getViewer({ cwd: "/w", host: "github.com" })).toBe("alice");
+      expect(
+        yield* provider.getViewer({
+          cwd: "/w",
+          host: "github.com",
+          repository: "org-b/repo-b",
+        }),
+      ).toBe("bob");
+      expect(seen).toEqual([
+        { cwd: "/w", host: "github.com" },
+        { cwd: "/w", host: "github.com", repository: "org-b/repo-b" },
+      ]);
+    }),
+  );
+
+  it.effect(
+    "resolves viewer when a single mixed batch group falls back to personal credentials under app sign-in",
+    () =>
+      Effect.gen(function* () {
+        let viewerCalls = 0;
+        const provider = yield* make.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.mock(GitHubCredentials.GitHubCredentials)({
+                saved: () => Effect.succeedNone,
+                hasRule: (_host, repo) => Effect.succeed(repo === "org-b/ruled"),
+              }),
+              Layer.mock(GitHubRequestPolicy.GitHubRequestPolicy)({
+                appCredential: () =>
+                  Effect.succeedSome({
+                    token: Redacted.make("syn-app"),
+                    fingerprint: "fp:syn-app",
+                    source: "app" as const,
+                  }),
+              }),
+              Layer.mock(GitHubAppAccess.GitHubAppAccess)({
+                credentialFor: () =>
+                  Effect.succeed({
+                    token: Redacted.make("syn-bob"),
+                    fingerprint: "fp:bob",
+                    source: "gh" as const,
+                  }),
+              }),
+              Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
+                getViewerLogin: () => {
+                  viewerCalls++;
+                  return Effect.succeed("bob");
+                },
+                searchPullRequests: (search: Search) =>
+                  Effect.succeed({
+                    items: search.repositories.map((repository) => searched(repository)),
+                    truncated: false,
+                  }),
+              }),
+            ),
+          ),
+        );
+
+        const page = yield* provider.listChangeRequestsAcross!({
+          ...across,
+          repositories: ["org-x/private", "org-b/ruled"],
+          viewer: "app-bot",
+        });
+        expect(viewerCalls).toBe(1);
+        expect(page.items.map((item) => [item.repository, item.viewer])).toEqual([
+          ["org-b/ruled", "bob"],
+          ["org-x/private", "bob"],
+        ]);
+      }),
+  );
+
+  it.effect.each([
+    {
+      name: "app credentialFor fails on a ruled repo",
+      mode: "app-credentialFor-failure" as const,
+      expectedReason: "failed" as const,
+      expectedDetail: "GitHub CLI",
+    },
+    {
+      name: "personal credentials.get fails on a ruled repo",
+      mode: "personal-get-failure" as const,
+      expectedReason: "failed" as const,
+      expectedDetail: "GitHub CLI",
+    },
+    {
+      name: "app installation coverage service is unavailable",
+      mode: "coverage-service-unavailable" as const,
+      expectedReason: "failed" as const,
+      expectedDetail: "coverage is unavailable",
+    },
+    {
+      name: "saved host credential secret is unresolved",
+      mode: "saved-secret-unresolved" as const,
+      expectedReason: "unauthenticated" as const,
+      expectedDetail: "vault",
+    },
+  ])(
+    "fails closed without unscoped search or stats when $name",
+    ({ mode, expectedReason, expectedDetail }) =>
+      Effect.gen(function* () {
+        const syntheticSecret = "synthetic-secret-token-value";
+        let viewerCalls = 0;
+        let listCalls = 0;
+        let searchCalls = 0;
+        let statsCalls = 0;
+        const cliFailure = new GitHubCredentials.GitHubCliFailedError({
+          host: "github.com",
+          cause: new Error(syntheticSecret),
+        });
+        const baseCredentials = Layer.mock(GitHubCredentials.GitHubCredentials)({
+          saved: () =>
+            mode === "saved-secret-unresolved"
+              ? Effect.fail(new SettingsSecretUnresolvedError({ provider: "vault" }))
+              : Effect.succeedNone,
+          hasRule: (_host, repo) => Effect.succeed(repo === "org-b/ruled"),
+          get: (host, repo) =>
+            mode === "personal-get-failure" && repo === "org-b/ruled"
+              ? Effect.fail(cliFailure)
+              : Effect.succeed({
+                  host,
+                  token: Redacted.make("syn-alice"),
+                  fingerprint: "fp:alice",
+                  source: "gh" as const,
+                  account: "alice",
+                }),
+        });
+        const appPolicy = Layer.mock(GitHubRequestPolicy.GitHubRequestPolicy)({
+          appCredential: () =>
+            Effect.succeedSome({
+              token: Redacted.make("syn-app"),
+              fingerprint: "fp:app",
+              source: "app" as const,
+            }),
+        });
+        const appAccessLayer = Layer.mock(GitHubAppAccess.GitHubAppAccess)({
+          credentialFor: (_host, repo) =>
+            repo === "org-b/ruled"
+              ? Effect.fail(cliFailure)
+              : Effect.succeed({
+                  token: Redacted.make("syn-app"),
+                  fingerprint: "fp:app",
+                  source: "app" as const,
+                }),
+        });
+        const apiLayer = Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
+          getViewerLogin: () =>
+            Effect.sync(() => {
+              viewerCalls++;
+              return "viewer";
+            }),
+          listPullRequests: () =>
+            Effect.sync(() => {
+              listCalls++;
+              return { items: [], truncated: false, continues: true };
+            }),
+          searchPullRequests: (search: Search) =>
+            Effect.sync(() => {
+              searchCalls++;
+              return {
+                items: search.repositories.map((repository) => searched(repository)),
+                truncated: false,
+              };
+            }),
+          listPullRequestStats: (input) =>
+            Effect.sync(() => {
+              statsCalls++;
+              return input.changeRequests.map((entry) => ({
+                ...entry,
+                additions: 1,
+                deletions: 0,
+              }));
+            }),
+        });
+        const layer =
+          mode === "app-credentialFor-failure"
+            ? Layer.mergeAll(apiLayer, baseCredentials, appPolicy, appAccessLayer)
+            : mode === "coverage-service-unavailable"
+              ? Layer.mergeAll(apiLayer, baseCredentials, appPolicy)
+              : Layer.mergeAll(apiLayer, baseCredentials);
+        const provider = yield* make.pipe(Effect.provide(layer));
+
+        const listError = yield* provider
+          .listChangeRequests({
+            cwd: "/w",
+            host: "github.com",
+            repository: "org-b/ruled",
+            state: "open",
+            involvement: "authored",
+            viewer: "viewer",
+            limit: 50,
+          })
+          .pipe(Effect.flip);
+        const searchError = yield* provider.listChangeRequestsAcross!({
+          ...across,
+          repositories: ["org-a/unruled", "org-b/ruled"],
+          viewer: "viewer",
+        }).pipe(Effect.flip);
+        const statsError = yield* provider.listChangeRequestStats!({
+          cwd: "/w",
+          host: "github.com",
+          changeRequests: [
+            { repository: "org-a/unruled", number: 1 },
+            { repository: "org-b/ruled", number: 2 },
+          ],
+        }).pipe(Effect.flip);
+
+        expect(listError).toMatchObject({
+          _tag: "PullRequestProviderError",
+          provider: SourceControlProviderKind.make("github"),
+          operation: "listChangeRequests",
+          reason: expectedReason,
+        });
+        expect(listError.detail).toContain(expectedDetail);
+        expect(listError.detail).not.toContain(syntheticSecret);
+        expect(searchError).toMatchObject({
+          _tag: "PullRequestProviderError",
+          provider: SourceControlProviderKind.make("github"),
+          operation: "listChangeRequestsAcross",
+          reason: expectedReason,
+        });
+        expect(searchError.detail).toContain(expectedDetail);
+        expect(searchError.detail).not.toContain(syntheticSecret);
+        expect(statsError).toMatchObject({
+          _tag: "PullRequestProviderError",
+          provider: SourceControlProviderKind.make("github"),
+          operation: "listChangeRequestStats",
+          reason: expectedReason,
+        });
+        expect(statsError.detail).toContain(expectedDetail);
+        expect(statsError.detail).not.toContain(syntheticSecret);
+        expect(viewerCalls).toBe(0);
+        expect(listCalls).toBe(0);
+        expect(searchCalls).toBe(0);
+        expect(statsCalls).toBe(0);
+      }),
   );
 });

@@ -61,6 +61,7 @@ import * as EventSink from "./EventSink.ts";
 import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
+import * as AgentSourceControlEnvironment from "./AgentSourceControlEnvironment.ts";
 import * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
 import { makeProviderFailure } from "@egresscode/provider-core/server/failure";
 import {
@@ -314,6 +315,9 @@ interface LiveSessionEntry {
   /** Scope revocation to recorded credential ids so superseded sessions cannot revoke replacements opened before detach. */
   readonly mcpCredentialIdByThread: ReadonlyMap<ThreadId, string>;
   readonly supportsMultipleProviderThreads: boolean;
+  readonly isolatesSessionEnvironment: boolean;
+  /** Non-invertible in-memory HMAC fingerprint; never persisted, logged, or put in cache keys. */
+  readonly sourceControlEnvironmentFingerprint: string | null;
   readonly runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime;
   readonly exposedRuntime: ProviderAdapter.ProviderAdapterV2SessionRuntime;
   readonly eventSubscribers: Ref.Ref<
@@ -446,6 +450,9 @@ export const layerWithOptions = (
       /** Unreadable settings must preserve explicit browser-access opt-outs. */
       const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
       const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
+      const agentSourceControlEnvironment = yield* Effect.serviceOption(
+        AgentSourceControlEnvironment.AgentSourceControlEnvironment,
+      );
       const eventSink = yield* EventSink.EventSinkV2;
       const commandOutput = yield* CommandOutputHub.CommandOutputHub;
       const promptSuggestionStore = yield* SubscriptionRef.make<
@@ -2341,25 +2348,9 @@ export const layerWithOptions = (
         );
       });
 
-      /** An exclusive runtime configures MCP at open, so it reopens once nothing would be lost. */
-      const releaseForLinkedEnvironments = Effect.fn(
-        "ProviderSessionManager.releaseForLinkedEnvironments",
-      )(function* (entry: LiveSessionEntry) {
-        if (
-          entry.supportsMultipleProviderThreads ||
-          entry.runtime.canResumeAfterRestart === false ||
-          entry.openedWithLinkedEnvironments === undefined ||
-          entry.busyTurns.size > 0
-        ) {
-          return;
-        }
-        const linkedEnvironments = yield* readLinkedEnvironments;
-        if (
-          typeof linkedEnvironments !== "boolean" ||
-          linkedEnvironments === entry.openedWithLinkedEnvironments
-        ) {
-          return;
-        }
+      const releaseIdleExclusiveSession = Effect.fn(
+        "ProviderSessionManager.releaseIdleExclusiveSession",
+      )(function* (entry: LiveSessionEntry, detail: string) {
         const providerSessionId = entry.runtime.providerSessionId;
         // Any activity during these reads bumps the generation and keeps the runtime.
         const generation = entry.idleGeneration;
@@ -2396,10 +2387,35 @@ export const layerWithOptions = (
         yield* releaseEntry({
           providerSessionId,
           reason: "idle_timeout",
-          detail: "Linked environments changed; reopening the provider session.",
+          detail,
           onlyIfIdleGeneration: generation,
           keepIf: hasUnfinishedRecords,
         }).pipe(logReleaseFailure(providerSessionId));
+      });
+
+      /** An exclusive runtime configures MCP at open, so it reopens once nothing would be lost. */
+      const releaseForLinkedEnvironments = Effect.fn(
+        "ProviderSessionManager.releaseForLinkedEnvironments",
+      )(function* (entry: LiveSessionEntry) {
+        if (
+          entry.supportsMultipleProviderThreads ||
+          entry.runtime.canResumeAfterRestart === false ||
+          entry.openedWithLinkedEnvironments === undefined ||
+          entry.busyTurns.size > 0
+        ) {
+          return;
+        }
+        const linkedEnvironments = yield* readLinkedEnvironments;
+        if (
+          typeof linkedEnvironments !== "boolean" ||
+          linkedEnvironments === entry.openedWithLinkedEnvironments
+        ) {
+          return;
+        }
+        yield* releaseIdleExclusiveSession(
+          entry,
+          "Linked environments changed; reopening the provider session.",
+        );
       });
 
       const observeActivity = <A>(
@@ -3152,6 +3168,55 @@ export const layerWithOptions = (
               const key = sessionKey(input.providerSessionId);
               const live = (yield* Ref.get(sessions)).get(key);
               if (live !== undefined) yield* releaseForLinkedEnvironments(live);
+              let resolvedSourceControlEnvironment:
+                | {
+                    readonly environment: typeof AgentSourceControlEnvironment.EMPTY_AGENT_SOURCE_CONTROL_ENVIRONMENT;
+                    readonly fingerprint: string | null;
+                  }
+                | undefined;
+              const resolveSourceControlEnvironment = Effect.fnUntraced(function* () {
+                if (resolvedSourceControlEnvironment !== undefined) {
+                  return resolvedSourceControlEnvironment;
+                }
+                const resolved =
+                  cwd === null || Option.isNone(agentSourceControlEnvironment)
+                    ? {
+                        environment:
+                          AgentSourceControlEnvironment.EMPTY_AGENT_SOURCE_CONTROL_ENVIRONMENT,
+                        fingerprint: null,
+                      }
+                    : yield* agentSourceControlEnvironment.value.resolve(cwd).pipe(
+                        Effect.map((environment) => ({
+                          environment,
+                          fingerprint: agentSourceControlEnvironment.value.fingerprint(environment),
+                        })),
+                        Effect.catchCause(() =>
+                          Effect.succeed({
+                            environment:
+                              AgentSourceControlEnvironment.EMPTY_AGENT_SOURCE_CONTROL_ENVIRONMENT,
+                            fingerprint: null,
+                          }),
+                        ),
+                      );
+                resolvedSourceControlEnvironment = resolved;
+                return resolved;
+              });
+              const liveAfterLinked = (yield* Ref.get(sessions)).get(key);
+              if (
+                liveAfterLinked !== undefined &&
+                liveAfterLinked.isolatesSessionEnvironment &&
+                !liveAfterLinked.supportsMultipleProviderThreads &&
+                liveAfterLinked.runtime.canResumeAfterRestart !== false &&
+                liveAfterLinked.busyTurns.size === 0
+              ) {
+                const next = yield* resolveSourceControlEnvironment();
+                if (next.fingerprint !== liveAfterLinked.sourceControlEnvironmentFingerprint) {
+                  yield* releaseIdleExclusiveSession(
+                    liveAfterLinked,
+                    "Source control account changed; reopening the provider session.",
+                  );
+                }
+              }
               const existing = (yield* Ref.get(sessions)).get(key);
               if (existing !== undefined) {
                 const attached = existing.attachedThreadIds.has(input.threadId);
@@ -3182,6 +3247,30 @@ export const layerWithOptions = (
                     }),
                 ),
               );
+              const isolatesSessionEnvironment = adapter.isolatesSessionEnvironment === true;
+              const canResolveSourceControlEnvironment =
+                isolatesSessionEnvironment &&
+                cwd !== null &&
+                Option.isSome(agentSourceControlEnvironment);
+              const supportsMultipleProviderThreadsByAdapter = canResolveSourceControlEnvironment
+                ? yield* adapter.getCapabilities().pipe(
+                    Effect.map(
+                      (capabilities) =>
+                        capabilities.sessions.supportsMultipleProviderThreadsPerSession,
+                    ),
+                    // Fail closed when sharing semantics cannot be confirmed so credentials are never resolved or injected.
+                    Effect.orElseSucceed(() => true),
+                  )
+                : false;
+              const sourceControl =
+                canResolveSourceControlEnvironment && !supportsMultipleProviderThreadsByAdapter
+                  ? yield* resolveSourceControlEnvironment()
+                  : {
+                      environment:
+                        AgentSourceControlEnvironment.EMPTY_AGENT_SOURCE_CONTROL_ENVIRONMENT,
+                      fingerprint: null,
+                    };
+              const hasSourceControlEnvironment = Object.keys(sourceControl.environment).length > 0;
               const openedWithLinkedEnvironments = yield* readLinkedEnvironments;
               const prepared = yield* prepareMcpSession(
                 input.threadId,
@@ -3210,6 +3299,9 @@ export const layerWithOptions = (
                     modelSelection: input.modelSelection,
                     runtimePolicy: input.runtimePolicy,
                     promptSuggestions: promptSuggestionsEnabled,
+                    ...(hasSourceControlEnvironment
+                      ? { sourceControlEnvironment: sourceControl.environment }
+                      : {}),
                     ...(input.resumeFromSession === undefined
                       ? {}
                       : { resumeFromSession: input.resumeFromSession }),
@@ -3259,6 +3351,9 @@ export const layerWithOptions = (
                 ReadonlyMap<number, Queue.Queue<ProviderSessionEventSignal, Cause.Done>>
               >(new Map());
               const exposedRuntime = decorateRuntime(runtime, eventSubscribers);
+              const supportsMultipleProviderThreads =
+                runtime.providerSession.capabilities.sessions
+                  .supportsMultipleProviderThreadsPerSession;
               const entry: LiveSessionEntry = {
                 attachedThreadIds: new Set([input.threadId]),
                 loadedProviderThreadKeyByThread: new Map(),
@@ -3268,9 +3363,13 @@ export const layerWithOptions = (
                   mcpCredentialId === undefined
                     ? new Map()
                     : new Map([[input.threadId, mcpCredentialId]]),
-                supportsMultipleProviderThreads:
-                  runtime.providerSession.capabilities.sessions
-                    .supportsMultipleProviderThreadsPerSession,
+                supportsMultipleProviderThreads,
+                isolatesSessionEnvironment:
+                  isolatesSessionEnvironment && !supportsMultipleProviderThreads,
+                sourceControlEnvironmentFingerprint:
+                  isolatesSessionEnvironment && !supportsMultipleProviderThreads
+                    ? sourceControl.fingerprint
+                    : null,
                 runtime,
                 exposedRuntime,
                 eventSubscribers,

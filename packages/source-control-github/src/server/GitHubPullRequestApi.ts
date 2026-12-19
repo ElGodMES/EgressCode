@@ -518,6 +518,7 @@ export class GitHubPullRequestApi extends Context.Service<
     readonly getRoutingIdentity: (input: {
       readonly cwd: string;
       readonly host: string;
+      readonly repository?: string;
     }) => Effect.Effect<
       { readonly accountId: string; readonly viewer: string },
       GitHubPullRequestApiError
@@ -525,6 +526,7 @@ export class GitHubPullRequestApi extends Context.Service<
     readonly getViewerLogin: (input: {
       readonly cwd: string;
       readonly host: string;
+      readonly repository?: string;
     }) => Effect.Effect<string, GitHubPullRequestApiError>;
 
     readonly listPullRequests: (input: {
@@ -1084,11 +1086,13 @@ export const make = Effect.gen(function* () {
     }) {
       const unavailable = () => new GitHubViewerLoginUnavailableError({ cwd: input.cwd });
       const host = input.host.toLowerCase();
+      const repository = input.repository?.trim();
+      const pinned = yield* GitHubRequestPolicy.PinnedGitHubCredential;
       // A pinned credential is never handed on to another, so pick one that reaches the repository.
       const { token, fingerprint: key } =
-        input.repository === undefined
+        pinned !== null || !repository
           ? yield* api.credential(host)
-          : yield* appAccess.credentialFor(host, input.repository);
+          : yield* appAccess.credentialFor(host, repository);
       const credential = { host, token, credentialFingerprint: key };
       return yield* Effect.acquireUseRelease(
         Effect.sync(() => {

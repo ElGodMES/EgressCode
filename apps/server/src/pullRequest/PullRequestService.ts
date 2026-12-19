@@ -87,6 +87,7 @@ import * as SourceControlProviderRegistry from "../sourceControl/SourceControlPr
 import type { SourceControlProviderContext } from "@egresscode/source-control-core/server/SourceControlProvider";
 import * as SourceControlRateLimit from "@egresscode/source-control-core/server/SourceControlRateLimit";
 import {
+  type ProviderBatchedChangeRequest,
   type ProviderChangeRequest,
   type ProviderChangeRequestDetail,
   type ProviderCheckLog,
@@ -1220,12 +1221,18 @@ export const make = Effect.gen(function* () {
     readonly viewer: string | null;
     readonly error: PullRequestProviderError | null;
   };
+  const viewerCacheKey = (
+    host: string,
+    kind: SourceControlProviderKind,
+    repository?: string | null,
+  ) => JSON.stringify([host, kind, repository?.trim().toLowerCase() ?? null]);
   const viewersByHost = new Map<string, { readonly at: number; readonly result: ResolvedViewer }>();
   const viewerFlights = yield* Cache.makeWith(
     (key: string): Effect.Effect<ResolvedViewer> => {
-      const [host, kind, roots] = JSON.parse(key) as [
+      const [host, kind, repository, roots] = JSON.parse(key) as [
         string,
         SourceControlProviderKind,
+        string | null,
         ReadonlyArray<string>,
       ];
       const registered = registry.get(kind);
@@ -1233,7 +1240,16 @@ export const make = Effect.gen(function* () {
         return Effect.die(new Error(`Missing pull request provider: ${kind}`));
       }
       const api = withRateLimitBackoff(registered, host, rateLimits, { viewerAllowsPause: true });
-      return Effect.firstSuccessOf(roots.map((cwd) => api.getViewer({ cwd, host }))).pipe(
+      const cacheKey = viewerCacheKey(host, kind, repository);
+      return Effect.firstSuccessOf(
+        roots.map((cwd) =>
+          api.getViewer({
+            cwd,
+            host,
+            ...(repository === null ? {} : { repository }),
+          }),
+        ),
+      ).pipe(
         Effect.map((viewer) => ({
           host,
           kind,
@@ -1241,7 +1257,14 @@ export const make = Effect.gen(function* () {
           error: null as PullRequestProviderError | null,
         })),
         Effect.tap((result) =>
-          Effect.map(Clock.currentTimeMillis, (at) => viewersByHost.set(host, { at, result })),
+          Effect.map(Clock.currentTimeMillis, (at) => {
+            viewersByHost.delete(cacheKey);
+            if (viewersByHost.size >= VIEWER_CACHE_CAPACITY) {
+              const oldest = viewersByHost.keys().next().value;
+              if (oldest !== undefined) viewersByHost.delete(oldest);
+            }
+            viewersByHost.set(cacheKey, { at, result });
+          }),
         ),
         Effect.catch((error) =>
           Effect.succeed({
@@ -1264,22 +1287,48 @@ export const make = Effect.gen(function* () {
   const resolveViewers = (
     projects: ReadonlyArray<SupportedProject>,
     viewerRoots: WorkspaceProjects["viewerRoots"],
-    options?: { readonly allowPaused: boolean },
-  ) =>
-    Effect.forEach(
-      [...new Set(projects.map(({ host }) => host))],
-      (host) =>
+    options?: {
+      readonly allowPaused?: boolean;
+      readonly scopeByRepository?: boolean;
+    },
+  ) => {
+    const scopeByRepository = options?.scopeByRepository === true;
+    const targets = scopeByRepository
+      ? projects.map((project) => ({
+          host: project.host,
+          api: project.api,
+          repository: project.repository,
+          roots: [project.project.workspaceRoot],
+        }))
+      : [...new Set(projects.map(({ host }) => host))].map((host) => {
+          const forHost = projects.filter((project) => project.host === host);
+          const distinctRepos = new Set(
+            forHost.map((project) => project.repository.trim().toLowerCase()),
+          );
+          const repository = distinctRepos.size === 1 ? forHost[0]!.repository : undefined;
+          return {
+            host,
+            api: forHost[0]!.api,
+            repository,
+            // Include deduplicated checkouts too; one unreadable worktree must not mark the whole host signed out.
+            roots: viewerRoots.get(host) ?? forHost.map(({ project }) => project.workspaceRoot),
+          };
+        });
+    return Effect.forEach(
+      targets,
+      ({ host, api, repository, roots }) =>
         Effect.flatMap(Clock.currentTimeMillis, (now): Effect.Effect<ResolvedViewer> => {
-          const held = viewersByHost.get(host);
+          const cacheKey = viewerCacheKey(host, api.kind, repository);
+          const held = viewersByHost.get(cacheKey);
           if (held !== undefined && now - held.at <= Duration.toMillis(VIEWER_CACHE_TTL)) {
             return Effect.succeed(held.result);
           }
-          const forHost = projects.filter((project) => project.host === host);
-          const api = forHost[0]!.api;
-          // Include deduplicated checkouts too; one unreadable worktree must not mark the whole host signed out.
-          const roots =
-            viewerRoots.get(host) ?? forHost.map(({ project }) => project.workspaceRoot);
-          const key = JSON.stringify([host, api.kind, [...new Set(roots)].sort()]);
+          const key = JSON.stringify([
+            host,
+            api.kind,
+            repository?.trim().toLowerCase() ?? null,
+            [...new Set(roots)].sort(),
+          ]);
           if (options?.allowPaused === true) return Cache.get(viewerFlights, key);
           // Check pauses outside the shared lookup so background reads cannot spawn repeated failing CLIs and extend the pause.
           return rateLimits.check({ provider: api.kind, host }).pipe(
@@ -1303,6 +1352,7 @@ export const make = Effect.gen(function* () {
         }),
       { concurrency: REPOSITORY_CONCURRENCY },
     );
+  };
 
   const matchesRowFilters = (
     item: ProviderChangeRequest,
@@ -1336,7 +1386,8 @@ export const make = Effect.gen(function* () {
     readonly viewer: string;
     readonly observedAt: number;
   }): PullRequestListEntry => {
-    const viewer = input.viewer.toLowerCase();
+    const trimmedViewer = input.viewer.trim();
+    const viewer = trimmedViewer.toLowerCase();
     return {
       ...(input.item.stack === undefined ? {} : { stack: input.item.stack }),
       provider: input.project.api.kind,
@@ -1367,6 +1418,7 @@ export const make = Effect.gen(function* () {
       viewerReviewRequested:
         input.item.author?.login.toLowerCase() !== viewer &&
         input.item.reviewRequestLogins.some((login) => login.toLowerCase() === viewer),
+      ...(trimmedViewer.length === 0 ? {} : { viewer: trimmedViewer }),
       labels: input.item.labels,
       ...(input.item.reviewDecision === undefined || input.item.reviewDecision === null
         ? {}
@@ -1397,6 +1449,60 @@ export const make = Effect.gen(function* () {
       if (result.viewer !== null) viewers[result.host] = result.viewer;
     }
 
+    const selected =
+      continuation === null
+        ? projects
+        : projects.filter(({ cursorKey }) => continuation.has(cursorKey));
+
+    // When a host-level lookup fails across multiple repos, probe each selected repo once
+    // so valid repository overrides stay readable without bleeding into host viewers.
+    const hostRepoKey = (project: SupportedProject) =>
+      `${project.host}\n${project.repository.trim().toLowerCase()}`;
+    const recoveredViewers = new Map<string, string>();
+    const recoveredHosts = new Set<string>();
+    const failedMultiRepoHosts = new Set(
+      viewerResults
+        .filter((result) => {
+          if (result.viewer !== null || result.error?.reason === "rate-limited") return false;
+          const distinctRepos = new Set(
+            projects
+              .filter((project) => project.host === result.host)
+              .map((project) => project.repository.trim().toLowerCase()),
+          );
+          return distinctRepos.size > 1;
+        })
+        .map((result) => result.host),
+    );
+    if (failedMultiRepoHosts.size > 0) {
+      const recoveryGroups = new Map<string, Array<SupportedProject>>();
+      for (const project of selected) {
+        if (!failedMultiRepoHosts.has(project.host)) continue;
+        const key = hostRepoKey(project);
+        const existing = recoveryGroups.get(key);
+        if (existing === undefined) recoveryGroups.set(key, [project]);
+        else existing.push(project);
+      }
+      const recovered = yield* Effect.forEach(
+        [...recoveryGroups.entries()],
+        ([key, repoProjects]) =>
+          resolveViewers(
+            repoProjects,
+            new Map([
+              [repoProjects[0]!.host, repoProjects.map(({ project }) => project.workspaceRoot)],
+            ]),
+          ).pipe(Effect.map(([result]) => [key, result] as const)),
+        { concurrency: REPOSITORY_CONCURRENCY },
+      );
+      for (const [key, result] of recovered) {
+        if (result?.viewer != null) {
+          recoveredViewers.set(key, result.viewer);
+          recoveredHosts.add(result.host);
+        }
+      }
+    }
+    const viewerFor = (project: SupportedProject): string | undefined =>
+      viewers[project.host] ?? recoveredViewers.get(hostRepoKey(project));
+
     const providers: ReadonlyArray<PullRequestProviderSummary> = [
       ...viewerResults.map((result) => {
         const capabilities = projects.find((project) => project.host === result.host)?.api
@@ -1408,7 +1514,7 @@ export const make = Effect.gen(function* () {
           actions: capabilities?.actions ?? [],
           projectCount: projectCounts.get(result.host) ?? 1,
           projectIds: refinedProjectIdsByHost.get(result.host),
-          configured: result.viewer !== null,
+          configured: result.viewer !== null || recoveredHosts.has(result.host),
           detail: result.error === null ? null : providerDetail(requirementOf, result.error),
         };
       }),
@@ -1424,13 +1530,9 @@ export const make = Effect.gen(function* () {
       })),
     ];
 
-    const selected =
-      continuation === null
-        ? projects
-        : projects.filter(({ cursorKey }) => continuation.has(cursorKey));
-    const readable = selected.filter(({ host }) => viewers[host] !== undefined);
+    const readable = selected.filter((project) => viewerFor(project) !== undefined);
     const unreadable = selected
-      .filter(({ host }) => viewers[host] === undefined)
+      .filter((project) => viewerFor(project) === undefined)
       .map(({ project, repository }) => ({
         projectId: project.id,
         projectTitle: project.title,
@@ -1470,7 +1572,7 @@ export const make = Effect.gen(function* () {
       cursor: ListCursor | undefined,
     ): Effect.Effect<RepositoryBatch> => {
       {
-        const viewer = viewers[project.host]!;
+        const viewer = viewerFor(project)!;
         const key = project.cursorKey;
         return project.api
           .listChangeRequests({
@@ -1497,6 +1599,7 @@ export const make = Effect.gen(function* () {
           .pipe(
             observeRead,
             Effect.map(({ value: page, observedAt }): RepositoryBatch => {
+              const rowViewer = page.viewer?.trim() || viewer;
               // The boundary instant was asked for inclusively, so the rows already sent at it
               // come back with the slice. Dropping them here rather than asking for strictly
               // older is what keeps their neighbours at the same instant from being skipped.
@@ -1511,8 +1614,8 @@ export const make = Effect.gen(function* () {
               return {
                 key,
                 entries: items
-                  .filter((item) => matchesRowFilters(item, input.filters, viewer))
-                  .map((item) => toEntry({ project, item, viewer, observedAt })),
+                  .filter((item) => matchesRowFilters(item, input.filters, rowViewer))
+                  .map((item) => toEntry({ project, item, viewer: rowViewer, observedAt })),
                 errors: [],
                 truncated: page.truncated,
                 nextCursor:
@@ -1583,7 +1686,7 @@ export const make = Effect.gen(function* () {
       const separately = () =>
         Effect.forEach(chunk, readRepository, { concurrency: REPOSITORY_CONCURRENCY });
       if (readAcross === undefined) return separately();
-      const viewer = viewers[first.host]!;
+      const viewer = viewerFor(first)!;
       const cursor = cursorOf(first);
       return readAcross({
         cwd: first.project.workspaceRoot,
@@ -1612,7 +1715,7 @@ export const make = Effect.gen(function* () {
       }).pipe(
         observeRead,
         Effect.flatMap(({ value: page, observedAt }) => {
-          const rows = new Map<string, Array<ProviderChangeRequest>>();
+          const rows = new Map<string, Array<ProviderBatchedChangeRequest>>();
           for (const item of page.items) {
             const key = item.repository.trim().toLowerCase();
             const held = rows.get(key);
@@ -1645,8 +1748,17 @@ export const make = Effect.gen(function* () {
               return Effect.succeed({
                 key: project.cursorKey,
                 entries: items
-                  .filter((item) => matchesRowFilters(item, input.filters, viewer))
-                  .map((item) => toEntry({ project, item, viewer, observedAt })),
+                  .filter((item) =>
+                    matchesRowFilters(item, input.filters, item.viewer?.trim() || viewer),
+                  )
+                  .map((item) =>
+                    toEntry({
+                      project,
+                      item,
+                      viewer: item.viewer?.trim() || viewer,
+                      observedAt,
+                    }),
+                  ),
                 errors: [],
                 truncated: page.truncated,
                 nextCursor:
@@ -1669,7 +1781,8 @@ export const make = Effect.gen(function* () {
         separate.push(project);
         continue;
       }
-      const key = `${project.host}\n${cursorOf(project)?.updatedBefore ?? ""}`;
+      const projectViewer = viewerFor(project)!;
+      const key = `${project.host}\n${viewers[project.host] === undefined ? projectViewer : ""}\n${cursorOf(project)?.updatedBefore ?? ""}`;
       const group = together.get(key);
       if (group === undefined) together.set(key, [project]);
       else group.push(project);
@@ -1718,7 +1831,7 @@ export const make = Effect.gen(function* () {
       Effect.flatMap((credential) =>
         credential !== null
           ? Effect.succeed(credential.viewer)
-          : resolveViewers([project], new Map()).pipe(
+          : resolveViewers([project], new Map(), { scopeByRepository: true }).pipe(
               Effect.map(([resolved]) => resolved?.viewer ?? null),
             ),
       ),
@@ -1784,6 +1897,7 @@ export const make = Effect.gen(function* () {
       .getRoutingIdentity({
         cwd: project.project.workspaceRoot,
         host: project.host,
+        repository: project.repository,
       })
       .pipe(Effect.mapError(toPullRequestError("routeIdentity")));
     if (!identity.viewer.trim() || !identity.accountId.trim()) {
@@ -2145,13 +2259,22 @@ export const make = Effect.gen(function* () {
     project: SupportedProject,
     operation: string,
   ): Effect.Effect<string | null, PullRequestError> =>
-    resolveViewers([project], new Map(), { allowPaused: true }).pipe(
-      Effect.flatMap(([resolved]) => {
-        const error = resolved?.error ?? null;
-        return error === null
-          ? Effect.succeed(resolved?.viewer ?? null)
-          : Effect.fail(toPullRequestError(operation)(error));
-      }),
+    routingCredential.pipe(
+      Effect.flatMap((credential) =>
+        credential !== null
+          ? Effect.succeed(credential.viewer)
+          : resolveViewers([project], new Map(), {
+              allowPaused: true,
+              scopeByRepository: true,
+            }).pipe(
+              Effect.flatMap(([resolved]) => {
+                const error = resolved?.error ?? null;
+                return error === null
+                  ? Effect.succeed(resolved?.viewer ?? null)
+                  : Effect.fail(toPullRequestError(operation)(error));
+              }),
+            ),
+      ),
     );
 
   const setFilesViewed: PullRequestService["Service"]["setFilesViewed"] = (input) =>

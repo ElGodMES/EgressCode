@@ -10308,5 +10308,184 @@
   "8cbef9d49220e19b": "Nombre de clave duplicado",
   "8322e484448eb9c1": "Reemplazar existente",
   "12130d8eceec6b3f": "Tu edición sin guardar no se pudo mover al editor. Ambos borradores se conservaron.",
-  "d20a5b0240df5ebf": "Tu edición sin guardar en “{title}” no se pudo mover al editor. Ambos borradores se conservaron."
+  "d20a5b0240df5ebf": "Tu edición sin guardar en “{title}” no se pudo mover al editor. Ambos borradores se conservaron.",
+  "49a72de70215193f": "No se pudo guardar la cuenta del repositorio.",
+  "3298555b9da2bb9e": "Cuenta de {label} para {repository} en {host}",
+  "334d35fbd22967db": "Cuenta de control de código fuente",
+  "92806c6676c5d49c": "Ocultar cuentas de control de código fuente",
+  "96a001c2a054c113": "Mostrar cuentas de control de código fuente",
+  "affaa9baf4210546": "Predeterminada",
+  "9229d6bf192f8192": [
+    "Predeterminada (propietario: ",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
+  "f1ade17c722aaeb2": [
+    "Predeterminada (host: ",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
+  "fb9e82a1457c6e19": [
+    "Predeterminada (",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " activa: ",
+    {
+      "t": "RedactedLogin",
+      "i": 2
+    },
+    ")"
+  ],
+  "5acaf61225717fe3": "Usar predeterminada",
+  "4da788ae58b61c5b": "Vuelve a conectar este entorno para cambiar la cuenta del repositorio.",
+  "9b05e4acc3de7112": "Esta conexión no tiene permiso para cambiar la configuración de este entorno.",
+  "6c5ab01f97cb941e": [
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " está desactivado en este entorno. Vuelve a activarlo en Ajustes para usar una cuenta aquí."
+  ],
+  "a8cb47ba341d0dac": [
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    " ya no tiene la sesión iniciada, por lo que este repositorio usa ",
+    {
+      "t": "InheritLabel",
+      "i": 2
+    },
+    "."
+  ],
+  "f3a9f6f957605a3e": [
+    "Inicia sesión con ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "k": "_gt_value_2",
+        "v": "v"
+      }
+    },
+    " en este servidor para elegir una cuenta para este repositorio."
+  ],
+  "a0c7b78aa2d1e96a": [
+    "Un token guardado para ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " anula la cuenta elegida aquí hasta que se elimine."
+  ],
+  "76c01fa5dee51f6f": [
+    "Un inicio de sesión de aplicación para ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " anula la cuenta elegida aquí hasta que cierres sesión."
+  ],
+  "6805e78a95635a9d": "Excepción de repositorio",
+  "4db6afaf5e7b7b40": "Excepción de propietario",
+  "6efdd6a163402efe": "Cuenta para {target}",
+  "aa9085d229ed9cc1": "Eliminar regla de cuenta para {target}",
+  "e4a4f4e998e38058": "Ámbito de regla para {host}",
+  "e97e409bef7c68db": "Propietario",
+  "4c66b9b06a7aa24a": "Repositorio para regla de cuenta de {host}",
+  "6076ed0df39f3891": "Propietario para regla de cuenta de {host}",
+  "77b5a0f81e0faef6": "Cuenta para nueva regla de {host}",
+  "c546b46e11bd22f1": "Introduce un repositorio válido como owner/repo.",
+  "87493bdf34718410": "Introduce un nombre de propietario válido sin barras.",
+  "7d7b484e2c98b418": [
+    "ninguna cuenta de ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " con sesión iniciada"
+  ],
+  "3777c900cf8b0f70": [
+    "regla de propietario (",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
+  "aba2522d880bf9c2": [
+    "predeterminada del host (",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
+  "e2481947234d9237": [
+    "cuenta activa de ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " (",
+    {
+      "t": "RedactedLogin",
+      "i": 2
+    },
+    ")"
+  ],
+  "3b3fa724522191f8": [
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    " ya no tiene la sesión iniciada, por lo que se usa ",
+    {
+      "t": "FallbackAccountText",
+      "i": 2
+    },
+    "."
+  ],
+  "9697985745ad7979": "Reglas de propietario y repositorio",
+  "19ca65e9bdc6edc3": [
+    "Las reglas de repositorio prevalecen sobre las de propietario, que prevalecen sobre el valor predeterminado de ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " y la sesión activa de ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    "."
+  ],
+  "17894372adb439a9": "Añadir regla",
+  "affed20309d1e73a": "No se pudo guardar la configuración de la cuenta.",
+  "462b830c54bd1b7c": [
+    "No hay cuentas de ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " con sesión iniciada en este host."
+  ]
 }

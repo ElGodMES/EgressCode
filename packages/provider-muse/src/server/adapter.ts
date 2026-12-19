@@ -26,6 +26,7 @@ import {
 } from "@egresscode/contracts";
 import type { MuseSettings } from "../settings.ts";
 import { AgentScope } from "@egresscode/shared/AgentScope";
+import * as HostProcess from "@egresscode/shared/HostProcess";
 import { getModelSelectionStringOptionValue } from "@egresscode/shared/model";
 import { formatDuration } from "@egresscode/shared/orchestrationTiming";
 import * as Cause from "effect/Cause";
@@ -40,6 +41,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import * as ProviderHost from "@egresscode/provider-core/server/ProviderHost";
+import { mergeSourceControlAgentEnvironment } from "@egresscode/provider-core/server/instanceEnvironment";
 import * as McpProviderSession from "@egresscode/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
 import { buildRuntimeInstructions } from "@egresscode/provider-core/server/runtimeInstructions";
@@ -315,6 +317,8 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: options.instanceId,
     driver: MUSE_PROVIDER,
+    // Dedicated local Muse child process per session.
+    isolatesSessionEnvironment: true,
     getCapabilities: Effect.fn("MuseAdapter.getCapabilities")(function () {
       return Effect.succeed(MuseProviderCapabilitiesV2);
     }),
@@ -328,6 +332,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       if (input.runtimePolicy.interactionMode === "plan")
         return yield* protocolError("Muse Code does not support dedicated Plan mode");
       const scope = yield* Effect.scope;
+      const hostPlatform = yield* HostProcess.Platform;
       // Native realpath also corrects filesystem case, which Muse validates.
       const requestedCwd = input.runtimePolicy.cwd ?? providerHost.paths.cwd;
       const cwd = yield* museCanonicalPath(requestedCwd);
@@ -1785,7 +1790,11 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         const epoch = ++hostEpoch;
         const mcpSession = yield* mcpSessions.read(input.threadId);
         const environment = McpProviderSession.withAgentDeviceEnvironment(
-          options.environment,
+          mergeSourceControlAgentEnvironment(
+            options.environment,
+            input.sourceControlEnvironment,
+            hostPlatform,
+          ),
           mcpSession,
         );
         const launch = yield* agentScope.wrap({

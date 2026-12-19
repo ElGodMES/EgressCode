@@ -64,7 +64,10 @@ import {
   structuralProtocolMethod,
   summarizeNativeProtocolPayload,
 } from "@egresscode/provider-core/server/nativeProtocolLogging";
-import { mergeProviderInstanceEnvironment } from "@egresscode/provider-core/server/instanceEnvironment";
+import {
+  mergeProviderInstanceEnvironment,
+  mergeSourceControlAgentEnvironment,
+} from "@egresscode/provider-core/server/instanceEnvironment";
 import { ecOrchestrationSystemPrompt } from "@egresscode/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@egresscode/provider-core/server/runtimeInstructions";
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
@@ -1053,9 +1056,12 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
       }),
     );
 
+  const isExternalServer = Boolean(options.settings.serverUrl?.trim());
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: options.instanceId,
     driver: OPENCODE_PROVIDER,
+    // Fail closed for external/shared OpenCode servers; local sessions spawn a dedicated process.
+    isolatesSessionEnvironment: !isExternalServer,
     getCapabilities: Effect.fn("OpencodeAdapter.getCapabilities")(function () {
       return Effect.succeed(OpenCodeProviderCapabilitiesV2);
     }),
@@ -1065,7 +1071,15 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
     openSession: Effect.fn("OpenCodeAdapterV2.openSession")(
       function* (input: ProviderAdapter.ProviderAdapterV2OpenSessionInput) {
         const scope = yield* Effect.scope;
+        const hostPlatform = yield* HostProcess.Platform;
         const cwd = input.runtimePolicy.cwd ?? host.paths.cwd;
+        const serverEnvironment = isExternalServer
+          ? options.environment
+          : mergeSourceControlAgentEnvironment(
+              options.environment,
+              input.sourceControlEnvironment,
+              hostPlatform,
+            );
         const connection = yield* runtime.connectToOpenCodeServer({
           binaryPath: options.settings.binaryPath,
           directory: cwd,
@@ -1073,7 +1087,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           ...(settingsSecretLiteral(options.settings.serverPassword)
             ? { serverPassword: settingsSecretLiteral(options.settings.serverPassword) }
             : {}),
-          environment: options.environment,
+          environment: serverEnvironment,
         });
         const client = runtime.createOpenCodeSdkClient({
           baseUrl: connection.url,

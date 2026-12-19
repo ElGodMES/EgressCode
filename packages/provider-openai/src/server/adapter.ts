@@ -881,6 +881,9 @@ export const makeOpenAIAdapterV2 = Effect.fn("OpenAIAdapterV2.make")(function* (
   return {
     instanceId: context.instanceId,
     driver: OPENAI_DRIVER_KIND,
+    // Fail closed: OpenAI runs local commands through the shared OpenAICommandHost rather than
+    // a dedicated per-session provider process environment.
+    isolatesSessionEnvironment: false,
     getCapabilities: () => Effect.succeed(OPENAI_PROVIDER_CAPABILITIES_V2),
     planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
     openSession: Effect.fn("OpenAIAdapterV2.openSession")(function* (openInput) {

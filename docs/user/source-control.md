@@ -38,8 +38,12 @@ order of precedence:
 3. [GitHub CLI](https://cli.github.com/) 2.81.0 or newer, signed in with `gh auth login`.
 
 If `gh` is signed in to several accounts or hosts, expand **GitHub** in the same place to pick
-the account each host uses or turn a host off. A saved token or `GH_TOKEN` takes precedence
-over that choice; a host turned off stays off either way.
+the account each host uses, add per-owner or per-repository rules, or turn a host off. Account
+choices resolve in order: saved token, `GH_TOKEN` (`GH_ENTERPRISE_TOKEN` with `GH_HOST` for GitHub
+Enterprise Server), repository rule, owner rule, host default, then the active `gh` login. A login
+that is no longer signed in falls through to the next choice and can be removed in Settings. You
+can also pick a repository override from a project's settings page. A host turned off stays off
+either way.
 
 For GitHub Enterprise, sign in with `gh auth login --hostname YOUR_HOST`. Egress Code treats a
 custom server name as GitHub once it has a credential for that host.

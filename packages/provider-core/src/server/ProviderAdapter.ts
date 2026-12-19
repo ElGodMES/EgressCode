@@ -38,6 +38,7 @@ import {
 import * as Context from "effect/Context";
 import * as Schema from "effect/Schema";
 import type * as Effect from "effect/Effect";
+import type * as Redacted from "effect/Redacted";
 import type * as Scope from "effect/Scope";
 import type * as Stream from "effect/Stream";
 
@@ -530,6 +531,12 @@ export interface ProviderAdapterV2OpenSessionInput {
   readonly runtimePolicy: ProviderAdapterV2RuntimePolicy;
   /** Labs flag, read live: emit `prompt_suggestion.updated` after completed turns, where the provider can. */
   readonly promptSuggestions?: Effect.Effect<boolean>;
+  /**
+   * Session-scoped source-control CLI variables (such as `GH_TOKEN` for a chosen `gh` login).
+   * Kept `Redacted` until the local-process env boundary; never persisted or serialized into
+   * runtime policy, cache keys, logs, traces, argv, clients, or recorded protocol frames.
+   */
+  readonly sourceControlEnvironment?: Readonly<Record<string, Redacted.Redacted<string>>>;
   readonly resumeFromSession?: OrchestrationV2ProviderSession;
   readonly initialNativeThreadId?: string;
   readonly initialProviderItemIdentityVersion?: 2;
@@ -822,6 +829,12 @@ export class ProviderAdapterV2 extends Context.Service<
   {
     readonly instanceId: ProviderInstanceId;
     readonly driver: ProviderDriverKind;
+    /**
+     * True only when this adapter spawns an isolated local process per session and applies
+     * `sourceControlEnvironment` without leaking it to shared or remote servers, client terminals,
+     * argv, logs, or recorded protocol frames. Defaults to false (fail closed).
+     */
+    readonly isolatesSessionEnvironment?: boolean;
     readonly getCapabilities: () => Effect.Effect<
       OrchestrationV2ProviderCapabilities,
       ProviderAdapterV2Error

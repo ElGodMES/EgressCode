@@ -301,4 +301,82 @@ describe("GitHubMediaFetch", () => {
       expect(fixture.requests.at(-1)?.url).toBe(fixture.signedUrls.at(-1));
     }).pipe(Effect.provide(fixture.layer));
   });
+
+  it.effect("uses each repository's own credential and signed URL cache on github.com", () => {
+    const url = "https://github.com/user-attachments/assets/repo-scoped-upload";
+    const authorizations: Array<{ url: string; repository?: string | undefined; auth?: string }> =
+      [];
+    const tokensByRepo: Record<string, string> = {
+      "org-a/repo-a": "syn-token-a",
+      "org-b/repo-b": "syn-token-b",
+    };
+    const renderedRepos: Array<string | undefined> = [];
+    const signedUrls = new Map<string, string>();
+    const layer = Layer.mergeAll(
+      Layer.mock(GitHubCredentials.GitHubCredentials)({
+        get: (host, repository) => {
+          const token = tokensByRepo[repository ?? ""] ?? "syn-default";
+          return Effect.succeed({
+            host,
+            token: Redacted.make(token),
+            fingerprint: `fp:${token}`,
+            source: "gh" as const,
+          });
+        },
+      }),
+      Layer.mock(GitHubRest.GitHubRest)({
+        rest: (input) =>
+          Effect.sync(() => {
+            renderedRepos.push(input.repository);
+            const signed = `https://private-user-images.githubusercontent.com/1/${input.repository}.png?jwt=syn-${renderedRepos.length}`;
+            signedUrls.set(signed, input.repository ?? "");
+            return {
+              status: 200,
+              headers: {},
+              body: `<p><img src="${signed}" alt=""></p>`,
+              truncated: false,
+              invalidUtf8: false,
+            };
+          }),
+      }),
+      Layer.succeed(
+        HttpClient.HttpClient,
+        HttpClient.make((request) =>
+          Effect.sync(() => {
+            authorizations.push({
+              url: request.url,
+              repository: signedUrls.get(request.url),
+              ...(request.headers.authorization ? { auth: request.headers.authorization } : {}),
+            });
+            if (request.url === url) {
+              return HttpClientResponse.fromWeb(
+                request,
+                new Response("<html>SSO</html>", {
+                  headers: { "content-type": "text/html; charset=utf-8" },
+                }),
+              );
+            }
+            return HttpClientResponse.fromWeb(
+              request,
+              new Response(null, { status: 200, headers: { "content-type": "image/png" } }),
+            );
+          }),
+        ),
+      ),
+    );
+    return Effect.gen(function* () {
+      const fetchMedia = yield* GitHubMediaFetch.make;
+      yield* fetchMedia({ url, headers: {}, repository: "org-a/repo-a" });
+      yield* fetchMedia({ url, headers: {}, repository: "org-b/repo-b" });
+      expect(renderedRepos).toEqual(["org-a/repo-a", "org-b/repo-b"]);
+      expect(
+        authorizations.filter((entry) => entry.url === url).map((entry) => entry.auth),
+      ).toEqual(["Bearer syn-token-a", "Bearer syn-token-b"]);
+      expect(
+        authorizations
+          .filter((entry) => entry.url !== url)
+          .every((entry) => entry.auth === undefined),
+      ).toBe(true);
+    }).pipe(Effect.provide(layer));
+  });
 });
