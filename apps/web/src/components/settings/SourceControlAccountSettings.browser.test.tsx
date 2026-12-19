@@ -1,3 +1,4 @@
+import { RegistryContext } from "@effect/atom-react";
 import {
   readHostCredentialSettings,
   sourceControlClients,
@@ -13,18 +14,29 @@ import {
 import { applyServerSettingsPatch } from "@egresscode/shared/serverSettings";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
-import { AsyncResult } from "effect/reactivity";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
-import { render } from "../../../test/render";
+import { act, render } from "../../../test/render";
 
 const state = vi.hoisted(() => ({
   settings: null as ServerSettings | null,
   broadcasting: false,
   updateSettings: vi.fn(),
+  registry: null as AtomRegistry.AtomRegistry | null,
+  permissionAtoms: new Map<string, Atom.Writable<boolean>>(),
 }));
+
+const getPermissionAtom = (environmentId: EnvironmentId) => {
+  let atom = state.permissionAtoms.get(environmentId);
+  if (!atom) {
+    atom = Atom.make(true);
+    state.permissionAtoms.set(environmentId, atom);
+  }
+  return atom;
+};
 
 vi.mock(import("../../hooks/useBroadcastMode"), async (original) => ({
   ...(await original()),
@@ -37,6 +49,18 @@ vi.mock(import("../../hooks/useSettings"), async (original) => ({
     selector?: (s: ServerSettings) => unknown,
   ) => (selector ? selector(state.settings!) : state.settings!)) as never,
 }));
+vi.mock(import("../../state/server"), async (original) => {
+  const actual = await original();
+  return {
+    ...actual,
+    serverEnvironment: {
+      ...actual.serverEnvironment,
+      updateSettings: Object.assign(actual.serverEnvironment.updateSettings, {
+        permissionAtom: (environmentId: EnvironmentId) => getPermissionAtom(environmentId),
+      }),
+    },
+  };
+});
 vi.mock(import("../../state/use-atom-command"), async (original) => ({
   ...(await original()),
   useAtomCommand: (() => state.updateSettings) as never,
@@ -48,9 +72,16 @@ const environmentId = EnvironmentId.make("env-1");
 const githubDefinition = sourceControlClients.find("github")!;
 const gitlabDefinition = sourceControlClients.find("gitlab")!;
 
-function setup(hosts: HostCredentialSettings["hosts"] = {}, broadcasting = false) {
+function setup(
+  hosts: HostCredentialSettings["hosts"] = {},
+  broadcasting = false,
+  canUpdateSettings = true,
+) {
   vi.clearAllMocks();
   state.broadcasting = broadcasting;
+  state.permissionAtoms.clear();
+  state.registry = AtomRegistry.make();
+  state.permissionAtoms.set(environmentId, Atom.make(canUpdateSettings));
   state.settings = {
     ...DEFAULT_SERVER_SETTINGS,
     sourceControlHosts: {
@@ -77,6 +108,12 @@ const githubAuth: SourceControlProviderAuth = {
   ],
 };
 
+const renderAccountSettings = (props: Parameters<typeof SourceControlAccountSettings>[0]) => (
+  <RegistryContext.Provider value={state.registry!}>
+    <SourceControlAccountSettings {...props} />
+  </RegistryContext.Provider>
+);
+
 describe("SourceControlAccountSettings", () => {
   it("validates, adds, normalizes, preserves overrides, and removes stale rules", async () => {
     setup({
@@ -90,13 +127,13 @@ describe("SourceControlAccountSettings", () => {
     const onSaved = vi.fn();
 
     await using screen = await render(
-      <SourceControlAccountSettings
-        environmentId={environmentId}
-        definition={githubDefinition}
-        credentials={githubDefinition.credentials!}
-        auth={githubAuth}
-        onSaved={onSaved}
-      />,
+      renderAccountSettings({
+        environmentId,
+        definition: githubDefinition,
+        credentials: githubDefinition.credentials!,
+        auth: githubAuth,
+        onSaved,
+      }),
     );
 
     const rowFor = (target: string) => {
@@ -151,13 +188,13 @@ describe("SourceControlAccountSettings", () => {
     expect(onSaved).toHaveBeenCalledTimes(1);
 
     await screen.rerender(
-      <SourceControlAccountSettings
-        environmentId={environmentId}
-        definition={githubDefinition}
-        credentials={githubDefinition.credentials!}
-        auth={githubAuth}
-        onSaved={onSaved}
-      />,
+      renderAccountSettings({
+        environmentId,
+        definition: githubDefinition,
+        credentials: githubDefinition.credentials!,
+        auth: githubAuth,
+        onSaved,
+      }),
     );
 
     // Toggling the host off must keep saved owner rules intact.
@@ -170,13 +207,13 @@ describe("SourceControlAccountSettings", () => {
     });
 
     await screen.rerender(
-      <SourceControlAccountSettings
-        environmentId={environmentId}
-        definition={githubDefinition}
-        credentials={githubDefinition.credentials!}
-        auth={githubAuth}
-        onSaved={onSaved}
-      />,
+      renderAccountSettings({
+        environmentId,
+        definition: githubDefinition,
+        credentials: githubDefinition.credentials!,
+        auth: githubAuth,
+        onSaved,
+      }),
     );
 
     // Stale rule remains removable even while the host is disabled.
@@ -189,18 +226,178 @@ describe("SourceControlAccountSettings", () => {
     });
 
     await screen.rerender(
-      <SourceControlAccountSettings
-        environmentId={environmentId}
-        definition={githubDefinition}
-        credentials={githubDefinition.credentials!}
-        auth={githubAuth}
-        onSaved={onSaved}
-      />,
+      renderAccountSettings({
+        environmentId,
+        definition: githubDefinition,
+        credentials: githubDefinition.credentials!,
+        auth: githubAuth,
+        onSaved,
+      }),
     );
     await expect.element(screen.getByText(/no longer signed in/i)).toBeVisible();
     expect(rowFor("corp").textContent).toMatch(
       /no longer signed in, so this uses no signed-in gh account/i,
     );
+  });
+
+  it("shows saved state and disables all host and rule mutations when read-only or revoked", async () => {
+    const hosts: HostCredentialSettings["hosts"] = {
+      "ghe.acme.test": { enabled: false, owners: { corp: "corp-bot" } },
+      "github.com": {
+        enabled: true,
+        account: "stale-pin",
+        owners: { acme: "personal" },
+        repositories: { "acme/old": "gone-login" },
+      },
+    };
+    setup(hosts, false, false);
+    const onSaved = vi.fn();
+
+    await using screen = await render(
+      renderAccountSettings({
+        environmentId,
+        definition: githubDefinition,
+        credentials: githubDefinition.credentials!,
+        auth: githubAuth,
+        onSaved,
+      }),
+    );
+
+    await expect
+      .element(
+        screen.getByText(
+          "This connection lacks permission to change settings on this environment.",
+        ),
+      )
+      .toBeVisible();
+    await expect.element(screen.getByText("github.com")).toBeVisible();
+    await expect.element(screen.getByText("ghe.acme.test")).toBeVisible();
+    await expect.element(screen.getByText("acme")).toBeVisible();
+    await expect.element(screen.getByText("acme/old")).toBeVisible();
+    await expect.element(screen.getByText("corp")).toBeVisible();
+
+    await expect
+      .element(screen.getByRole("button", { name: "Reveal GitHub accounts" }))
+      .toBeEnabled();
+    await expect
+      .element(screen.getByRole("switch", { name: "Use GitHub on github.com" }))
+      .toBeDisabled();
+    await expect
+      .element(screen.getByRole("combobox", { name: "GitHub account for github.com" }))
+      .toBeDisabled();
+    await expect.element(screen.getByRole("button", { name: "Use active login" })).toBeDisabled();
+    await expect
+      .element(screen.getByRole("switch", { name: "Use GitHub on ghe.acme.test" }))
+      .toBeDisabled();
+    await expect.element(screen.getByRole("combobox", { name: "Account for acme" })).toBeDisabled();
+    await expect
+      .element(screen.getByRole("button", { name: "Remove account rule for acme" }))
+      .toBeDisabled();
+    await expect
+      .element(screen.getByRole("button", { name: "Remove account rule for acme/old" }))
+      .toBeDisabled();
+    await expect
+      .element(screen.getByRole("button", { name: "Remove account rule for corp" }))
+      .toBeDisabled();
+    await expect
+      .element(screen.getByRole("combobox", { name: "Rule scope for github.com" }))
+      .toBeDisabled();
+    await expect
+      .element(screen.getByRole("textbox", { name: "Owner for github.com account rule" }))
+      .toBeDisabled();
+    await expect
+      .element(screen.getByRole("combobox", { name: "Account for new github.com rule" }))
+      .toBeDisabled();
+    await expect.element(screen.getByRole("button", { name: "Add rule" })).toBeDisabled();
+    expect(state.updateSettings).not.toHaveBeenCalled();
+
+    // Grant permission live on the same mounted registry, enter a valid rule, then revoke live.
+    await act(() => {
+      state.registry!.set(getPermissionAtom(environmentId), true);
+    });
+
+    const keyInput = screen.getByRole("textbox", { name: "Owner for github.com account rule" });
+    await expect.element(keyInput).toBeEnabled();
+    await userEvent.fill(keyInput, "neworg");
+    await expect.element(screen.getByRole("button", { name: "Add rule" })).toBeEnabled();
+
+    await act(() => {
+      state.registry!.set(getPermissionAtom(environmentId), false);
+    });
+
+    await expect
+      .element(
+        screen.getByText(
+          "This connection lacks permission to change settings on this environment.",
+        ),
+      )
+      .toBeVisible();
+    await expect.element(keyInput).toBeDisabled();
+    await expect.element(screen.getByRole("button", { name: "Add rule" })).toBeDisabled();
+    await expect
+      .element(screen.getByRole("switch", { name: "Use GitHub on github.com" }))
+      .toBeDisabled();
+    await expect.element(screen.getByRole("button", { name: "Use active login" })).toBeDisabled();
+    await expect
+      .element(screen.getByRole("button", { name: "Remove account rule for acme" }))
+      .toBeDisabled();
+
+    const form = keyInput.element().closest("form");
+    expect(form).not.toBeNull();
+    form!.requestSubmit();
+    expect(state.updateSettings).not.toHaveBeenCalled();
+  });
+
+  it("disables mutation controls while a save is pending and re-enables them afterwards", async () => {
+    setup({
+      "github.com": {
+        enabled: true,
+        account: "stale-pin",
+        owners: { acme: "personal" },
+      },
+    });
+    let finishSave!: () => void;
+    state.updateSettings.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishSave = () => resolve(AsyncResult.success(undefined));
+        }),
+    );
+
+    await using screen = await render(
+      renderAccountSettings({
+        environmentId,
+        definition: githubDefinition,
+        credentials: githubDefinition.credentials!,
+        auth: githubAuth,
+        onSaved: () => {},
+      }),
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: "Use active login" }));
+    await expect
+      .element(screen.getByRole("switch", { name: "Use GitHub on github.com" }))
+      .toBeDisabled();
+    await expect
+      .element(screen.getByRole("combobox", { name: "GitHub account for github.com" }))
+      .toBeDisabled();
+    await expect
+      .element(screen.getByRole("button", { name: "Remove account rule for acme" }))
+      .toBeDisabled();
+    await expect
+      .element(screen.getByRole("textbox", { name: "Owner for github.com account rule" }))
+      .toBeDisabled();
+
+    await act(() => {
+      finishSave();
+    });
+
+    await expect
+      .element(screen.getByRole("switch", { name: "Use GitHub on github.com" }))
+      .toBeEnabled();
+    await expect
+      .element(screen.getByRole("button", { name: "Remove account rule for acme" }))
+      .toBeEnabled();
   });
 
   it("keeps logins redacted under broadcast mode and surfaces save errors", async () => {
@@ -211,13 +408,13 @@ describe("SourceControlAccountSettings", () => {
     const onSaved = vi.fn();
 
     await using screen = await render(
-      <SourceControlAccountSettings
-        environmentId={environmentId}
-        definition={githubDefinition}
-        credentials={githubDefinition.credentials!}
-        auth={githubAuth}
-        onSaved={onSaved}
-      />,
+      renderAccountSettings({
+        environmentId,
+        definition: githubDefinition,
+        credentials: githubDefinition.credentials!,
+        auth: githubAuth,
+        onSaved,
+      }),
     );
 
     await expect
@@ -246,20 +443,20 @@ describe("SourceControlAccountSettings", () => {
     };
 
     await using screen = await render(
-      <SourceControlAccountSettings
-        environmentId={environmentId}
-        definition={gitlabDefinition}
-        credentials={{
+      renderAccountSettings({
+        environmentId,
+        definition: gitlabDefinition,
+        credentials: {
           cliName: "glab",
           cliLabel: "GitLab CLI",
           loginCommand: "glab auth login",
           tokenEnvVar: "GITLAB_TOKEN",
           tokenAccess: "api",
           newTokenUrl: (host) => `https://${host}`,
-        }}
-        auth={gitlabAuth}
-        onSaved={() => {}}
-      />,
+        },
+        auth: gitlabAuth,
+        onSaved: () => {},
+      }),
     );
 
     await expect.element(screen.getByText("gitlab.com")).toBeVisible();

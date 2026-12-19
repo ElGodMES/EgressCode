@@ -10356,6 +10356,13 @@
     },
     " ist in dieser Umgebung deaktiviert. Aktiviere es in den Einstellungen, um hier ein Konto zu verwenden."
   ],
+  "83bc33ff943e79a8": [
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    " ist nicht mehr angemeldet."
+  ],
   "a8cb47ba341d0dac": [
     {
       "t": "RedactedLogin",
@@ -10390,14 +10397,40 @@
     },
     " überschreibt das hier gewählte Konto, bis es entfernt wird."
   ],
-  "76c01fa5dee51f6f": [
+  "05fda544cfd4283a": [
     "Eine App-Anmeldung für ",
     {
       "i": 1,
       "k": "_gt_value_1",
       "v": "v"
     },
-    " überschreibt das hier gewählte Konto, bis du dich abmeldest."
+    " wird verwendet, solange sie aktiv ist; beim Fallback überschreibt",
+    " ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    " CLI-Kontoauswahlen, bis die Variable entfernt wird."
+  ],
+  "9ad8e872bf417150": [
+    "Eine angemeldete Repository- oder Eigentümerregel hat Vorrang vor der App-Anmeldung für",
+    " ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    "; die App-Anmeldung bleibt der Fallback, bis du dich abmeldest."
+  ],
+  "1efb35e97f33fd66": [
+    "Eine App-Anmeldung für ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " wird verwendet, sofern keine angemeldete Repository- oder Eigentümerregel gilt; sie bleibt der Fallback, bis du dich abmeldest."
   ],
   "6805e78a95635a9d": "Repository-Überschreibung",
   "4db6afaf5e7b7b40": "Eigentümer-Überschreibung",

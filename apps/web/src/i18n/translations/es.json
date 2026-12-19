@@ -10356,6 +10356,13 @@
     },
     " está desactivado en este entorno. Vuelve a activarlo en Ajustes para usar una cuenta aquí."
   ],
+  "83bc33ff943e79a8": [
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    " ya no tiene la sesión iniciada."
+  ],
   "a8cb47ba341d0dac": [
     {
       "t": "RedactedLogin",
@@ -10390,14 +10397,40 @@
     },
     " anula la cuenta elegida aquí hasta que se elimine."
   ],
-  "76c01fa5dee51f6f": [
+  "05fda544cfd4283a": [
     "Un inicio de sesión de aplicación para ",
     {
       "i": 1,
       "k": "_gt_value_1",
       "v": "v"
     },
-    " anula la cuenta elegida aquí hasta que cierres sesión."
+    " se usa mientras está activo; si se recurre al respaldo,",
+    " ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    " anula las elecciones de cuenta de la CLI hasta que se desconfigure."
+  ],
+  "9ad8e872bf417150": [
+    "Una regla de repositorio o propietario con sesión iniciada tiene prioridad sobre el inicio de sesión de aplicación para",
+    " ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    "; el inicio de sesión de aplicación sigue como respaldo hasta que cierres sesión."
+  ],
+  "1efb35e97f33fd66": [
+    "Un inicio de sesión de aplicación para ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " se usa a menos que aplique una regla de repositorio o propietario con sesión iniciada; sigue como respaldo hasta que cierres sesión."
   ],
   "6805e78a95635a9d": "Excepción de repositorio",
   "4db6afaf5e7b7b40": "Excepción de propietario",

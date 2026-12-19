@@ -10355,6 +10355,13 @@
     },
     " är avstängt i den här miljön. Slå på det igen i Inställningar för att använda ett konto här."
   ],
+  "83bc33ff943e79a8": [
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    " är inte längre inloggat."
+  ],
   "a8cb47ba341d0dac": [
     {
       "t": "RedactedLogin",
@@ -10389,14 +10396,40 @@
     },
     " åsidosätter kontot som valts här tills den tas bort."
   ],
-  "76c01fa5dee51f6f": [
+  "05fda544cfd4283a": [
     "En appinloggning för ",
     {
       "i": 1,
       "k": "_gt_value_1",
       "v": "v"
     },
-    " åsidosätter kontot som valts här tills du loggar ut."
+    " används medan den är aktiv; vid reservlösning åsidosätter",
+    " ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    " CLI-kontoval tills variabeln tas bort."
+  ],
+  "9ad8e872bf417150": [
+    "En inloggad arkiv- eller ägarregel har företräde framför appinloggningen för",
+    " ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    "; appinloggningen förblir reservlösning tills du loggar ut."
+  ],
+  "1efb35e97f33fd66": [
+    "En appinloggning för ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " används om ingen inloggad arkiv- eller ägarregel gäller; den förblir reservlösning tills du loggar ut."
   ],
   "6805e78a95635a9d": "Arkivåsidosättning",
   "4db6afaf5e7b7b40": "Ägaråsidosättning",

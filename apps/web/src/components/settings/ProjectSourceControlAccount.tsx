@@ -159,10 +159,19 @@ function ProjectSourceControlAccountRow({
     choice?.repositories && Object.hasOwn(choice.repositories, target.repository)
       ? choice.repositories[target.repository]
       : undefined;
+  const ownerKey = target.repository.trim().toLowerCase().split("/")[0];
+  const savedOwnerRule =
+    ownerKey && choice?.owners && Object.hasOwn(choice.owners, ownerKey)
+      ? choice.owners[ownerKey]
+      : undefined;
   const selectable = group?.selectable ?? [];
   const discoveryLoaded = discovery.data !== null;
   const staleOverride =
     discoveryLoaded && savedOverride !== undefined && !selectable.includes(savedOverride);
+  const hasValidRule =
+    discoveryLoaded &&
+    ((savedOverride !== undefined && selectable.includes(savedOverride)) ||
+      (savedOwnerRule !== undefined && selectable.includes(savedOwnerRule)));
   const fallback = resolveAccountRuleFallback({
     choice,
     group,
@@ -174,6 +183,8 @@ function ProjectSourceControlAccountRow({
     typeof savedToken === "string" ? savedToken.length > 0 : savedToken !== undefined;
   const hasAppSignIn = (signIns[target.host] ?? "").length > 0;
   const envVar = group?.environmentVariable ?? null;
+  const priorityOverridesFallback =
+    hasSavedToken || envVar !== null || (hasAppSignIn && !hasValidRule);
   const { cliName } = target.credentials;
   const canEdit = connected && canWriteSettings && !saving;
   const selectDisabled = !canEdit || !enabled || !discoveryLoaded || selectable.length === 0;
@@ -181,6 +192,7 @@ function ProjectSourceControlAccountRow({
     savedOverride === undefined ? INHERIT_ACCOUNT : staleOverride ? "" : savedOverride;
 
   const save = async (account: string | null) => {
+    if (!canEdit) return;
     setSaving(true);
     setSaveError(null);
     const result = await updateSettings({
@@ -232,7 +244,7 @@ function ProjectSourceControlAccountRow({
               value={selectedValue}
               disabled={selectDisabled}
               onValueChange={(value) => {
-                if (typeof value !== "string" || !value) return;
+                if (selectDisabled || typeof value !== "string" || !value) return;
                 const nextAccount = value === INHERIT_ACCOUNT ? null : value;
                 if (nextAccount === (savedOverride ?? null)) return;
                 void save(nextAccount);
@@ -295,11 +307,18 @@ function ProjectSourceControlAccountRow({
           </p>
         ) : staleOverride && savedOverride !== undefined ? (
           <p className="flex flex-wrap items-center gap-1 text-xs text-warning">
-            <T>
-              <RedactedLogin revealed={revealed} account={savedOverride} /> is no longer signed in,
-              so this repository falls back to{" "}
-              <InheritLabel fallback={fallback} cliName={cliName} revealed={revealed} />.
-            </T>
+            {priorityOverridesFallback ? (
+              <T>
+                <RedactedLogin revealed={revealed} account={savedOverride} /> is no longer signed
+                in.
+              </T>
+            ) : (
+              <T>
+                <RedactedLogin revealed={revealed} account={savedOverride} /> is no longer signed
+                in, so this repository falls back to{" "}
+                <InheritLabel fallback={fallback} cliName={cliName} revealed={revealed} />.
+              </T>
+            )}
           </p>
         ) : discoveryLoaded && selectable.length === 0 ? (
           <p className="text-xs text-muted-foreground">
@@ -319,11 +338,25 @@ function ProjectSourceControlAccountRow({
               is removed.
             </T>
           </p>
+        ) : hasAppSignIn && envVar ? (
+          <p className="text-xs text-warning">
+            <T>
+              An app sign-in for <Var>{target.host}</Var> is used while active; if it falls back,{" "}
+              <Var>{envVar}</Var> overrides CLI account choices until it is unset.
+            </T>
+          </p>
+        ) : hasAppSignIn && hasValidRule ? (
+          <p className="text-xs text-warning">
+            <T>
+              A signed-in repository or owner rule takes precedence over the app sign-in for{" "}
+              <Var>{target.host}</Var>; the app sign-in remains the fallback until you sign out.
+            </T>
+          </p>
         ) : hasAppSignIn ? (
           <p className="text-xs text-warning">
             <T>
-              An app sign-in for <Var>{target.host}</Var> overrides the account chosen here until
-              you sign out.
+              An app sign-in for <Var>{target.host}</Var> is used unless a signed-in repository or
+              owner rule applies; it remains the fallback until you sign out.
             </T>
           </p>
         ) : envVar ? (

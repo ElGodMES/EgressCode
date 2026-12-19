@@ -10356,6 +10356,13 @@
     },
     " est désactivé sur cet environnement. Réactivez-le dans les paramètres pour utiliser un compte ici."
   ],
+  "83bc33ff943e79a8": [
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    " n’est plus connecté."
+  ],
   "a8cb47ba341d0dac": [
     {
       "t": "RedactedLogin",
@@ -10390,14 +10397,40 @@
     },
     " remplace le compte choisi ici jusqu’à sa suppression."
   ],
-  "76c01fa5dee51f6f": [
+  "05fda544cfd4283a": [
     "Une connexion par application pour ",
     {
       "i": 1,
       "k": "_gt_value_1",
       "v": "v"
     },
-    " remplace le compte choisi ici jusqu’à la déconnexion."
+    " est utilisée tant qu’elle est active ; en cas de repli,",
+    " ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    " remplace les choix de compte CLI jusqu’à ce qu’elle soit retirée."
+  ],
+  "9ad8e872bf417150": [
+    "Une règle de dépôt ou de propriétaire connectée a priorité sur la connexion par application pour",
+    " ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " ; la connexion par application reste la solution de repli jusqu’à la déconnexion."
+  ],
+  "1efb35e97f33fd66": [
+    "Une connexion par application pour ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " est utilisée sauf si une règle de dépôt ou de propriétaire connectée s’applique ; elle reste la solution de repli jusqu’à la déconnexion."
   ],
   "6805e78a95635a9d": "Exception de dépôt",
   "4db6afaf5e7b7b40": "Exception de propriétaire",

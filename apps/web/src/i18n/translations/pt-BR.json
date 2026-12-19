@@ -10356,6 +10356,13 @@
     },
     " está desativado neste ambiente. Ative-o nas Configurações para usar uma conta aqui."
   ],
+  "83bc33ff943e79a8": [
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    " não está mais conectado."
+  ],
   "a8cb47ba341d0dac": [
     {
       "t": "RedactedLogin",
@@ -10390,14 +10397,40 @@
     },
     " substitui a conta escolhida aqui até ser removido."
   ],
-  "76c01fa5dee51f6f": [
+  "05fda544cfd4283a": [
     "Um login de aplicativo para ",
     {
       "i": 1,
       "k": "_gt_value_1",
       "v": "v"
     },
-    " substitui a conta escolhida aqui até você sair."
+    " é usado enquanto estiver ativo; se houver fallback,",
+    " ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    " substitui as escolhas de conta da CLI até ser removido."
+  ],
+  "9ad8e872bf417150": [
+    "Uma regra de repositório ou proprietário conectada tem precedência sobre o login de aplicativo para",
+    " ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    "; o login de aplicativo continua como fallback até você sair."
+  ],
+  "1efb35e97f33fd66": [
+    "Um login de aplicativo para ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " é usado a menos que uma regra de repositório ou proprietário conectada se aplique; ele continua como fallback até você sair."
   ],
   "6805e78a95635a9d": "Substituição de repositório",
   "4db6afaf5e7b7b40": "Substituição de proprietário",

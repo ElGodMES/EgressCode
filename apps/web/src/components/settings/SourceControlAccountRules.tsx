@@ -87,6 +87,7 @@ function RuleRow({
   group,
   cliName,
   enabled,
+  canEdit,
   revealed,
   saving,
   onSaveRule,
@@ -98,6 +99,7 @@ function RuleRow({
   readonly group: HostAccountGroup;
   readonly cliName: string;
   readonly enabled: boolean;
+  readonly canEdit: boolean;
   readonly revealed: boolean;
   readonly saving: boolean;
   readonly onSaveRule: (
@@ -109,7 +111,8 @@ function RuleRow({
   const gt = useGT();
   const stale = !group.selectable.includes(account);
   const fallback = resolveAccountRuleFallback({ choice, group, scope, key: ruleKey });
-  const selectDisabled = saving || !enabled || group.selectable.length === 0;
+  const controlsDisabled = saving || !canEdit;
+  const selectDisabled = controlsDisabled || !enabled || group.selectable.length === 0;
 
   return (
     <div className="grid gap-1.5 rounded-lg border border-border/70 bg-muted/20 px-2.5 py-2">
@@ -129,7 +132,9 @@ function RuleRow({
                 value={stale ? "" : account}
                 disabled={selectDisabled}
                 onValueChange={(value) => {
-                  if (typeof value !== "string" || !value || value === account) return;
+                  if (selectDisabled || typeof value !== "string" || !value || value === account) {
+                    return;
+                  }
                   void onSaveRule(scope, ruleKey, value);
                 }}
               >
@@ -160,9 +165,12 @@ function RuleRow({
           <Button
             size="icon-xs"
             variant="ghost-muted"
-            disabled={saving}
+            disabled={controlsDisabled}
             aria-label={gt("Remove account rule for {target}", { target: ruleKey })}
-            onClick={() => void onSaveRule(scope, ruleKey, null)}
+            onClick={() => {
+              if (controlsDisabled) return;
+              void onSaveRule(scope, ruleKey, null);
+            }}
           >
             <Trash2Icon className="size-3.5" aria-hidden />
           </Button>
@@ -186,6 +194,7 @@ export function SourceControlAccountRules({
   choice,
   group,
   enabled,
+  canEdit,
   revealed,
   saving,
   onSaveRule,
@@ -195,6 +204,7 @@ export function SourceControlAccountRules({
   readonly choice: HostAccountChoice | undefined;
   readonly group: HostAccountGroup;
   readonly enabled: boolean;
+  readonly canEdit: boolean;
   readonly revealed: boolean;
   readonly saving: boolean;
   readonly onSaveRule: (
@@ -217,8 +227,9 @@ export function SourceControlAccountRules({
   const repositoryEntries = Object.entries(choice?.repositories ?? {}).sort(([a], [b]) =>
     a.localeCompare(b),
   );
+  const controlsDisabled = saving || !canEdit;
   const canAdd =
-    !saving &&
+    !controlsDisabled &&
     enabled &&
     group.selectable.length > 0 &&
     activeSelection !== "" &&
@@ -256,6 +267,7 @@ export function SourceControlAccountRules({
               group={group}
               cliName={cliName}
               enabled={enabled}
+              canEdit={canEdit}
               revealed={revealed}
               saving={saving}
               onSaveRule={onSaveRule}
@@ -271,6 +283,7 @@ export function SourceControlAccountRules({
               group={group}
               cliName={cliName}
               enabled={enabled}
+              canEdit={canEdit}
               revealed={revealed}
               saving={saving}
               onSaveRule={onSaveRule}
@@ -291,7 +304,7 @@ export function SourceControlAccountRules({
             <div className="w-32">
               <Select
                 value={scope}
-                disabled={saving || !enabled}
+                disabled={controlsDisabled || !enabled}
                 onValueChange={(value) => {
                   if (value === "owners" || value === "repositories") setScope(value);
                 }}
@@ -314,7 +327,7 @@ export function SourceControlAccountRules({
               autoComplete="off"
               autoCapitalize="none"
               spellCheck={false}
-              disabled={saving || !enabled}
+              disabled={controlsDisabled || !enabled}
               aria-label={
                 scope === "repositories"
                   ? gt("Repository for {host} account rule", { host })
@@ -328,7 +341,7 @@ export function SourceControlAccountRules({
             <div className="w-44 max-w-full">
               <Select
                 value={activeSelection}
-                disabled={saving || !enabled}
+                disabled={controlsDisabled || !enabled}
                 onValueChange={(value) => {
                   if (typeof value === "string" && value) setSelectedAccount(value);
                 }}

@@ -10357,6 +10357,13 @@
     },
     " is turned off on this environment. Turn it back on in Settings to use an account here."
   ],
+  "83bc33ff943e79a8": [
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    " is no longer signed in."
+  ],
   "a8cb47ba341d0dac": [
     {
       "t": "RedactedLogin",
@@ -10394,14 +10401,40 @@
     },
     " overrides the account chosen here until it is removed."
   ],
-  "76c01fa5dee51f6f": [
+  "05fda544cfd4283a": [
     "An app sign-in for ",
     {
       "i": 1,
       "k": "_gt_value_1",
       "v": "v"
     },
-    " overrides the account chosen here until you sign out."
+    " is used while active; if it falls back,",
+    " ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    " overrides CLI account choices until it is unset."
+  ],
+  "9ad8e872bf417150": [
+    "A signed-in repository or owner rule takes precedence over the app sign-in for",
+    " ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    "; the app sign-in remains the fallback until you sign out."
+  ],
+  "1efb35e97f33fd66": [
+    "An app sign-in for ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " is used unless a signed-in repository or owner rule applies; it remains the fallback until you sign out."
   ],
   "6805e78a95635a9d": "Repository override",
   "4db6afaf5e7b7b40": "Owner override",

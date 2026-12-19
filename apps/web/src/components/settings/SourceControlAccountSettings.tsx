@@ -1,5 +1,6 @@
 import { thrownErrorMessage } from "@egresscode/client-runtime/errors";
 import { squashAtomCommandFailure } from "@egresscode/client-runtime/state/runtime";
+import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId, SourceControlProviderAuth } from "@egresscode/contracts";
 import { EyeIcon, EyeOffIcon } from "lucide-react";
 import { useState } from "react";
@@ -51,13 +52,18 @@ export function SourceControlAccountSettings({
   const updateSettings = useAtomCommand(serverEnvironment.updateSettings, {
     label: `save ${label} account settings`,
   });
+  const canUpdateSettings = useAtomValue(
+    serverEnvironment.updateSettings.permissionAtom(environmentId),
+  );
   const [saving, setSaving] = useState(false);
   const [revealed, setRevealed] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const controlsDisabled = saving || !canUpdateSettings;
   const effectivelyRevealed = revealed && !broadcasting;
   const groups = hostAccountGroupsWithSaved(auth.accounts ?? [], hosts);
 
   const save = async (host: string, change: HostAccountChoiceChange): Promise<boolean> => {
+    if (!canUpdateSettings || saving) return false;
     setSaving(true);
     setSaveError(null);
     const result = await updateSettings({
@@ -125,6 +131,11 @@ export function SourceControlAccountSettings({
           {effectivelyRevealed ? <EyeOffIcon /> : <EyeIcon />}
         </Button>
       </div>
+      {!canUpdateSettings ? (
+        <p className="text-xs text-muted-foreground">
+          <T>This connection lacks permission to change settings on this environment.</T>
+        </p>
+      ) : null}
       {saveError ? (
         <p role="alert" className="text-xs text-destructive">
           {saveError}
@@ -159,7 +170,7 @@ export function SourceControlAccountSettings({
               </div>
               <Switch
                 checked={enabled}
-                disabled={saving}
+                disabled={controlsDisabled}
                 aria-label={gt("Use {label} on {host}", { label, host: group.host })}
                 onCheckedChange={(checked) => void save(group.host, { enabled: checked })}
               />
@@ -172,9 +183,9 @@ export function SourceControlAccountSettings({
                 <div className="w-64 max-w-full">
                   <Select
                     value={pinned}
-                    disabled={saving || !enabled}
+                    disabled={controlsDisabled || !enabled}
                     onValueChange={(value) => {
-                      if (typeof value !== "string") return;
+                      if (controlsDisabled || !enabled || typeof value !== "string") return;
                       void save(group.host, {
                         account: value === ACTIVE_ACCOUNT ? null : value,
                       });
@@ -253,7 +264,7 @@ export function SourceControlAccountSettings({
                 <Button
                   size="xs"
                   variant="outline"
-                  disabled={saving}
+                  disabled={controlsDisabled}
                   onClick={() => void save(group.host, { account: null })}
                 >
                   <T>Use active login</T>
@@ -297,6 +308,7 @@ export function SourceControlAccountSettings({
                 choice={choice}
                 group={group}
                 enabled={enabled}
+                canEdit={canUpdateSettings}
                 revealed={effectivelyRevealed}
                 saving={saving}
                 onSaveRule={(scope, key, account) =>
