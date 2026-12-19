@@ -2,6 +2,7 @@ import {
   ALL_BUILT_IN_AGENT_ROLES,
   BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS,
   DEFAULT_AGENT_ROLES,
+  OPTIONAL_REVIEW_ORCHESTRATOR_PROMPTS,
   PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS,
   PREVIOUS_TEAM_ROLE_PROMPTS,
   type ModelSelection,
@@ -325,13 +326,9 @@ describe("buildAgentTeamLeadPrompt", () => {
       (role) => role.id === "orchestrator",
     )?.prompt;
     expect(defaultOrchestratorPrompt).toBeDefined();
-    const preSimDefaultOrchestratorPrompt = defaultOrchestratorPrompt!.replace(
-      / Follow the SIM memory and branch-isolation rules\.$/u,
-      "",
-    );
     expect(
       leadPrompt.startsWith(
-        `You are leading an agent team.\n\n${preSimDefaultOrchestratorPrompt}\n\nSIM memory:`,
+        `You are leading an agent team.\n\n${defaultOrchestratorPrompt}\n\nSIM memory:`,
       ),
     ).toBe(true);
     expect(hasAgentTeamLeadPreamble(leadPrompt)).toBe(true);
@@ -341,18 +338,19 @@ describe("buildAgentTeamLeadPrompt", () => {
     expect(new TextEncoder().encode(leadPrompt).length).toBeLessThan(4200);
     expect(leadPrompt).not.toContain("\u2014");
     expect(leadPrompt).not.toContain("Rules:\n1.");
-    const previous = PREVIOUS_TEAM_ROLE_PROMPTS.orchestrator.replace(
-      / Follow the SIM memory and branch-isolation rules\.$/u,
-      "",
-    );
-    const previousLaunch = leadPrompt.replace(preSimDefaultOrchestratorPrompt, previous);
-    expect(initialAgentTeamRequest(`${previousLaunch}\nFix the parser.`)).toBe("Fix the parser.");
-    expect(leadPrompt).toContain(
+    for (const prior of [
+      ...OPTIONAL_REVIEW_ORCHESTRATOR_PROMPTS,
+      PREVIOUS_TEAM_ROLE_PROMPTS.orchestrator,
+    ]) {
+      const previous = prior.replace(/ Follow the SIM memory and branch-isolation rules\.$/u, "");
+      const previousLaunch = leadPrompt.replace(defaultOrchestratorPrompt!, previous);
+      expect(initialAgentTeamRequest(`${previousLaunch}\nFix the parser.`)).toBe("Fix the parser.");
+    }
+    expect(leadPrompt).not.toContain(
       'Delegate read-only surveys to the assigned Planner with role "planner".',
     );
     const roster = leadPrompt.split("\n\nTeammates:\n")[1]?.split("\n\n")[0]?.split("\n");
     expect(roster).toEqual([
-      '- Planner (Claude): providerInstanceId "claude", model "claude-opus-4-6", options [{"id":"effort","value":"medium"}]. role "planner". Use for: read-only inspection, interaction design, performance and planning. teammateId "planner".',
       '- Coder (Codex): providerInstanceId "codex", model "gpt-5.4", options [{"id":"reasoningEffort","value":"high"}]. role "implementation". Use for: scoped edits, debugging, integration and targeted tests.',
       '- Reviewer (Codex): providerInstanceId "codex", model "gpt-5.4", options [{"id":"reasoningEffort","value":"low"}]. role "review". Use for: independent read-only verification and security review.',
       '- Designer (Antigravity): providerInstanceId "antigravity", model "gemini-3.1-pro". role "design". Use for: UI/UX specs, visual checks.',
@@ -598,9 +596,8 @@ describe("buildAgentTeamLeadPrompt", () => {
       isFollowUp: false,
       providerFor,
     })!.leadPrompt;
-    expect(distinctPlannerOnly).toContain(
-      'Use for: read-only inspection, interaction design, performance and planning. teammateId "planner".',
-    );
+    expect(distinctPlannerOnly).not.toContain('teammateId "planner"');
+    expect(distinctPlannerOnly).not.toContain("Teammates:\n");
   });
 
   it("names every assigned teammate in a lane even when selections differ", () => {
@@ -1040,20 +1037,17 @@ User request:`;
       }),
     })!.leadPrompt;
 
-    expect(leadPrompt).toMatch(/paths,\s*interfaces,\s*constraints/i);
-    expect(leadPrompt).toMatch(/no transcripts/i);
-    expect(leadPrompt).toMatch(/<=3 disjoint items/i);
-    expect(leadPrompt).toMatch(
-      /80% budget \(200,000\/250,000\) or 50 tool calls, whichever comes first/i,
-    );
-    expect(leadPrompt).not.toMatch(/\b(?:10|14)\b.*(?:Planner|Coder|Reviewer|tool)/i);
-    expect(leadPrompt).toMatch(/never switch providers/i);
-    expect(leadPrompt).toMatch(/Trivial 1-file fix/i);
-    expect(leadPrompt).toMatch(/redact sensitive data/i);
+    expect(leadPrompt).toContain("title, goal, root, paths, interfaces, constraints, checks");
+    expect(leadPrompt).toContain("No history.");
+    expect(leadPrompt).toContain("<=3 disjoint items, then Coder and Reviewer");
+    expect(leadPrompt).toContain("80% of budget (200,000/250,000 default) or 50 tool calls");
+    expect(leadPrompt).toContain("Never switch providers.");
+    expect(leadPrompt).toContain("Edit directly or use Coder only; require proof.");
+    expect(leadPrompt).toContain("Redact sensitive diagnostics.");
 
     const roster = leadPrompt.split("\n\nTeammates:\n")[1]?.split("\n\n")[0]?.split("\n") ?? [];
-    expect(roster.some((line) => /planner/i.test(line) && line.includes("gpt-6.3-astra"))).toBe(
-      true,
+    expect(roster.some((line) => /planner/i.test(line) || line.includes("gpt-6.3-astra"))).toBe(
+      false,
     );
     expect(roster.some((line) => /coder/i.test(line) && line.includes("gemini-4-neon"))).toBe(true);
     expect(
@@ -1084,11 +1078,11 @@ User request:`;
       providerFor,
     })!.leadPrompt;
 
-    expect(leadPrompt).toMatch(/proven FAIL blockers/i);
-    expect(leadPrompt).toMatch(/unmet original criteria or patch regressions/i);
-    expect(leadPrompt).toMatch(/re-review blockers\/fallout only/i);
-    expect(leadPrompt).toMatch(/pre-existing defects outside scope and suggestions as ADVISORY/i);
-    expect(leadPrompt).toMatch(/without user opt-in/i);
+    expect(leadPrompt).toContain("Send only proven blockers to Coder");
+    expect(leadPrompt).toContain("Re-review blockers and fallout only.");
+    expect(leadPrompt).toContain("pre-existing defects and suggestions as ADVISORY");
+    expect(leadPrompt).toContain("do not edit without opt-in");
+    expect(leadPrompt).toContain("after PASS or the trivial path's ec_verify proof.");
 
     const followUp = buildAgentTeamLeadPrompt({
       selections: [

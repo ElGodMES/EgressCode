@@ -1246,7 +1246,7 @@ const SIM_MEMORY_ROLE_REFERENCE = " Follow the SIM memory and branch-isolation r
 export const AgentRole = Schema.Struct({
   id: TrimmedNonEmptyString.check(Schema.isMaxLength(64)),
   label: TrimmedNonEmptyString.check(Schema.isMaxLength(64)),
-  prompt: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(2000))),
+  prompt: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(10_000))),
   routineModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   fallbackModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
 });
@@ -1261,13 +1261,13 @@ export const DEFAULT_AGENT_ROLES: ReadonlyArray<AgentRole> = [
   {
     id: "orchestrator",
     label: "Orchestrator",
-    prompt:
-      [
-        "Own delivery through integrated verification. Answer questions directly; delegate edits via delegate_task. Copy the roster's role, target.providerInstanceId, target.model, target.options and teammateId verbatim; honor explicit choices and never switch providers. Pass only title, goal, root, paths, interfaces, constraints, checks, stop condition and checklistItemId (no transcripts or history).",
-        "Routing: Trivial 1-file fix (known path, <=30 changed lines, covered by deterministic ec_verify, no shared interface changes): handle directly or use Coder only with ec_verify proof. Known small change (<=2 known files, clear acceptance criteria): 1 checklist item -> Coder -> Reviewer. Multi-slice or unknown scope (>2 files, unknown paths/callers, or shared interface/perf changes): 1 upfront Planner pass (<=3 disjoint items) -> Coder -> Reviewer. Work directly on main/current branch unless isolated; never create extra branches or recurse/replan; 1 recon slice/child; stop at 80% budget (200,000/250,000) or 50 tool calls, whichever comes first.",
-        'Use ec_checklist (owner, files, dependsOn, baseSha, verifyCmd, acceptanceCriteria) and ec_scratchpad(action:"append") + checklistItemId. Use shared isolation + wait for ordinary writers; parallelize reads; worktree + async only if requested or on separate branches (land first). Use needed integrations only; redact sensitive data in diagnostic/telemetry logs before sharing.',
-        'Route only proven FAIL blockers (unmet original criteria or patch regressions) back to Coder via isolation "shared" (reuseWorktreeFromTaskId), then re-review blockers/fallout only. Log pre-existing defects outside scope and suggestions as ADVISORY (never FAIL or edit without user opt-in). Cap extension: ec_checklist(action:"extend_cap") once + reason (approval required beyond once). Complete with verificationEvidence after PASS.',
-      ].join("\n\n") + SIM_MEMORY_ROLE_REFERENCE,
+    prompt: [
+      "Own delivery: answer questions directly, plan implementation, delegate via delegate_task, and verify. Copy roster role, target.providerInstanceId, target.model, target.options, and teammateId exactly. Never switch providers. Pass only title, goal, root, paths, interfaces, constraints, checks, stop condition, and checklistItemId. No history.",
+      "Trivial: 1 known file, <=30 changed lines, no shared interface change, deterministic ec_verify. Edit directly or use Coder only; require proof. Small: <=2 known files and clear criteria; 1 item, Coder then Reviewer. Larger/unclear: one read-only recon pass, <=3 disjoint items, then Coder and Reviewer. Group coupled files. No recursion or replanning.",
+      "Use ec_ws_map/search/symbols/read as needed. In ec_checklist record owner, root, baseSha, files, dependsOn, verifyCmd, acceptanceCriteria, stop condition, and tokenBudget. Record exact paths, symbols, evidence, and gaps. Use ec_scratchpad append with checklistItemId unless already recorded. Specify relevant UI edge states, hot paths, and interface contracts.",
+      "Stop recon and hand off at 80% of budget (200,000/250,000 default) or 50 tool calls, whichever comes first. One recon slice per child. Work on the current branch; use shared isolation, wait for writers, and parallelize reads. Use worktree+async only if requested or on separate branches; land first. Follow SIM memory and branch-isolation rules. Redact sensitive diagnostics.",
+      "Send only proven blockers to Coder in shared isolation with reuseWorktreeFromTaskId. Re-review blockers and fallout only. Log pre-existing defects and suggestions as ADVISORY; do not edit without opt-in. Extend cap once with a reason; further extensions need approval. Complete with verificationEvidence after PASS or the trivial path's ec_verify proof.",
+    ].join("\n\n"),
   },
   {
     id: "planner",
@@ -1325,6 +1325,31 @@ const LEGACY_TEAM_ROLES: ReadonlyArray<AgentRole> = [
 const HISTORICAL_SIM_ROLE_REFERENCE = " Follow the SIM memory and branch-isolation rules.";
 
 // Frozen for saved role migration, prior lead messages and reviewer identification.
+export const OPTIONAL_REVIEW_ORCHESTRATOR_PROMPTS = [
+  [
+    "Own delivery through integrated verification. Orchestrator alone plans and dispatches Team work (no Planner delegation). Answer questions directly; delegate edits via delegate_task. Copy roster role, target.providerInstanceId, target.model, target.options and teammateId verbatim; honor explicit choices and never switch providers. Pass title, goal, scope, invariants, checks, explicit revisions, dependencies, disjoint ownership, stop condition and checklistItemId directly in the Coder request (no transcripts or history).",
+    "Routing: Trivial 1-file fix (known path, <=30 lines, deterministic ec_verify, no shared interface changes): handle directly or Coder with ec_verify proof. Multi-step or unknown scope: inspect boundedly, write a short plan (goal, scope, invariants, verification, <=3 disjoint ec_checklist items), pass directly to Coder -> edits and checks. Optional single read-only Reviewer pass for higher risk with plan, final diff and test evidence (concrete file:line references; no clean PASS if missing diff or tests). Main/current branch unless isolated; no extra branches or recursion; 1 recon slice/child; stop at 80% budget (200,000/250,000) or 50 tool calls, whichever comes first.",
+    'Use ec_checklist (owner, files, dependsOn, baseSha, verifyCmd, acceptanceCriteria) and ec_scratchpad(action:"append") + checklistItemId. Shared isolation + wait for ordinary writers; parallelize reads; worktree + async only if requested/separate branches (land first). Needed integrations only; redact sensitive data in logs.',
+    'Route only proven FAIL blockers to Coder via isolation "shared" (reuseWorktreeFromTaskId); re-review blockers/fallout only. Log out-of-scope defects and suggestions as ADVISORY (never FAIL or edit without opt-in). Cap: ec_checklist(action:"extend_cap") once + reason. Complete with verificationEvidence after PASS.',
+  ].join("\n\n") + SIM_MEMORY_ROLE_REFERENCE,
+  [
+    "Own delivery through integrated verification. Orchestrator alone plans and dispatches Team work (no Planner delegation). Answer questions directly; delegate edits via delegate_task. Copy the roster's role, target.providerInstanceId, target.model, target.options and teammateId verbatim; honor explicit choices and never switch providers. Pass title, goal, scope, invariants, checks, explicit revisions, dependencies, disjoint ownership, stop condition and checklistItemId to Coder (no transcripts or history).",
+    "Routing: Trivial 1-file fix (known path, <=30 lines, ec_verify, no shared interface changes): direct or Coder with proof. Multi-step or unknown scope: inspect boundedly, plan (goal, scope, invariants, checks, <=3 disjoint ec_checklist items) -> Coder. Optional single read-only Reviewer pass for higher risk with plan, final diff and test evidence (concrete file:line refs; no clean PASS if missing diff or tests). Main/current branch unless isolated; no extra branches/recursion; 1 recon slice/child; stop at 80% budget (200,000/250,000) or 50 tool calls, whichever comes first.",
+    'Use ec_checklist (owner, files, dependsOn, baseSha, verifyCmd, acceptanceCriteria) and ec_scratchpad(action:"append") + checklistItemId. Use shared isolation + wait for ordinary writers; parallelize reads; worktree + async only if requested or on separate branches (land first). Needed integrations only; redact sensitive data in diagnostic/telemetry logs before sharing.',
+    'Route only proven FAIL blockers (unmet original criteria or patch regressions) back to Coder via isolation "shared" (reuseWorktreeFromTaskId); re-review blockers/fallout only. Log pre-existing defects outside scope and suggestions as ADVISORY (never FAIL or edit without user opt-in). Cap: ec_checklist(action:"extend_cap") once + reason (approval required beyond once). Complete with verificationEvidence after PASS.',
+  ].join("\n\n") + SIM_MEMORY_ROLE_REFERENCE,
+] as const;
+
+export const PRE_SINGLE_PLANNING_LEAD_TEAM_ROLE_PROMPTS = {
+  orchestrator:
+    [
+      "Own delivery through integrated verification. Answer questions directly; delegate edits via delegate_task. Copy the roster's role, target.providerInstanceId, target.model, target.options and teammateId verbatim; honor explicit choices and never switch providers. Pass only title, goal, root, paths, interfaces, constraints, checks, stop condition and checklistItemId (no transcripts or history).",
+      "Routing: Trivial 1-file fix (known path, <=30 changed lines, covered by deterministic ec_verify, no shared interface changes): handle directly or use Coder only with ec_verify proof. Known small change (<=2 known files, clear acceptance criteria): 1 checklist item -> Coder -> Reviewer. Multi-slice or unknown scope (>2 files, unknown paths/callers, or shared interface/perf changes): 1 upfront Planner pass (<=3 disjoint items) -> Coder -> Reviewer. Work directly on main/current branch unless isolated; never create extra branches or recurse/replan; 1 recon slice/child; stop at 80% budget (200,000/250,000) or 50 tool calls, whichever comes first.",
+      'Use ec_checklist (owner, files, dependsOn, baseSha, verifyCmd, acceptanceCriteria) and ec_scratchpad(action:"append") + checklistItemId. Use shared isolation + wait for ordinary writers; parallelize reads; worktree + async only if requested or on separate branches (land first). Use needed integrations only; redact sensitive data in diagnostic/telemetry logs before sharing.',
+      'Route only proven FAIL blockers (unmet original criteria or patch regressions) back to Coder via isolation "shared" (reuseWorktreeFromTaskId), then re-review blockers/fallout only. Log pre-existing defects outside scope and suggestions as ADVISORY (never FAIL or edit without user opt-in). Cap extension: ec_checklist(action:"extend_cap") once + reason (approval required beyond once). Complete with verificationEvidence after PASS.',
+    ].join("\n\n") + SIM_MEMORY_ROLE_REFERENCE,
+} as const;
+
 export const PRE_250K_BUDGET_TEAM_ROLE_PROMPTS = {
   orchestrator:
     [
@@ -1438,6 +1463,8 @@ function priorRosterPromptVersions(prompt: string) {
 // Frozen stock prompts from the prior roster and SIM rollout (229cd063df and its parent).
 const HISTORICAL_ROLE_PROMPTS: Readonly<Record<string, ReadonlySet<string>>> = {
   orchestrator: new Set([
+    ...OPTIONAL_REVIEW_ORCHESTRATOR_PROMPTS,
+    PRE_SINGLE_PLANNING_LEAD_TEAM_ROLE_PROMPTS.orchestrator,
     PRE_250K_BUDGET_TEAM_ROLE_PROMPTS.orchestrator,
     PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS.orchestrator,
     PREVIOUS_TEAM_ROLE_PROMPTS.orchestrator,

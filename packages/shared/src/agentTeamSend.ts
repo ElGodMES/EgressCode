@@ -4,8 +4,10 @@ import {
   DEFAULT_AGENT_ROLES,
   legacyTeam2Assignments,
   normalizeAgentRoles,
+  OPTIONAL_REVIEW_ORCHESTRATOR_PROMPTS,
   PRE_250K_BUDGET_TEAM_ROLE_PROMPTS,
   PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS,
+  PRE_SINGLE_PLANNING_LEAD_TEAM_ROLE_PROMPTS,
   PREVIOUS_TEAM_ROLE_PROMPTS,
   PRIOR_TEAM_ROLE_PROMPTS,
   type AgentRole,
@@ -118,13 +120,14 @@ const LEGACY_TEAM_LEAD_INSTRUCTIONS = `${LEGACY_TEAM_LEAD_HEADER}
     - Dispatch zero-chat/zero-scratchpad Reviewer (role: "review", omit recordToScratchpad; pass checklistItemId + \`handoffTaskIds: [coderTaskId]\`; ec_diff+ec_verify). Orchestrator marks ec_checklist completed with verificationEvidence only after Reviewer PASS. Finish when ALL checklist items are completed and verified by Reviewer.`;
 
 const TEAM_LEAD_PROSE_INSTRUCTIONS = `${TEAM_LEAD_HEADER}\n\n${
-  DEFAULT_AGENT_ROLES.find(({ id }) => id === "orchestrator")?.prompt?.replace(
-    / Follow the SIM memory and branch-isolation rules\.$/u,
-    "",
-  ) ?? ""
+  DEFAULT_AGENT_ROLES.find(({ id }) => id === "orchestrator")?.prompt ?? ""
 }`;
 const TEAM_LEAD_INSTRUCTIONS = `${TEAM_LEAD_PROSE_INSTRUCTIONS}\n\n${TEAM_LEAD_SIM_INSTRUCTIONS}`;
 
+const PRE_SINGLE_PLANNING_LEAD_TEAM_LEAD_PROSE = `${TEAM_LEAD_HEADER}\n\n${PRE_SINGLE_PLANNING_LEAD_TEAM_ROLE_PROMPTS.orchestrator.replace(
+  / Follow the SIM memory and branch-isolation rules\.$/u,
+  "",
+)}`;
 const PRE_250K_BUDGET_TEAM_LEAD_PROSE = `${TEAM_LEAD_HEADER}\n\n${PRE_250K_BUDGET_TEAM_ROLE_PROMPTS.orchestrator.replace(
   / Follow the SIM memory and branch-isolation rules\.$/u,
   "",
@@ -144,6 +147,15 @@ const PRIOR_GENERATION_TEAM_LEAD_PROSE = `${TEAM_LEAD_HEADER}\n\n${PRIOR_TEAM_RO
 const RECOGNIZED_TEAM_LEAD_INSTRUCTIONS = [
   TEAM_LEAD_INSTRUCTIONS,
   TEAM_LEAD_PROSE_INSTRUCTIONS,
+  ...OPTIONAL_REVIEW_ORCHESTRATOR_PROMPTS.flatMap((prompt) => {
+    const prose = `${TEAM_LEAD_HEADER}\n\n${prompt.replace(
+      / Follow the SIM memory and branch-isolation rules\.$/u,
+      "",
+    )}`;
+    return [`${prose}\n\n${TEAM_LEAD_SIM_INSTRUCTIONS}`, prose];
+  }),
+  `${PRE_SINGLE_PLANNING_LEAD_TEAM_LEAD_PROSE}\n\n${TEAM_LEAD_SIM_INSTRUCTIONS}`,
+  PRE_SINGLE_PLANNING_LEAD_TEAM_LEAD_PROSE,
   `${PRE_250K_BUDGET_TEAM_LEAD_PROSE}\n\n${TEAM_LEAD_SIM_INSTRUCTIONS}`,
   PRE_250K_BUDGET_TEAM_LEAD_PROSE,
   `${PRE_BOUNDED_REVIEW_TEAM_LEAD_PROSE}\n\n${TEAM_LEAD_SIM_INSTRUCTIONS}`,
@@ -518,6 +530,8 @@ export function formatAgentTeamLeadPrompt(input: {
     const assigned = input.roleAssignments.get(role.id);
     if (!assigned) continue;
     coveredModels.add(`${assigned.instanceId}\0${assigned.model}`);
+    // Never emit Planner as an active Team teammate or let its model leak as a generic substitute.
+    if (role.id === "planner") continue;
     rosterLines.push(rosterLine(assigned, role));
   }
   for (const selection of input.selections) {
@@ -532,13 +546,9 @@ export function formatAgentTeamLeadPrompt(input: {
   }
   const orchestratorPrompt = input.roles.find((role) => role.id === "orchestrator")?.prompt;
   const defaultPrompt = DEFAULT_AGENT_ROLES.find((role) => role.id === "orchestrator")?.prompt;
-  const hasPlannerTeammate = roster.some(
-    ({ id }) => id === "planner" && input.roleAssignments.has(id),
-  );
   return [
     orchestratorPrompt !== defaultPrompt ? orchestratorPrompt?.trim() : null,
     input.isFollowUp ? TEAM_LEAD_FOLLOWUP_INSTRUCTIONS : TEAM_LEAD_INSTRUCTIONS,
-    !input.isFollowUp && hasPlannerTeammate ? TEAM_PLANNER_INSTRUCTIONS : null,
     rosterLines.length > 0 ? `Teammates:\n${rosterLines.join("\n")}` : null,
     input.isFollowUp ? "User follow-up request:" : "User request:",
   ]
