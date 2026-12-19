@@ -7596,6 +7596,169 @@ effectIt.effect(
 );
 
 effectIt.effect(
+  "preserves compaction recovery streak across ProviderTurnStartService compaction turns before budget cap",
+  () =>
+    Effect.gen(function* () {
+      const stateDir = "/tmp/ws-recovery-guard-compaction-integration";
+      const harness = makeLocalCommandHarness({
+        text: "Continue after compaction.",
+        stateDir,
+      });
+      const initial = harness.projection();
+      const threadId = initial.thread.id;
+      const sessionKey = `provider-thread:${initial.providerThreads[0]!.id}`;
+      const store = yield* resolveWorkspaceRunState({ fallbackStateDir: stateDir });
+      const sig = computeWorkspaceFileSignature(14_000, 120, "export const boot = 1;\n");
+
+      const slice = (runId: RunId) => ({
+        runKey: `${threadId}::run:${runId}`,
+        threadId,
+        sessionKey,
+        canonicalRoot: "/repo",
+        relPath: "apps/server/src/boot.ts",
+        displayPath: "apps/server/src/boot.ts",
+        startLine: 1,
+        endLine: 40,
+        fileSignature: sig,
+      });
+
+      const runTurnAfterCompaction = (index: number) =>
+        Effect.gen(function* () {
+          const prev = harness.projection();
+          const runId = RunId.make(`run-recovery-${index}`);
+          const msgId = MessageId.make(`msg-recovery-${index}`);
+          const attemptId = RunAttemptId.make(`attempt-recovery-${index}`);
+          const compaction: OrchestrationV2TurnItem = {
+            id: TurnItemId.make(`turn-item-recovery-compaction-${index}`),
+            threadId,
+            runId: prev.runs.at(-1)!.id,
+            nodeId: initial.runs[0]!.rootNodeId!,
+            providerThreadId: initial.providerThreads[0]!.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: index * 10,
+            status: "completed",
+            title: "Compacted context",
+            startedAt: initial.updatedAt,
+            completedAt: initial.updatedAt,
+            updatedAt: initial.updatedAt,
+            type: "compaction",
+            driver: initial.providerThreads[0]!.driver,
+          };
+          harness.setProjection({
+            ...prev,
+            runs: [
+              ...prev.runs.map((candidate) => ({ ...candidate, status: "completed" as const })),
+              {
+                ...initial.runs[0]!,
+                id: runId,
+                ordinal: index + 1,
+                userMessageId: msgId,
+                activeAttemptId: attemptId,
+                status: "starting",
+                startedAt: null,
+                completedAt: null,
+              },
+            ],
+            attempts: [
+              ...prev.attempts,
+              {
+                ...initial.attempts[0]!,
+                id: attemptId,
+                runId,
+                status: "pending",
+                startedAt: null,
+                completedAt: null,
+              },
+            ],
+            messages: [
+              ...prev.messages,
+              {
+                ...initial.messages[0]!,
+                id: msgId,
+                runId,
+                text: `Resume after compaction ${index}.`,
+              },
+            ],
+            turnItems: [...prev.turnItems, compaction],
+          });
+          const svc = yield* ProviderTurnStart.ProviderTurnStartServiceV2;
+          yield* svc.start({ threadId, runId });
+          return runId;
+        }).pipe(Effect.provide(harness.layer));
+
+      // Pre-compaction: read once and repeat 5 times in run 0 (streak 5, warned).
+      const run0Id = initial.runs[0]!.id;
+      store.recordReadSlice(slice(run0Id));
+      for (let i = 1; i <= 5; i += 1) {
+        expect(store.checkReadSlice(slice(run0Id)).deduplicated).toBe(true);
+      }
+      expect(
+        store.getRunStallStatus(`${threadId}::run:${run0Id}`).consecutiveUnproductiveActions,
+      ).toBe(5);
+
+      // Compaction 1 runs through ProviderTurnStartServiceV2; raw dedup is cleared, streak persists and blocks repeat #6.
+      const run1Id = yield* runTurnAfterCompaction(1);
+      expect(store.checkReadSlice(slice(run1Id)).deduplicated).toBe(false);
+      expect(
+        store.getRunStallStatus(`${threadId}::run:${run1Id}`).consecutiveUnproductiveActions,
+      ).toBe(6);
+      expect(store.getRunStallStatus(`${threadId}::run:${run1Id}`).stalled).toBe(true);
+
+      // Also verify freshContext boundary reset wipes recovery state cleanly.
+      const prev = harness.projection();
+      const freshRunId = RunId.make("run-recovery-fresh");
+      const freshMsgId = MessageId.make("msg-recovery-fresh");
+      const freshAttemptId = RunAttemptId.make("attempt-recovery-fresh");
+      harness.setProjection({
+        ...prev,
+        runs: [
+          ...prev.runs.map((candidate) => ({ ...candidate, status: "completed" as const })),
+          {
+            ...initial.runs[0]!,
+            id: freshRunId,
+            ordinal: 99,
+            userMessageId: freshMsgId,
+            activeAttemptId: freshAttemptId,
+            freshContext: true,
+            status: "starting",
+            startedAt: null,
+            completedAt: null,
+          },
+        ],
+        attempts: [
+          ...prev.attempts,
+          {
+            ...initial.attempts[0]!,
+            id: freshAttemptId,
+            runId: freshRunId,
+            status: "pending",
+            startedAt: null,
+            completedAt: null,
+          },
+        ],
+        messages: [
+          ...prev.messages,
+          {
+            ...initial.messages[0]!,
+            id: freshMsgId,
+            runId: freshRunId,
+            text: "Fresh start.",
+          },
+        ],
+      });
+      yield* Effect.gen(function* () {
+        const svc = yield* ProviderTurnStart.ProviderTurnStartServiceV2;
+        yield* svc.start({ threadId, runId: freshRunId });
+      }).pipe(Effect.provide(harness.layer));
+      expect(
+        store.getRunStallStatus(`${threadId}::run:${freshRunId}`).consecutiveUnproductiveActions,
+      ).toBe(0);
+    }),
+);
+
+effectIt.effect(
   "formats a self-contained delegated completion banner for provider-facing text while preserving stored messages",
   () =>
     Effect.gen(function* () {

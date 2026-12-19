@@ -84,6 +84,7 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { liveThreadShell } from "../../McpToolAccess.testkit.ts";
 import * as McpToolExposure from "../../McpToolExposure.ts";
+import * as WorkspaceRunState from "../../WorkspaceRunState.ts";
 import { runWorkspaceDiff } from "./diff.ts";
 import { formatPathLabel, formatSymbolsResult } from "./format.ts";
 import * as WorkspaceHandlers from "./handlers.ts";
@@ -8847,7 +8848,7 @@ it.effect(
           const blocks = batchWithStub.split("\n\n");
           expect(blocks).toHaveLength(4);
           expect(blocks[0]).toBe(
-            "doc.ts: already read earlier in this run at L1-L50; pass force: true to re-read [stall_warning: 3 repeated reads/searches without progress]",
+            "doc.ts: already read earlier in this run at L1-L50; pass force: true to re-read",
           );
           expect(blocks[3]!.split("\n")[0]).toMatch(/^p3\.txt L1-200\/200 /);
           expect(blocks[3]).not.toContain("batch_line_cap");
@@ -8921,14 +8922,21 @@ it.effect(
         );
         yield* fs.writeFileString(
           path.join(workspaceRoot, "large.txt"),
-          Array.from({ length: 400 }, (_, i) => `budgetLine ${i + 1}`).join("\n") + "\n",
+          Array.from(
+            { length: 3000 },
+            (_, i) => `budgetLine_${String(i + 1).padStart(4, "0")}`,
+          ).join("\n") + "\n",
         );
 
         // 1. Call-count budget: soft warning at 18th call, hard block on 26th call.
         yield* Effect.gen(function* () {
           for (let i = 1; i <= 17; i += 1) {
             const out = expectText(
-              yield* call("ec_ws_search", { query: "budgetNeedle", literal: true }),
+              yield* call("ec_ws_search", {
+                query: `budgetLine_${String(i).padStart(4, "0")}`,
+                literal: true,
+                context_lines: 0,
+              }),
             );
             expect(out).not.toContain("[inspector_budget:");
           }
@@ -8938,7 +8946,7 @@ it.effect(
           for (let i = 19; i <= 25; i += 1) {
             const out = expectText(
               yield* call("ec_ws_search", {
-                query: "budgetNeedle",
+                query: `budgetLine_${String(i).padStart(4, "0")}`,
                 literal: true,
                 files_only: true,
               }),
@@ -8971,12 +8979,12 @@ it.effect(
 
         // 2. Line-count budget: soft warning at 2,000 lines, hard block past 3,000 lines.
         yield* Effect.gen(function* () {
-          // 9 calls * 200 lines = 1,800 lines -> no warning yet.
+          // 9 calls * 200 distinct lines = 1,800 lines -> no warning yet.
           for (let i = 1; i <= 9; i += 1) {
             const out = expectText(
               yield* call("ec_ws_read", {
                 path: "large.txt",
-                start_line: 1,
+                start_line: (i - 1) * 200 + 1,
                 max_lines: 200,
                 force: true,
               }),
@@ -8987,19 +8995,19 @@ it.effect(
           const at2000 = expectText(
             yield* call("ec_ws_read", {
               path: "large.txt",
-              start_line: 1,
+              start_line: 1801,
               max_lines: 200,
               force: true,
             }),
           );
           expect(at2000).toContain("[inspector_budget: 10/25 calls, 2000/3000 lines");
 
-          // 5 more calls * 200 = 3,000 lines total -> next call blocked.
+          // 5 more calls * 200 distinct lines = 3,000 lines total -> next call blocked.
           for (let i = 11; i <= 15; i += 1) {
             expectText(
               yield* call("ec_ws_read", {
                 path: "large.txt",
-                start_line: 1,
+                start_line: (i - 1) * 200 + 1,
                 max_lines: 200,
                 force: true,
               }),
@@ -9027,7 +9035,10 @@ it.effect(
         yield* Effect.gen(function* () {
           for (let i = 1; i <= 26; i += 1) {
             const out = expectText(
-              yield* call("ec_ws_search", { query: "budgetNeedle", literal: true }),
+              yield* call("ec_ws_search", {
+                query: `budgetLine_${String(i).padStart(4, "0")}`,
+                literal: true,
+              }),
             );
             expect(out).not.toContain("[inspector_budget:");
           }
@@ -9041,7 +9052,12 @@ it.effect(
         );
         yield* Effect.gen(function* () {
           for (let i = 1; i <= 17; i += 1) {
-            expectText(yield* call("ec_ws_search", { query: "budgetNeedle", literal: true }));
+            expectText(
+              yield* call("ec_ws_search", {
+                query: `budgetLine_${String(i).padStart(4, "0")}`,
+                literal: true,
+              }),
+            );
           }
           const cappedWithWarning = expectText(
             yield* call("ec_ws_read", {
@@ -9165,7 +9181,7 @@ it.effect(
           for (let i = 7; i <= 25; i += 1) {
             const out = expectText(
               yield* call("ec_ws_search", {
-                query: "definitely_absent_needle",
+                query: `definitely_absent_needle_${i}`,
                 literal: true,
               }),
             );
@@ -10374,4 +10390,753 @@ it.effect(
         expect(leaderEditAlt).toContain("OK src/allowed.ts");
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "enforces shared no-progress guard across ec_ws_read, forced batches, ec_ws_search, and compaction recovery while allowing resets and unrelated tools",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-repeat-guard-" });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "alpha.ts"),
+          Array.from({ length: 80 }, (_, i) => `export const alpha_${i + 1} = ${i + 1};`).join(
+            "\n",
+          ) + "\n",
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "beta.ts"),
+          Array.from({ length: 40 }, (_, i) => `export const beta_${i + 1} = ${i + 1};`).join(
+            "\n",
+          ) + "\n",
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "search.txt"),
+          Array.from({ length: 60 }, (_, i) => `needleItem ${i + 1}`).join("\n") + "\n",
+        );
+
+        const provided = Effect.gen(function* () {
+          const store = yield* WorkspaceRunState.WorkspaceRunState;
+
+          // 1. Forced single reads warn at 3 and deny repeated output at 6.
+          expectText(yield* call("ec_ws_read", { path: "alpha.ts", start_line: 1, end_line: 20 }));
+          for (let i = 1; i <= 2; i += 1) {
+            const out = expectText(
+              yield* call("ec_ws_read", {
+                path: "alpha.ts",
+                start_line: 1,
+                end_line: 20,
+                force: true,
+              }),
+            );
+            expect(out).not.toContain("[stall_warning:");
+          }
+          for (let i = 3; i <= 5; i += 1) {
+            const out = expectText(
+              yield* call("ec_ws_read", {
+                path: "alpha.ts",
+                start_line: 1,
+                end_line: 20,
+                force: true,
+              }),
+            );
+            expect(out).toContain(`[stall_warning: ${i} repeated reads/searches without progress]`);
+          }
+          const blockedForcedSingle = yield* call("ec_ws_read", {
+            path: "alpha.ts",
+            start_line: 1,
+            end_line: 20,
+            force: true,
+          });
+          expect(blockedForcedSingle).toMatchObject({ code: "capability_denied" });
+          expect(String((blockedForcedSingle as { message: string }).message)).toContain(
+            "stall_block",
+          );
+          expect(String((blockedForcedSingle as { message: string }).message)).not.toContain(
+            "alpha_1",
+          );
+
+          // Unrelated work (ec_ws_map) and new read ranges remain allowed and reset the streak.
+          expectText(yield* call("ec_ws_map", {}));
+          const newRange = expectText(
+            yield* call("ec_ws_read", { path: "alpha.ts", start_line: 21, end_line: 30 }),
+          );
+          expect(newRange).toContain("alpha_21");
+          expect(newRange).not.toContain("[stall_warning:");
+
+          // 2. Wholly duplicate batch counts once per invocation (including forced batch); mixed productive batch resets.
+          const dupBatch = {
+            reads: [
+              { path: "alpha.ts", start_line: 1, end_line: 10, force: true },
+              { path: "alpha.ts", start_line: 11, end_line: 20, force: true },
+              { path: "alpha.ts", start_line: 21, end_line: 30, force: true },
+            ],
+          };
+          expectText(yield* call("ec_ws_read", dupBatch)); // unproductive #1
+          expectText(yield* call("ec_ws_read", dupBatch)); // unproductive #2
+          const mixed = expectText(
+            yield* call("ec_ws_read", {
+              reads: [
+                { path: "alpha.ts", start_line: 1, end_line: 10 },
+                { path: "beta.ts", start_line: 1, end_line: 10 },
+              ],
+            }),
+          );
+          expect(mixed).toContain("beta_1");
+          expect(mixed).not.toContain("[stall_warning:");
+          for (let i = 1; i <= 2; i += 1) {
+            expect(expectText(yield* call("ec_ws_read", dupBatch))).not.toContain(
+              "[stall_warning:",
+            );
+          }
+          expect(expectText(yield* call("ec_ws_read", dupBatch))).toContain(
+            "[stall_warning: 3 repeated reads/searches without progress]",
+          );
+          expectText(yield* call("ec_ws_read", dupBatch)); // #4
+          expectText(yield* call("ec_ws_read", dupBatch)); // #5
+          const blockedBatch = yield* call("ec_ws_read", dupBatch); // #6
+          expect(blockedBatch).toMatchObject({ code: "capability_denied" });
+          expect(String((blockedBatch as { message: string }).message)).not.toContain("alpha_1");
+
+          // ec_ws_replace resets the stall guard.
+          expectText(
+            yield* call("ec_ws_replace", {
+              path: "beta.ts",
+              line: 1,
+              old: "beta_1 = 1",
+              new: "beta_1 = 100",
+            }),
+          );
+
+          // 3. ec_ws_search distinguishes mode/page, warns at 3, blocks at 6, and resets on changed results.
+          expectText(
+            yield* call("ec_ws_search", { query: "needleItem", literal: true, limit: 10 }),
+          );
+          // Distinct mode and page reset / count as fresh.
+          expectText(
+            yield* call("ec_ws_search", {
+              query: "needleItem",
+              literal: true,
+              files_only: true,
+              limit: 10,
+            }),
+          );
+          expectText(
+            yield* call("ec_ws_search", {
+              query: "needleItem",
+              literal: true,
+              offset: 10,
+              limit: 10,
+            }),
+          );
+          for (let i = 1; i <= 2; i += 1) {
+            expect(
+              expectText(
+                yield* call("ec_ws_search", {
+                  query: "needleItem",
+                  literal: true,
+                  offset: 10,
+                  limit: 10,
+                }),
+              ),
+            ).not.toContain("[stall_warning:");
+          }
+          expect(
+            expectText(
+              yield* call("ec_ws_search", {
+                query: "needleItem",
+                literal: true,
+                offset: 10,
+                limit: 10,
+              }),
+            ),
+          ).toContain("[stall_warning: 3 repeated reads/searches without progress]");
+          expectText(
+            yield* call("ec_ws_search", {
+              query: "needleItem",
+              literal: true,
+              offset: 10,
+              limit: 10,
+            }),
+          );
+          expectText(
+            yield* call("ec_ws_search", {
+              query: "needleItem",
+              literal: true,
+              offset: 10,
+              limit: 10,
+            }),
+          );
+          const blockedSearch = yield* call("ec_ws_search", {
+            query: "needleItem",
+            literal: true,
+            offset: 10,
+            limit: 10,
+          });
+          expect(blockedSearch).toMatchObject({ code: "capability_denied" });
+          expect(String((blockedSearch as { message: string }).message)).not.toContain(
+            "needleItem 11",
+          );
+
+          // Changed file result resets search stall block.
+          yield* fs.writeFileString(
+            path.join(workspaceRoot, "search.txt"),
+            Array.from({ length: 60 }, (_, i) =>
+              i === 10 ? "needleItem 11 updated" : `needleItem ${i + 1}`,
+            ).join("\n") + "\n",
+          );
+          const changedSearch = expectText(
+            yield* call("ec_ws_search", {
+              query: "needleItem",
+              literal: true,
+              offset: 10,
+              limit: 10,
+            }),
+          );
+          expect(changedSearch).toContain("needleItem 11 updated");
+          expect(changedSearch).not.toContain("[stall_warning:");
+
+          // 4. Across compaction markers: first legitimate recovery succeeds cleanly, repeated cycles warn at 3 and deny at 6.
+          expectText(yield* call("ec_ws_read", { path: "beta.ts", start_line: 20, end_line: 30 }));
+          store.consumeCompactionLedger(parentThreadId, "compaction:m1");
+          const firstRecovery = expectText(
+            yield* call("ec_ws_read", { path: "beta.ts", start_line: 20, end_line: 30 }),
+          );
+          expect(firstRecovery).toContain("beta_20");
+          expect(firstRecovery).not.toContain("[stall_warning:");
+
+          for (let marker = 2; marker <= 6; marker += 1) {
+            store.consumeCompactionLedger(parentThreadId, `compaction:m${marker}`);
+            const repeated = expectText(
+              yield* call("ec_ws_read", { path: "beta.ts", start_line: 20, end_line: 30 }),
+            );
+            expect(repeated).toContain("beta_20");
+            if (marker <= 3) {
+              expect(repeated).not.toContain("[stall_warning:");
+            } else {
+              expect(repeated).toContain(
+                `[stall_warning: ${marker - 1} repeated reads/searches without progress]`,
+              );
+            }
+          }
+          store.consumeCompactionLedger(parentThreadId, "compaction:m7");
+          const blockedRecovery = yield* call("ec_ws_read", {
+            path: "beta.ts",
+            start_line: 20,
+            end_line: 30,
+          });
+          expect(blockedRecovery).toMatchObject({ code: "capability_denied" });
+          expect(String((blockedRecovery as { message: string }).message)).not.toContain("beta_20");
+
+          // 5. Inspector caller hits stall_block at 6 repeats before the 25-call / 3,000-line budget cap.
+          yield* Effect.gen(function* () {
+            expectText(
+              yield* call("ec_ws_read", { path: "alpha.ts", start_line: 1, end_line: 10 }),
+            );
+            for (let i = 1; i <= 5; i += 1) {
+              expectText(
+                yield* call("ec_ws_read", {
+                  path: "alpha.ts",
+                  start_line: 1,
+                  end_line: 10,
+                  force: true,
+                }),
+              );
+            }
+            const inspectorBlocked = yield* call("ec_ws_read", {
+              path: "alpha.ts",
+              start_line: 1,
+              end_line: 10,
+              force: true,
+            });
+            expect(inspectorBlocked).toMatchObject({ code: "capability_denied" });
+            expect(String((inspectorBlocked as { message: string }).message)).toContain(
+              "stall_block",
+            );
+            expectText(yield* call("ec_ws_map", {}));
+          }).pipe(
+            Effect.provide(
+              makeLayer({
+                callerId: ThreadId.make("thread:ws-stall-inspector"),
+                delegatedRole: "inspector",
+                workspaceRoot,
+              }),
+            ),
+          );
+        }).pipe(
+          Effect.provide(
+            Layer.merge(
+              WorkspaceRunState.WorkspaceRunState.layerTest(),
+              makeLayer({ callerId: parentThreadId, workspaceRoot }),
+            ),
+          ),
+        );
+        yield* provided;
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "classifies capped single and batch reads by delivered range so repeats warn at 3 and block at 6 without marking unseen lines read",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-capped-repeat-" });
+        const longLines = Array.from(
+          { length: 100 },
+          (_, i) => `L${String(i + 1).padStart(3, "0")}_${"x".repeat(502)}`,
+        );
+        const content = `${longLines.join("\n")}\n`;
+        const filePath = path.join(workspaceRoot, "wide.txt");
+        yield* fs.writeFileString(filePath, content);
+        const info = yield* fs.stat(filePath);
+        const fileSignature = WorkspaceRunState.computeWorkspaceFileSignature(
+          info.mtime._tag === "Some" ? info.mtime.value.getTime() : 0,
+          Number(info.size),
+          content,
+        );
+
+        const provided = Effect.gen(function* () {
+          const store = yield* WorkspaceRunState.WorkspaceRunState;
+          const runCases = [
+            {
+              label: "single normal",
+              args: { path: "wide.txt", start_line: 1, end_line: 100 },
+            },
+            {
+              label: "single forced",
+              args: { path: "wide.txt", start_line: 1, end_line: 100, force: true },
+            },
+            {
+              label: "batch normal",
+              args: { reads: [{ path: "wide.txt", start_line: 1, end_line: 100 }] },
+            },
+            {
+              label: "batch forced",
+              args: { reads: [{ path: "wide.txt", start_line: 1, end_line: 100, force: true }] },
+            },
+          ] as const;
+
+          for (const testCase of runCases) {
+            const first = expectText(yield* call("ec_ws_read", testCase.args));
+            expect(first, testCase.label).toContain("31| L031_");
+            expect(first, testCase.label).not.toContain("32| L032_");
+            expect(first, testCase.label).not.toContain("[stall_warning:");
+
+            for (let repeat = 1; repeat <= 2; repeat += 1) {
+              const out = expectText(yield* call("ec_ws_read", testCase.args));
+              expect(out, `${testCase.label} repeat ${repeat}`).toContain("31| L031_");
+              expect(out, `${testCase.label} repeat ${repeat}`).not.toContain("32| L032_");
+              expect(out, `${testCase.label} repeat ${repeat}`).not.toContain("[stall_warning:");
+            }
+            for (let repeat = 3; repeat <= 5; repeat += 1) {
+              const out = expectText(yield* call("ec_ws_read", testCase.args));
+              expect(out, `${testCase.label} repeat ${repeat}`).toContain(
+                `[stall_warning: ${repeat} repeated reads/searches without progress]`,
+              );
+              expect(out, `${testCase.label} repeat ${repeat}`).not.toContain("32| L032_");
+            }
+            const blocked = yield* call("ec_ws_read", testCase.args);
+            expect(blocked, `${testCase.label} repeat 6`).toMatchObject({
+              code: "capability_denied",
+            });
+            const blockedMessage = String((blocked as { message: string }).message);
+            expect(blockedMessage, `${testCase.label} repeat 6`).toContain("stall_block");
+            expect(blockedMessage, `${testCase.label} repeat 6`).not.toContain("L001_");
+
+            // Unseen lines remain fresh and advancing past line 31 clears the streak.
+            expect(
+              store.classifyReadSlice({
+                runKey: `${parentThreadId}::session:default`,
+                threadId: parentThreadId,
+                canonicalRoot: workspaceRoot,
+                relPath: "wide.txt",
+                displayPath: "wide.txt",
+                startLine: 32,
+                endLine: 100,
+                fileSignature,
+              }),
+            ).toBe("fresh");
+            const nextSlice = expectText(
+              yield* call("ec_ws_read", { path: "wide.txt", start_line: 32, end_line: 100 }),
+            );
+            expect(nextSlice, `${testCase.label} advance`).toContain("32| L032_");
+            expect(nextSlice, `${testCase.label} advance`).not.toContain("[stall_warning:");
+            store.clearThreadLedger(parentThreadId);
+          }
+        }).pipe(
+          Effect.provide(
+            Layer.merge(
+              WorkspaceRunState.WorkspaceRunState.layerTest(),
+              makeLayer({ callerId: parentThreadId, workspaceRoot }),
+            ),
+          ),
+        );
+        yield* provided;
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "tracks repeated line_truncated reads separately from full-line dedup across single, batch, force, fresh evidence, isolation, and compaction",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "ec-ws-line-truncated-repeat-",
+        });
+        const emojiContent = `export const EMOJI = "${"😀".repeat(4_000)}";\nexport const AFTER = 2;\n`;
+        const emojiPath = path.join(workspaceRoot, "emoji-line.ts");
+        yield* fs.writeFileString(emojiPath, emojiContent);
+        const emojiInfo = yield* fs.stat(emojiPath);
+        const emojiSignature = WorkspaceRunState.computeWorkspaceFileSignature(
+          emojiInfo.mtime._tag === "Some" ? emojiInfo.mtime.value.getTime() : 0,
+          Number(emojiInfo.size),
+          emojiContent,
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "fresh.ts"),
+          "export const FRESH = 1;\n",
+        );
+
+        const altEmojiContent = `export const EMOJI = "${"🔥".repeat(4_000)}";\nexport const AFTER = 2;\n`;
+
+        const makeTestLayer = (
+          callerId: ThreadId,
+          store: WorkspaceRunState.WorkspaceRunStateShape,
+        ) =>
+          Layer.merge(
+            Layer.succeed(WorkspaceRunState.WorkspaceRunState, store),
+            makeLayer({
+              callerId,
+              providerInstanceId: ProviderInstanceId.make("antigravity"),
+              workspaceRoot,
+              shells: {
+                [parentThreadId]: { ...liveThreadShell(parentThreadId), projectId },
+                [callerId]: { ...liveThreadShell(callerId), projectId },
+              },
+            }),
+          );
+
+        const provided = Effect.gen(function* () {
+          const store = yield* WorkspaceRunState.WorkspaceRunState;
+          const runCases = [
+            {
+              label: "single normal",
+              args: { path: "emoji-line.ts" },
+            },
+            {
+              label: "single forced",
+              args: { path: "emoji-line.ts", force: true },
+            },
+            {
+              label: "batch normal",
+              args: { reads: [{ path: "emoji-line.ts" }] },
+            },
+            {
+              label: "batch forced",
+              args: { reads: [{ path: "emoji-line.ts", force: true }] },
+            },
+          ] as const;
+
+          for (const testCase of runCases) {
+            const first = expectText(yield* call("ec_ws_read", testCase.args));
+            expect(first, testCase.label).toContain("line_truncated");
+            expect(first, testCase.label).not.toContain("[stall_warning:");
+            expect(Buffer.byteLength(first, "utf8"), testCase.label).toBeLessThanOrEqual(
+              ACP_INLINE_CAP_BYTES,
+            );
+            // Full line 1 must remain unseen in full-line dedup.
+            expect(
+              store.classifyReadSlice({
+                runKey: `${parentThreadId}::session:default`,
+                threadId: parentThreadId,
+                canonicalRoot: workspaceRoot,
+                relPath: "emoji-line.ts",
+                displayPath: "emoji-line.ts",
+                startLine: 1,
+                endLine: 1,
+                fileSignature: emojiSignature,
+              }),
+              testCase.label,
+            ).toBe("fresh");
+
+            for (let repeat = 1; repeat <= 2; repeat += 1) {
+              const out = expectText(yield* call("ec_ws_read", testCase.args));
+              expect(out, `${testCase.label} repeat ${repeat}`).toContain("line_truncated");
+              expect(out, `${testCase.label} repeat ${repeat}`).not.toContain("[stall_warning:");
+              expect(
+                Buffer.byteLength(out, "utf8"),
+                `${testCase.label} repeat ${repeat}`,
+              ).toBeLessThanOrEqual(ACP_INLINE_CAP_BYTES);
+            }
+            for (let repeat = 3; repeat <= 5; repeat += 1) {
+              const out = expectText(yield* call("ec_ws_read", testCase.args));
+              expect(out, `${testCase.label} repeat ${repeat}`).toContain("line_truncated");
+              expect(out, `${testCase.label} repeat ${repeat}`).toContain(
+                `[stall_warning: ${repeat} repeated reads/searches without progress]`,
+              );
+              expect(
+                Buffer.byteLength(out, "utf8"),
+                `${testCase.label} repeat ${repeat}`,
+              ).toBeLessThanOrEqual(ACP_INLINE_CAP_BYTES);
+            }
+            const blocked = yield* call("ec_ws_read", testCase.args);
+            expect(blocked, `${testCase.label} repeat 6`).toMatchObject({
+              code: "capability_denied",
+            });
+            const blockedMessage = String((blocked as { message: string }).message);
+            expect(blockedMessage, `${testCase.label} repeat 6`).toContain("stall_block");
+            expect(blockedMessage, `${testCase.label} repeat 6`).not.toContain(
+              "export const EMOJI",
+            );
+
+            // Reading line 2 is fresh evidence and clears the streak.
+            const line2 = expectText(
+              yield* call("ec_ws_read", {
+                path: "emoji-line.ts",
+                start_line: 2,
+                end_line: 2,
+              }),
+            );
+            expect(line2, `${testCase.label} line 2`).toContain("AFTER = 2");
+            expect(line2, `${testCase.label} line 2`).not.toContain("[stall_warning:");
+
+            // Full line 1 is still not marked seen in full-line dedup.
+            expect(
+              store.classifyReadSlice({
+                runKey: `${parentThreadId}::session:default`,
+                threadId: parentThreadId,
+                canonicalRoot: workspaceRoot,
+                relPath: "emoji-line.ts",
+                displayPath: "emoji-line.ts",
+                startLine: 1,
+                endLine: 1,
+                fileSignature: emojiSignature,
+              }),
+              `${testCase.label} full line still fresh`,
+            ).toBe("fresh");
+
+            store.clearThreadLedger(parentThreadId);
+          }
+
+          // Batch mixing a raw_duplicate normal file with a fresh clipped line is not penalized,
+          // and once both are repeated it warns at 3 and blocks at 6.
+          expectText(yield* call("ec_ws_read", { path: "fresh.ts" }));
+          const mixedFresh = expectText(
+            yield* call("ec_ws_read", {
+              reads: [{ path: "fresh.ts" }, { path: "emoji-line.ts" }],
+            }),
+          );
+          expect(mixedFresh).toContain("line_truncated");
+          expect(mixedFresh).not.toContain("[stall_warning:");
+          for (let repeat = 1; repeat <= 2; repeat += 1) {
+            const out = expectText(
+              yield* call("ec_ws_read", {
+                reads: [{ path: "fresh.ts" }, { path: "emoji-line.ts" }],
+              }),
+            );
+            expect(out).not.toContain("[stall_warning:");
+          }
+          for (let repeat = 3; repeat <= 5; repeat += 1) {
+            const out = expectText(
+              yield* call("ec_ws_read", {
+                reads: [{ path: "fresh.ts" }, { path: "emoji-line.ts" }],
+              }),
+            );
+            expect(out).toContain(
+              `[stall_warning: ${repeat} repeated reads/searches without progress]`,
+            );
+          }
+          const mixedBlocked = yield* call("ec_ws_read", {
+            reads: [{ path: "fresh.ts" }, { path: "emoji-line.ts" }],
+          });
+          expect(mixedBlocked).toMatchObject({ code: "capability_denied" });
+          expect(String((mixedBlocked as { message: string }).message)).not.toContain(
+            "export const EMOJI",
+          );
+
+          // Changed clipped evidence (updated file content) resets the streak.
+          yield* fs.writeFileString(emojiPath, altEmojiContent);
+          const changedClipped = expectText(yield* call("ec_ws_read", { path: "emoji-line.ts" }));
+          expect(changedClipped).toContain("line_truncated");
+          expect(changedClipped).not.toContain("[stall_warning:");
+          yield* fs.writeFileString(emojiPath, emojiContent);
+          store.clearThreadLedger(parentThreadId);
+
+          // Another thread stays isolated and is not warned or blocked.
+          expectText(yield* call("ec_ws_read", { path: "emoji-line.ts" }));
+          for (let repeat = 1; repeat <= 6; repeat += 1) {
+            yield* call("ec_ws_read", { path: "emoji-line.ts" });
+          }
+          const otherThreadId = ThreadId.make("thread:ws-clipped-isolated");
+          const isolated = expectText(
+            yield* call("ec_ws_read", { path: "emoji-line.ts" }).pipe(
+              Effect.provide(makeTestLayer(otherThreadId, store)),
+            ),
+          );
+          expect(isolated).toContain("line_truncated");
+          expect(isolated).not.toContain("[stall_warning:");
+          store.clearThreadLedger(parentThreadId);
+
+          // Across compaction: first recovery read is clean; repeated compaction cycles warn at 3 and deny at 6.
+          const firstCompactionRead = expectText(
+            yield* call("ec_ws_read", { path: "emoji-line.ts" }),
+          );
+          expect(firstCompactionRead).toContain("line_truncated");
+          expect(firstCompactionRead).not.toContain("[stall_warning:");
+
+          store.consumeCompactionLedger(parentThreadId, "compaction:clipped-1");
+          const firstRecovery = expectText(yield* call("ec_ws_read", { path: "emoji-line.ts" }));
+          expect(firstRecovery).toContain("line_truncated");
+          expect(firstRecovery).not.toContain("[stall_warning:");
+
+          for (let marker = 2; marker <= 6; marker += 1) {
+            store.consumeCompactionLedger(parentThreadId, `compaction:clipped-${marker}`);
+            const repeated = expectText(yield* call("ec_ws_read", { path: "emoji-line.ts" }));
+            expect(repeated).toContain("line_truncated");
+            if (marker <= 3) {
+              expect(repeated).not.toContain("[stall_warning:");
+            } else {
+              expect(repeated).toContain(
+                `[stall_warning: ${marker - 1} repeated reads/searches without progress]`,
+              );
+            }
+          }
+          store.consumeCompactionLedger(parentThreadId, "compaction:clipped-7");
+          const blockedRecovery = yield* call("ec_ws_read", { path: "emoji-line.ts" });
+          expect(blockedRecovery).toMatchObject({ code: "capability_denied" });
+          expect(String((blockedRecovery as { message: string }).message)).not.toContain(
+            "export const EMOJI",
+          );
+        });
+
+        const sharedStore = yield* WorkspaceRunState.WorkspaceRunState;
+        yield* provided.pipe(Effect.provide(makeTestLayer(parentThreadId, sharedStore)));
+      }),
+    ).pipe(
+      Effect.provide(
+        Layer.merge(WorkspaceRunState.WorkspaceRunState.layerTest(), NodeServices.layer),
+      ),
+    ),
+);
+
+it.effect(
+  "treats shorter clipped prefixes in cold mixed batches as repeats and longer prefixes as fresh evidence",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "ec-ws-cold-mixed-clipped-",
+        });
+        yield* fs.writeFileString(path.join(workspaceRoot, "a.txt"), "x");
+        const emojiContent = "😀".repeat(4_000);
+        const emojiPath = path.join(workspaceRoot, "b.txt");
+        yield* fs.writeFileString(emojiPath, emojiContent);
+        const emojiInfo = yield* fs.stat(emojiPath);
+        const emojiSignature = WorkspaceRunState.computeWorkspaceFileSignature(
+          emojiInfo.mtime._tag === "Some" ? emojiInfo.mtime.value.getTime() : 0,
+          Number(emojiInfo.size),
+          emojiContent,
+        );
+        const countDeliveredEmoji = (rendered: string): number =>
+          [...rendered].filter((char) => char === "😀").length;
+
+        const sharedStore = yield* WorkspaceRunState.WorkspaceRunState;
+        const batchArgs = { reads: [{ path: "a.txt" }, { path: "b.txt" }] };
+        yield* Effect.gen(function* () {
+          const first = expectText(yield* call("ec_ws_read", batchArgs));
+          expect(first).toContain("line_truncated");
+          expect(first).not.toContain("[stall_warning:");
+          expect(Buffer.byteLength(first, "utf8")).toBeLessThanOrEqual(ACP_INLINE_CAP_BYTES);
+          const firstEmojiCount = countDeliveredEmoji(first);
+          expect(firstEmojiCount).toBe(2535);
+          expect(
+            sharedStore.classifyReadSlice({
+              runKey: `${parentThreadId}::session:default`,
+              threadId: parentThreadId,
+              canonicalRoot: workspaceRoot,
+              relPath: "b.txt",
+              displayPath: "b.txt",
+              startLine: 1,
+              endLine: 1,
+              fileSignature: emojiSignature,
+            }),
+          ).toBe("fresh");
+
+          for (let repeat = 1; repeat <= 2; repeat += 1) {
+            const out = expectText(yield* call("ec_ws_read", batchArgs));
+            expect(out, `repeat ${repeat}`).toContain("already read earlier in this run");
+            expect(out, `repeat ${repeat}`).toContain("line_truncated");
+            expect(out, `repeat ${repeat}`).not.toContain("[stall_warning:");
+            expect(Buffer.byteLength(out, "utf8"), `repeat ${repeat}`).toBeLessThanOrEqual(
+              ACP_INLINE_CAP_BYTES,
+            );
+            const repeatEmojiCount = countDeliveredEmoji(out);
+            expect(repeatEmojiCount, `repeat ${repeat}`).toBe(2523);
+            expect(repeatEmojiCount, `repeat ${repeat}`).toBeLessThan(firstEmojiCount);
+          }
+
+          for (let repeat = 3; repeat <= 5; repeat += 1) {
+            const out = expectText(yield* call("ec_ws_read", batchArgs));
+            expect(out, `repeat ${repeat}`).toContain("line_truncated");
+            expect(out, `repeat ${repeat}`).toContain(
+              `[stall_warning: ${repeat} repeated reads/searches without progress]`,
+            );
+            expect(Buffer.byteLength(out, "utf8"), `repeat ${repeat}`).toBeLessThanOrEqual(
+              ACP_INLINE_CAP_BYTES,
+            );
+          }
+
+          const blocked = yield* call("ec_ws_read", batchArgs);
+          expect(blocked, "repeat 6").toMatchObject({ code: "capability_denied" });
+          const blockedMessage = String((blocked as { message: string }).message);
+          expect(blockedMessage, "repeat 6").toContain("stall_block");
+          expect(blockedMessage, "repeat 6").not.toContain("😀");
+
+          const solo = expectText(yield* call("ec_ws_read", { path: "b.txt" }));
+          expect(solo).toContain("line_truncated");
+          expect(solo).not.toContain("[stall_warning:");
+          expect(countDeliveredEmoji(solo)).toBeGreaterThan(firstEmojiCount);
+          expect(
+            sharedStore.classifyReadSlice({
+              runKey: `${parentThreadId}::session:default`,
+              threadId: parentThreadId,
+              canonicalRoot: workspaceRoot,
+              relPath: "b.txt",
+              displayPath: "b.txt",
+              startLine: 1,
+              endLine: 1,
+              fileSignature: emojiSignature,
+            }),
+          ).toBe("fresh");
+        }).pipe(
+          Effect.provide(
+            Layer.merge(
+              Layer.succeed(WorkspaceRunState.WorkspaceRunState, sharedStore),
+              makeLayer({
+                callerId: parentThreadId,
+                providerInstanceId: ProviderInstanceId.make("antigravity"),
+                workspaceRoot,
+                shells: {
+                  [parentThreadId]: { ...liveThreadShell(parentThreadId), projectId },
+                },
+              }),
+            ),
+          ),
+        );
+      }),
+    ).pipe(
+      Effect.provide(
+        Layer.merge(WorkspaceRunState.WorkspaceRunState.layerTest(), NodeServices.layer),
+      ),
+    ),
 );

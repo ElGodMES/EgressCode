@@ -1570,4 +1570,374 @@ describe("WorkspaceRunState store", () => {
         expect(parentCalls).toHaveLength(1);
       }),
   );
+
+  effectIt.effect(
+    "preserves recovery fingerprints and stall streak across compaction while allowing first legitimate recovery and isolating sessions/freshContext",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* WorkspaceRunState;
+        const threadId = ThreadId.make("thread-recovery-guard");
+        const sessionKey = "provider-thread:pt-recovery-1";
+        const otherSessionKey = "provider-thread:pt-recovery-2";
+        const run1Key = `${threadId}::run:run-1`;
+        const run2Key = `${threadId}::run:run-2`;
+        const run3Key = `${threadId}::run:run-3`;
+        const sigV1 = computeWorkspaceFileSignature(1_000, 120, "export const a = 1;\n");
+        const sigV2 = computeWorkspaceFileSignature(2_000, 120, "export const a = 2;\n");
+
+        const slice = (
+          runKey: string,
+          overrides: Partial<Parameters<typeof store.checkReadSlice>[0]> = {},
+        ) => ({
+          runKey,
+          threadId,
+          sessionKey,
+          canonicalRoot: "/repo",
+          relPath: "src/loop.ts",
+          displayPath: "src/loop.ts",
+          startLine: 1,
+          endLine: 40,
+          fileSignature: sigV1,
+          ...overrides,
+        });
+
+        // Epoch 0: read once, then repeat 5 times -> streak 5 (warned, not yet blocked).
+        store.recordReadSlice(slice(run1Key));
+        for (let i = 1; i <= 5; i += 1) {
+          const dup = store.checkReadSlice(slice(run1Key));
+          expect(dup.deduplicated).toBe(true);
+        }
+        expect(store.getRunStallStatus(run1Key).consecutiveUnproductiveActions).toBe(5);
+        expect(store.getRunStallStatus(run1Key).stalled).toBe(false);
+
+        // Compaction 1 invalidates raw dedup, while recovery streak persists and blocks repeat #6.
+        store.consumeCompactionLedger(threadId, "compaction:1");
+        expect(store.checkReadSlice(slice(run2Key)).deduplicated).toBe(false);
+        expect(store.getRunStallStatus(run2Key).consecutiveUnproductiveActions).toBe(6);
+        expect(store.getRunStallStatus(run2Key).stalled).toBe(true);
+
+        // Recording the unchanged recovery slice does not reset the stalled streak.
+        store.recordReadSlice(slice(run2Key));
+        expect(store.getRunStallStatus(run2Key).consecutiveUnproductiveActions).toBe(6);
+        expect(store.getRunStallStatus(run2Key).stalled).toBe(true);
+
+        // Independent session on the same thread stays completely isolated.
+        store.recordReadSlice(slice(run3Key, { sessionKey: otherSessionKey }));
+        expect(store.getRunStallStatus(run3Key).stalled).toBe(false);
+        expect(store.getRunStallStatus(run3Key).consecutiveUnproductiveActions).toBe(0);
+
+        // Changed fileSignature resets the stalled session.
+        store.recordReadSlice(slice(run2Key, { fileSignature: sigV2 }));
+        expect(store.getRunStallStatus(run2Key).stalled).toBe(false);
+        expect(store.getRunStallStatus(run2Key).consecutiveUnproductiveActions).toBe(0);
+
+        // Fresh context boundary wipes recovery fingerprints and streak.
+        for (let i = 1; i <= 6; i += 1) {
+          store.checkReadSlice(slice(run2Key, { fileSignature: sigV2 }));
+        }
+        expect(store.getRunStallStatus(run2Key).stalled).toBe(true);
+        store.syncThreadContextBoundary(threadId, 4);
+        expect(store.getRunStallStatus(run2Key).stalled).toBe(false);
+        expect(store.getRunStallStatus(run2Key).consecutiveUnproductiveActions).toBe(0);
+
+        // Clean first legitimate recovery after compaction stays at 0; repeated identical cycles warn at 3 and block at 6.
+        const cycleThread = ThreadId.make("thread-recovery-cycle");
+        const cycleSession = "provider-thread:pt-cycle";
+        const cycleSlice = (runKey: string) => ({
+          runKey,
+          threadId: cycleThread,
+          sessionKey: cycleSession,
+          canonicalRoot: "/repo",
+          relPath: "src/cycle.ts",
+          displayPath: "src/cycle.ts",
+          startLine: 1,
+          endLine: 20,
+          fileSignature: sigV1,
+        });
+        store.recordReadSlice(cycleSlice(`${cycleThread}::run:r0`));
+        store.consumeCompactionLedger(cycleThread, "compaction:c1");
+        const firstRun = `${cycleThread}::run:r1`;
+        expect(store.classifyReadSlice(cycleSlice(firstRun))).toBe("recovery_first");
+        expect(
+          store.recordReadInvocation({
+            runKey: firstRun,
+            threadId: cycleThread,
+            sessionKey: cycleSession,
+            outcome: "recovery_first",
+          }).blocked,
+        ).toBe(false);
+        store.recordReadSlice(cycleSlice(firstRun));
+        expect(store.getRunStallStatus(firstRun).consecutiveUnproductiveActions).toBe(0);
+
+        for (let c = 2; c <= 7; c += 1) {
+          store.consumeCompactionLedger(cycleThread, `compaction:c${c}`);
+          const rk = `${cycleThread}::run:r${c}`;
+          expect(store.classifyReadSlice(cycleSlice(rk))).toBe("recovery_repeat");
+          const verdict = store.recordReadInvocation({
+            runKey: rk,
+            threadId: cycleThread,
+            sessionKey: cycleSession,
+            outcome: "unproductive",
+            actionDescription: "repeated recovery",
+          });
+          store.recordReadSlice(cycleSlice(rk));
+          expect(verdict.consecutiveUnproductiveActions).toBe(c - 1);
+          expect(verdict.warning !== undefined).toBe(c - 1 >= 3);
+          expect(verdict.blocked).toBe(c - 1 >= 6);
+        }
+
+        // recordSearchAction distinguishes mode/page/options, resets on changed resultFingerprint, and blocks repeated recovery cycles.
+        const searchThread = ThreadId.make("thread-search-recovery");
+        const searchSession = "provider-thread:pt-search";
+        const baseSearch = {
+          runKey: `${searchThread}::run:s1`,
+          threadId: searchThread,
+          sessionKey: searchSession,
+          canonicalRoot: "/repo",
+          query: "needle",
+          path: "src",
+          mode: "content" as const,
+          literal: true,
+          caseSensitive: false,
+          contextLines: 1,
+          offset: 0,
+          limit: 10,
+          resultFingerprint: "fp-1",
+        };
+        expect(store.recordSearchAction(baseSearch).consecutiveUnproductiveActions).toBe(0);
+        // Distinct mode and page are productive.
+        expect(
+          store.recordSearchAction({ ...baseSearch, mode: "files", resultFingerprint: "fp-files" })
+            .consecutiveUnproductiveActions,
+        ).toBe(0);
+        expect(
+          store.recordSearchAction({ ...baseSearch, offset: 10, resultFingerprint: "fp-page-2" })
+            .consecutiveUnproductiveActions,
+        ).toBe(0);
+        // Changed search options are distinct.
+        expect(
+          store.recordSearchAction({
+            ...baseSearch,
+            literal: false,
+            caseSensitive: true,
+            contextLines: 2,
+            limit: 20,
+            resultFingerprint: "fp-opts",
+          }).consecutiveUnproductiveActions,
+        ).toBe(0);
+        // First compaction allows one legitimate recovery of the unchanged search.
+        store.consumeCompactionLedger(searchThread, "compaction:sc1");
+        expect(
+          store.recordSearchAction({ ...baseSearch, runKey: `${searchThread}::run:s2` })
+            .consecutiveUnproductiveActions,
+        ).toBe(0);
+        // Subsequent compaction markers treat unchanged search as unproductive and block at 6.
+        for (let c = 2; c <= 7; c += 1) {
+          store.consumeCompactionLedger(searchThread, `compaction:sc${c}`);
+          const status = store.recordSearchAction({
+            ...baseSearch,
+            runKey: `${searchThread}::run:s${c + 1}`,
+          });
+          expect(status.consecutiveUnproductiveActions).toBe(c - 1);
+          expect(status.stalled).toBe(c - 1 >= 6);
+        }
+        // Changed result fingerprint resets the stalled search.
+        expect(
+          store.recordSearchAction({
+            ...baseSearch,
+            runKey: `${searchThread}::run:s9`,
+            resultFingerprint: "fp-changed",
+          }),
+        ).toMatchObject({ stalled: false, consecutiveUnproductiveActions: 0 });
+      }).pipe(Effect.provide(WorkspaceRunState.layerTest())),
+  );
+
+  effectIt.effect(
+    "resets stall streak for a new independent run sharing a session without compaction for reads and searches, transferring only across compaction",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* WorkspaceRunState;
+        const threadId = ThreadId.make("thread-new-run-same-session");
+        const sessionKey = "provider-thread:pt-shared-no-compact";
+        const run1Key = `${threadId}::run:run-1`;
+        const run2Key = `${threadId}::run:run-2`;
+        const run3Key = `${threadId}::run:run-3`;
+        const run4Key = `${threadId}::run:run-4`;
+        const sig = computeWorkspaceFileSignature(1_000, 120, "export const x = 1;\n");
+        const readInput = (
+          runKey: string,
+          overrides: Partial<Parameters<typeof store.checkReadSlice>[0]> = {},
+        ) => ({
+          runKey,
+          threadId,
+          sessionKey,
+          canonicalRoot: "/repo",
+          relPath: "src/shared.ts",
+          displayPath: "src/shared.ts",
+          startLine: 1,
+          endLine: 40,
+          fileSignature: sig,
+          ...overrides,
+        });
+        const searchInput = (
+          runKey: string,
+          overrides: Partial<Parameters<typeof store.recordSearchAction>[0]> = {},
+        ) => ({
+          runKey,
+          threadId,
+          sessionKey,
+          canonicalRoot: "/repo",
+          query: "sharedNeedle",
+          path: "src",
+          mode: "content" as const,
+          literal: true,
+          caseSensitive: false,
+          contextLines: 1,
+          offset: 0,
+          limit: 10,
+          resultFingerprint: "fp-shared-1",
+          ...overrides,
+        });
+
+        // Read stall in run1 (streak 7, stalled) must not carry into run2 without compaction.
+        store.recordReadSlice(readInput(run1Key));
+        for (let i = 1; i <= 7; i += 1) {
+          expect(store.checkReadSlice(readInput(run1Key)).deduplicated).toBe(true);
+        }
+        expect(store.getRunStallStatus(run1Key)).toMatchObject({
+          stalled: true,
+          consecutiveUnproductiveActions: 7,
+        });
+
+        const run2Read = store.checkReadSlice(readInput(run2Key));
+        expect(run2Read.deduplicated).toBe(true);
+        expect(store.getRunStallStatus(run2Key)).toMatchObject({
+          stalled: false,
+          consecutiveUnproductiveActions: 1,
+        });
+        expect(
+          store.recordReadInvocation({
+            runKey: run2Key,
+            threadId,
+            sessionKey,
+            outcome: "neutral",
+          }),
+        ).toMatchObject({
+          blocked: false,
+          consecutiveUnproductiveActions: 1,
+        });
+        // Run1 keeps its own stalled state.
+        expect(store.getRunStallStatus(run1Key)).toMatchObject({
+          stalled: true,
+          consecutiveUnproductiveActions: 7,
+        });
+
+        // Search stall in run1 (streak 7, stalled) must not carry into run3 without compaction.
+        const searchThread = ThreadId.make("thread-new-run-search-same-session");
+        const searchSession = "provider-thread:pt-search-no-compact";
+        const sRun1 = `${searchThread}::run:s1`;
+        const sRun2 = `${searchThread}::run:s2`;
+        const sRun3 = `${searchThread}::run:s3`;
+        const sRun4 = `${searchThread}::run:s4`;
+        store.recordSearchAction(
+          searchInput(sRun1, { threadId: searchThread, sessionKey: searchSession }),
+        );
+        for (let i = 1; i <= 7; i += 1) {
+          store.recordSearchAction(
+            searchInput(sRun1, { threadId: searchThread, sessionKey: searchSession }),
+          );
+        }
+        expect(store.getRunStallStatus(sRun1)).toMatchObject({
+          stalled: true,
+          consecutiveUnproductiveActions: 7,
+        });
+        expect(
+          store.recordSearchAction(
+            searchInput(sRun2, { threadId: searchThread, sessionKey: searchSession }),
+          ),
+        ).toMatchObject({
+          stalled: false,
+          consecutiveUnproductiveActions: 1,
+        });
+
+        // Compaction transfers the streak once to the next run (sRun3); another independent run (sRun4)
+        // in the same post-compaction epoch without a new compaction resets to 0.
+        for (let i = 2; i <= 5; i += 1) {
+          expect(
+            store.recordSearchAction(
+              searchInput(sRun2, { threadId: searchThread, sessionKey: searchSession }),
+            ).consecutiveUnproductiveActions,
+          ).toBe(i);
+        }
+        store.consumeCompactionLedger(searchThread, "compaction:transfer-1");
+        expect(
+          store.recordSearchAction(
+            searchInput(sRun3, { threadId: searchThread, sessionKey: searchSession }),
+          ),
+        ).toMatchObject({
+          stalled: true,
+          consecutiveUnproductiveActions: 6,
+        });
+        expect(
+          store.recordSearchAction(
+            searchInput(sRun4, { threadId: searchThread, sessionKey: searchSession }),
+          ),
+        ).toMatchObject({
+          stalled: false,
+          consecutiveUnproductiveActions: 1,
+        });
+
+        // Same-epoch independent run still gets recovery_first on an unrecovered prior-epoch slice.
+        const recoverThread = ThreadId.make("thread-recovery-independent-run");
+        const recoverSession = "provider-thread:pt-recover-ind";
+        const r0 = `${recoverThread}::run:r0`;
+        const r1 = `${recoverThread}::run:r1`;
+        const r2 = `${recoverThread}::run:r2`;
+        const unrecovered = readInput(r0, {
+          threadId: recoverThread,
+          sessionKey: recoverSession,
+          relPath: "src/unrecovered.ts",
+          displayPath: "src/unrecovered.ts",
+        });
+        store.recordReadSlice(unrecovered);
+        store.consumeCompactionLedger(recoverThread, "compaction:ind-1");
+        // r1 stalls on a different file inside epoch 1.
+        for (let i = 1; i <= 6; i += 1) {
+          store.recordReadInvocation({
+            runKey: r1,
+            threadId: recoverThread,
+            sessionKey: recoverSession,
+            outcome: "unproductive",
+          });
+        }
+        expect(store.getRunStallStatus(r1).stalled).toBe(true);
+        // r2 starts in epoch 1 without another compaction: streak is 0 and prior-epoch read is recovery_first.
+        expect(
+          store.classifyReadSlice({
+            ...unrecovered,
+            runKey: r2,
+          }),
+        ).toBe("recovery_first");
+
+        // Fresh read progress clears a pending compacted streak transfer.
+        store.consumeCompactionLedger(threadId, "compaction:clear-pending");
+        store.recordReadSlice(
+          readInput(run3Key, {
+            relPath: "src/progress.ts",
+            displayPath: "src/progress.ts",
+          }),
+        );
+        expect(
+          store.recordReadInvocation({
+            runKey: run4Key,
+            threadId,
+            sessionKey,
+            outcome: "unproductive",
+          }),
+        ).toMatchObject({
+          blocked: false,
+          consecutiveUnproductiveActions: 1,
+        });
+      }).pipe(Effect.provide(WorkspaceRunState.layerTest())),
+  );
 });

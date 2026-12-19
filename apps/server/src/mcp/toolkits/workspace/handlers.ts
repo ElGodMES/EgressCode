@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - readdir with file types avoids an lstat per child
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
@@ -62,8 +63,11 @@ import { type IgnoreFile, parseIgnoreFile } from "../../../workspace/IgnorePatte
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import {
+  type ClippedReadEvidence,
+  computeClippedReadFingerprint,
   computeWorkspaceFileSignature,
   type InspectorReadUsageRecorder,
+  type ReadSliceClassification,
   resolveWorkspaceCallerIdentity,
   resolveWorkspaceRunState,
   withInspectorReadBudget,
@@ -2762,6 +2766,8 @@ interface GuardedWorkspaceInvocation {
   readonly recordInspectorUsage: InspectorReadUsageRecorder;
 }
 
+const STALL_WARNING_RESERVE_BYTES = 96;
+
 const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function* (
   input: {
     readonly query?: string | undefined;
@@ -2779,7 +2785,7 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
     readonly context_lines?: number | undefined;
     readonly contextLines?: number | undefined;
   },
-  { isInspector, recordInspectorUsage }: GuardedWorkspaceInvocation,
+  { runState, caller, isInspector, recordInspectorUsage }: GuardedWorkspaceInvocation,
 ) {
   const query = input.query ?? input.pattern ?? "";
   if (query === "" && (input.files_only !== true || input.glob === undefined)) {
@@ -2800,6 +2806,7 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
 
   const hitCap = Math.min(MAX_SEARCH_HITS, input.limit ?? DEFAULT_SEARCH_HITS);
   const contextLines = input.context_lines ?? input.contextLines ?? DEFAULT_SEARCH_CONTEXT_LINES;
+  const searchMode = input.files_only === true || matcher === undefined ? "files" : "content";
   const root = yield* resolveSelectedWorkspaceRoot(input.root);
   const scope = yield* resolveInsideWorkspace(root, input.path);
   const scopeInfo = yield* fileSystem.stat(scope.target).pipe(Effect.orElseSucceed(() => null));
@@ -2815,10 +2822,62 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
     ? Math.max(256, baseSearchCapBytes - INSPECTOR_WARNING_RESERVE_BYTES)
     : baseSearchCapBytes;
 
-  const chargeOutput = (formatted: string, count: number): string => {
-    if (!isInspector) return formatted;
+  const chargeOutput = (
+    formatted: string,
+    count: number,
+  ): Effect.Effect<string, OrchestratorMcpFailure> => {
+    const resultFingerprint = `${formatted.length}:${NodeCrypto.createHash("sha256").update(formatted).digest("hex").slice(0, 16)}`;
+    const stall = runState.recordSearchAction({
+      runKey: caller.runKey,
+      threadId: caller.threadId,
+      sessionKey: caller.sessionKey,
+      canonicalRoot: scope.root,
+      query,
+      path: scope.relative,
+      glob: input.glob,
+      cursor: input.cursor,
+      mode: searchMode,
+      literal: input.literal === true,
+      caseSensitive: (input.case_sensitive ?? input.caseSensitive) === true,
+      contextLines,
+      offset,
+      limit: hitCap,
+      resultFingerprint,
+    });
+    if (stall.stalled) {
+      return Effect.fail(
+        new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: `[stall_block: ${stall.consecutiveUnproductiveActions} consecutive repeated reads/searches without progress; repeated content withheld. Change search query, mode, page, or file, edit, or synthesize current evidence.]`,
+        }),
+      );
+    }
+    const maxOutputBytes = inlineCapBytes ?? baseSearchCapBytes;
+    const stallSuffix =
+      stall.warning === undefined
+        ? ""
+        : `\n\n[stall_warning: ${stall.consecutiveUnproductiveActions} repeated reads/searches without progress]`;
+    let output = formatted;
+    if (stallSuffix.length > 0) {
+      if (serializedStringBytes(`${output}${stallSuffix}`) <= maxOutputBytes) {
+        output = `${output}${stallSuffix}`;
+      } else {
+        const lines = output.split("\n");
+        while (
+          lines.length > 1 &&
+          serializedStringBytes(`${lines.join("\n")}\n...${stallSuffix}`) > maxOutputBytes
+        ) {
+          lines.pop();
+        }
+        const trimmed = `${lines.join("\n")}\n...${stallSuffix}`;
+        output = serializedStringBytes(trimmed) <= maxOutputBytes ? trimmed : output;
+      }
+    }
+    if (!isInspector) return Effect.succeed(output);
     const usage = recordInspectorUsage(count, { duplicate: false });
-    return usage?.softWarning === undefined ? formatted : `${formatted}${usage.softWarning}`;
+    return Effect.succeed(
+      usage?.softWarning === undefined ? output : `${output}${usage.softWarning}`,
+    );
   };
 
   if (input.files_only === true || matcher === undefined) {
@@ -2830,12 +2889,14 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
       countComplete: result.countComplete,
       totalMatches: result.totalMatches,
     });
-    return chargeOutput(page.text, page.count);
+    return yield* chargeOutput(page.text, page.count);
   }
 
-  const finalizeSearchOutput = (searchInput: FormatSearchInput): string => {
+  const finalizeSearchOutput = (
+    searchInput: FormatSearchInput,
+  ): Effect.Effect<string, OrchestratorMcpFailure> => {
     const formatted = formatCappedSearchResult(searchInput, searchCapBytes);
-    return isInspector ? chargeOutput(formatted, countSearchResultLines(formatted)) : formatted;
+    return chargeOutput(formatted, isInspector ? countSearchResultLines(formatted) : 0);
   };
 
   if (scopeInfo.type === "File") {
@@ -2843,7 +2904,7 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
       !fileMatchesGlob(scope.relative, input.glob) ||
       !(yield* isSingleFileEligibleForSearch(scope.root, scope.relative))
     ) {
-      return finalizeSearchOutput({
+      return yield* finalizeSearchOutput({
         totalHits: 0,
         totalMatches: 0,
         offset,
@@ -2858,7 +2919,7 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
         ? yield* fileSystem.readFile(scope.target).pipe(Effect.orElseSucceed(() => null))
         : null;
     if (bytes === null || bytes.byteLength > MAX_READ_FILE_BYTES || isBinaryBytes(bytes)) {
-      return finalizeSearchOutput({
+      return yield* finalizeSearchOutput({
         totalHits: 0,
         totalMatches: 0,
         offset,
@@ -2893,7 +2954,7 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
       };
     });
     const hasMore = offset + hits.length < found.fileMatches;
-    return finalizeSearchOutput({
+    return yield* finalizeSearchOutput({
       totalHits: found.fileMatches,
       totalMatches: found.fileMatches,
       offset,
@@ -2933,7 +2994,7 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
       const totalMatches = mapped.scopedMatchCount;
       const hasMore = offset + hits.length < totalMatches;
       const nextCursor = hasMore ? String(offset + hits.length) : undefined;
-      return finalizeSearchOutput({
+      return yield* finalizeSearchOutput({
         totalHits: totalMatches,
         totalMatches,
         offset,
@@ -2952,7 +3013,7 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
     offset,
     hitCap,
   });
-  return finalizeSearchOutput(walked);
+  return yield* finalizeSearchOutput(walked);
 });
 
 const KEYWORDS_TS = new Set([
@@ -4419,22 +4480,53 @@ const handlers = {
             readonly symbolLabel?: string | undefined;
           }
 
+          const getDeliveredReadRange = (
+            rendered: string | undefined,
+            requestedStartLine: number,
+          ): { readonly startLine: number; readonly endLine: number } | undefined => {
+            if (rendered === undefined) return undefined;
+            const renderedRows = rendered.split("\n");
+            if (renderedRows.length <= 1 || renderedRows[0]!.includes("line_truncated")) {
+              return undefined;
+            }
+            return {
+              startLine: requestedStartLine,
+              endLine: requestedStartLine + renderedRows.length - 2,
+            };
+          };
+
+          const getClippedReadFingerprint = (
+            rendered: string | undefined,
+            startLine: number,
+          ): string | undefined => {
+            if (rendered === undefined) return undefined;
+            const firstLineEnd = rendered.indexOf("\n");
+            if (firstLineEnd === -1) return undefined;
+            const header = rendered.slice(0, firstLineEnd);
+            if (!header.includes("line_truncated")) return undefined;
+            const contentRow = rendered.slice(firstLineEnd + 1);
+            const linePrefix = `${startLine}| `;
+            if (!contentRow.startsWith(linePrefix)) return undefined;
+            const rawContent = contentRow.slice(linePrefix.length);
+            const clippedContent = rawContent.endsWith("…") ? rawContent.slice(0, -1) : rawContent;
+            if (clippedContent.length === 0) return undefined;
+            return computeClippedReadFingerprint(clippedContent);
+          };
+
           const finalizeReadOutput = (
             formatted: string,
             isBatch: boolean,
             pendingRecords: ReadonlyArray<PendingReadRecord>,
             duplicate: boolean,
+            stallSuffix = "",
           ): string => {
             const renderedBlocks = isBatch ? formatted.split("\n\n") : [formatted];
             for (const record of pendingRecords) {
-              const rendered = renderedBlocks[record.blockIndex];
-              if (rendered === undefined) continue;
-              const renderedRows = rendered.split("\n");
-              if (renderedRows.length <= 1) continue;
-              if (renderedRows[0]!.includes("line_truncated")) continue;
-              const contentLineCount = renderedRows.length - 1;
-              const returnedStartLine = record.requestedStartLine;
-              const returnedEndLine = returnedStartLine + contentLineCount - 1;
+              const deliveredRange = getDeliveredReadRange(
+                renderedBlocks[record.blockIndex],
+                record.requestedStartLine,
+              );
+              if (deliveredRange === undefined) continue;
               runState.recordReadSlice({
                 runKey: caller.runKey,
                 threadId: caller.threadId,
@@ -4442,18 +4534,24 @@ const handlers = {
                 canonicalRoot: record.canonicalRoot,
                 relPath: record.relPath,
                 displayPath: record.displayPath,
-                startLine: returnedStartLine,
-                endLine: returnedEndLine,
+                startLine: deliveredRange.startLine,
+                endLine: deliveredRange.endLine,
                 fileSignature: record.fileSignature,
                 ...(record.symbolLabel === undefined ? {} : { symbolLabel: record.symbolLabel }),
+                deferStallTracking: true,
               });
             }
-            if (!isInspector) return formatted;
+            const withStall =
+              stallSuffix.length > 0 &&
+              serializedStringBytes(`${formatted}${stallSuffix}`) <= capBytes
+                ? `${formatted}${stallSuffix}`
+                : formatted;
+            if (!isInspector) return withStall;
             const usage = recordInspectorUsage(countReadBlockContentLines(formatted), {
               duplicate,
             });
-            const warned = `${formatted}${usage?.softWarning ?? ""}`;
-            return serializedStringBytes(warned) <= capBytes ? warned : formatted;
+            const warned = `${withStall}${usage?.softWarning ?? ""}`;
+            return serializedStringBytes(warned) <= capBytes ? warned : withStall;
           };
 
           const isOptionalAgentsFilePath = (relativePath: string): boolean =>
@@ -4553,6 +4651,7 @@ const handlers = {
                     endLine: plan.endLine,
                     fileSignature: loaded.fileSignature,
                     force: effectiveForce,
+                    deferStallTracking: true,
                   })
                 : { deduplicated: false as const };
 
@@ -4584,7 +4683,86 @@ const handlers = {
                   lines: plan.lines,
                 };
 
-            const formatted = fitReadBlockToByteCap(blockInput, effectiveInlineCapBytes);
+            let formatted = fitReadBlockToByteCap(blockInput, effectiveInlineCapBytes);
+            const deliveredRange =
+              !dedup.deduplicated && plan.lines.length > 0
+                ? getDeliveredReadRange(formatted, plan.startLine)
+                : undefined;
+            const clippedFingerprint =
+              !dedup.deduplicated && plan.lines.length > 0 && deliveredRange === undefined
+                ? getClippedReadFingerprint(formatted, plan.startLine)
+                : undefined;
+            const lineTruncated =
+              !dedup.deduplicated && plan.lines.length > 0 && deliveredRange === undefined;
+            let stallSuffix = "";
+            if (plan.lines.length > 0) {
+              const classifiedRange = deliveredRange ?? {
+                startLine: plan.startLine,
+                endLine: plan.endLine,
+              };
+              const classification: ReadSliceClassification = runState.classifyReadSlice({
+                runKey: caller.runKey,
+                threadId: caller.threadId,
+                sessionKey: caller.sessionKey,
+                canonicalRoot: scope.root,
+                relPath: scope.relative,
+                displayPath: scope.relative,
+                startLine: classifiedRange.startLine,
+                endLine: classifiedRange.endLine,
+                fileSignature: loaded.fileSignature,
+                ...(clippedFingerprint === undefined ? {} : { clippedFingerprint }),
+              });
+              const outcome =
+                classification === "raw_duplicate" || classification === "recovery_repeat"
+                  ? "unproductive"
+                  : lineTruncated && clippedFingerprint === undefined
+                    ? "neutral"
+                    : classification === "recovery_first"
+                      ? "recovery_first"
+                      : "fresh";
+              const actionLabel = effectiveForce ? "forced re-read" : "repeated read";
+              const verdict = runState.recordReadInvocation({
+                runKey: caller.runKey,
+                threadId: caller.threadId,
+                sessionKey: caller.sessionKey,
+                outcome,
+                force: effectiveForce,
+                deduplicated: dedup.deduplicated,
+                actionDescription: `${actionLabel} of ${scope.relative}:L${classifiedRange.startLine}-L${classifiedRange.endLine}`,
+                ...(clippedFingerprint === undefined
+                  ? {}
+                  : {
+                      clippedEvidence: [
+                        {
+                          canonicalRoot: scope.root,
+                          relPath: scope.relative,
+                          startLine: classifiedRange.startLine,
+                          fileSignature: loaded.fileSignature,
+                          fingerprint: clippedFingerprint,
+                        },
+                      ],
+                    }),
+              });
+              if (verdict.blocked) {
+                return yield* new OrchestratorMcpFailure({
+                  code: "capability_denied",
+                  message: verdict.reason!,
+                });
+              }
+              if (verdict.warning !== undefined) {
+                if (dedup.deduplicated) {
+                  stallSuffix = ` ${verdict.warning}`;
+                } else {
+                  stallSuffix = `\n\n${verdict.warning}`;
+                  if (serializedStringBytes(`${formatted}${stallSuffix}`) > capBytes) {
+                    formatted = fitReadBlockToByteCap(
+                      blockInput,
+                      Math.max(256, effectiveInlineCapBytes - STALL_WARNING_RESERVE_BYTES),
+                    );
+                  }
+                }
+              }
+            }
             const pendingRecords: PendingReadRecord[] =
               !dedup.deduplicated && plan.lines.length > 0
                 ? [
@@ -4599,7 +4777,13 @@ const handlers = {
                     },
                   ]
                 : [];
-            return finalizeReadOutput(formatted, false, pendingRecords, dedup.deduplicated);
+            return finalizeReadOutput(
+              formatted,
+              false,
+              pendingRecords,
+              dedup.deduplicated,
+              stallSuffix,
+            );
           }
 
           const slices = input.reads;
@@ -4726,6 +4910,7 @@ const handlers = {
                 endLine: plan.endLine,
                 fileSignature: loaded.fileSignature,
                 force: false,
+                deferStallTracking: true,
               });
               if (runDedup.deduplicated) {
                 runDedupStub = runDedup.stub;
@@ -4971,7 +5156,139 @@ const handlers = {
           const whollyDeduplicated =
             fileEntries.length > 0 &&
             fileEntries.every((entry) => entry.runDedupStub !== undefined);
-          return finalizeReadOutput(finalFormatted, true, pendingRecords, whollyDeduplicated);
+          const renderedBlocks = finalFormatted.split("\n\n");
+          let hasProductiveCandidate = false;
+          let hasUnproductiveCandidate = false;
+          let hasFreshDelivered = false;
+          let hasRecoveryFirstDelivered = false;
+          const clippedEvidence: Array<ClippedReadEvidence> = [];
+          const seenClippedKeys = new Set<string>();
+          let firstUnproductive:
+            | {
+                readonly displayPath: string;
+                readonly startLine: number;
+                readonly endLine: number;
+              }
+            | undefined;
+          for (const entry of fileEntries) {
+            if (entry.plan.lines.length === 0) continue;
+            const pendingRecord = pendingRecords.find(
+              (record) => record.blockIndex === entry.index,
+            );
+            const deliveredRange =
+              pendingRecord === undefined
+                ? undefined
+                : getDeliveredReadRange(
+                    renderedBlocks[pendingRecord.blockIndex],
+                    pendingRecord.requestedStartLine,
+                  );
+            const clippedFingerprint =
+              pendingRecord === undefined || deliveredRange !== undefined
+                ? undefined
+                : getClippedReadFingerprint(
+                    renderedBlocks[pendingRecord.blockIndex],
+                    pendingRecord.requestedStartLine,
+                  );
+            const classifiedRange = deliveredRange ?? {
+              startLine: entry.plan.startLine,
+              endLine: entry.plan.endLine,
+            };
+            const classification = runState.classifyReadSlice({
+              runKey: caller.runKey,
+              threadId: caller.threadId,
+              sessionKey: caller.sessionKey,
+              canonicalRoot: entry.scope.root,
+              relPath: entry.scope.relative,
+              displayPath: entry.scope.relative,
+              startLine: classifiedRange.startLine,
+              endLine: classifiedRange.endLine,
+              fileSignature: entry.loaded.fileSignature,
+              ...(clippedFingerprint === undefined ? {} : { clippedFingerprint }),
+            });
+            if (clippedFingerprint !== undefined) {
+              const dedupKey = `${entry.scope.root}\0${entry.scope.relative}\0${classifiedRange.startLine}\0${clippedFingerprint}`;
+              if (!seenClippedKeys.has(dedupKey)) {
+                seenClippedKeys.add(dedupKey);
+                clippedEvidence.push({
+                  canonicalRoot: entry.scope.root,
+                  relPath: entry.scope.relative,
+                  startLine: classifiedRange.startLine,
+                  fileSignature: entry.loaded.fileSignature,
+                  fingerprint: clippedFingerprint,
+                });
+              }
+            }
+            if (classification === "fresh" || classification === "recovery_first") {
+              hasProductiveCandidate = true;
+              if (deliveredRange !== undefined || clippedFingerprint !== undefined) {
+                if (classification === "fresh") hasFreshDelivered = true;
+                else hasRecoveryFirstDelivered = true;
+              }
+            } else {
+              hasUnproductiveCandidate = true;
+              firstUnproductive ??= {
+                displayPath: entry.scope.relative,
+                startLine: classifiedRange.startLine,
+                endLine: classifiedRange.endLine,
+              };
+            }
+          }
+          const batchOutcome = hasFreshDelivered
+            ? "fresh"
+            : hasRecoveryFirstDelivered
+              ? "recovery_first"
+              : hasUnproductiveCandidate && !hasProductiveCandidate
+                ? "unproductive"
+                : "neutral";
+          const batchForce = fileEntries.some((entry) => entry.effectiveForce);
+          const verdict = runState.recordReadInvocation({
+            runKey: caller.runKey,
+            threadId: caller.threadId,
+            sessionKey: caller.sessionKey,
+            outcome: batchOutcome,
+            force: batchForce,
+            deduplicated: whollyDeduplicated,
+            actionDescription:
+              firstUnproductive === undefined
+                ? "repeated batch read"
+                : `${batchForce ? "forced " : ""}repeated batch read (${fileEntries.length} slices; e.g. ${firstUnproductive.displayPath}:L${firstUnproductive.startLine}-L${firstUnproductive.endLine})`,
+            ...(clippedEvidence.length === 0 ? {} : { clippedEvidence }),
+          });
+          if (verdict.blocked) {
+            return yield* new OrchestratorMcpFailure({
+              code: "capability_denied",
+              message: verdict.reason!,
+            });
+          }
+          let stallSuffix = "";
+          if (verdict.warning !== undefined) {
+            const firstStubEntry = whollyDeduplicated
+              ? fileEntries.find((entry) => entry.runDedupStub !== undefined)
+              : undefined;
+            if (firstStubEntry !== undefined) {
+              const targetBlock = finalBlockInputs[firstStubEntry.index]!;
+              finalBlockInputs[firstStubEntry.index] = {
+                ...targetBlock,
+                dedupStub: `${targetBlock.dedupStub} ${verdict.warning}`,
+              };
+              finalFormatted = formatCappedReadBlocks(finalBlockInputs, effectiveInlineCapBytes);
+            } else {
+              stallSuffix = `\n\n${verdict.warning}`;
+              if (serializedStringBytes(`${finalFormatted}${stallSuffix}`) > capBytes) {
+                finalFormatted = formatCappedReadBlocks(
+                  finalBlockInputs,
+                  Math.max(256, effectiveInlineCapBytes - STALL_WARNING_RESERVE_BYTES),
+                );
+              }
+            }
+          }
+          return finalizeReadOutput(
+            finalFormatted,
+            true,
+            pendingRecords,
+            whollyDeduplicated,
+            stallSuffix,
+          );
         }),
       ),
   ),
@@ -5125,6 +5442,15 @@ const handlers = {
                     return invalidRequest(error.message);
                   }),
                 );
+        if (result.changed) {
+          const runState = yield* resolveWorkspaceRunState();
+          const caller = yield* resolveWorkspaceCallerIdentity(runState);
+          runState.recordRunProgress(caller.runKey, {
+            runKey: caller.runKey,
+            threadId: caller.threadId,
+            sessionKey: caller.sessionKey,
+          });
+        }
         const formatted = formatReplaceResult({
           path: result.relativePath,
           line: result.line,

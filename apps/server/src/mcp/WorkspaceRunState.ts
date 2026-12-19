@@ -29,6 +29,9 @@ const MAX_SESSIONS_PER_THREAD = 8;
 const MAX_LEDGER_FILES_PER_THREAD = 48;
 const MAX_LEDGER_UTF8_BYTES = 1_600;
 const MAX_SYMBOLS_PER_INTERVAL = 3;
+const MAX_RECOVERY_INTERVALS_PER_FILE = 32;
+const MAX_RECOVERY_SEARCHES = 48;
+const MAX_RECOVERY_CLIPPED = 48;
 const DEFAULT_STATE_DIR_BUCKET = "__default__";
 const DEFAULT_SESSION_BUCKET = "__default__";
 
@@ -65,8 +68,16 @@ export interface CheckReadSliceInput {
   readonly startLine: number;
   readonly endLine: number;
   readonly fileSignature: string;
+  readonly clippedFingerprint?: string | undefined;
   readonly force?: boolean;
+  readonly deferStallTracking?: boolean;
 }
+
+export type ReadSliceClassification =
+  | "fresh"
+  | "recovery_first"
+  | "recovery_repeat"
+  | "raw_duplicate";
 
 export type CheckReadSliceResult =
   | { readonly deduplicated: false }
@@ -88,6 +99,7 @@ export interface RecordReadSliceInput {
   readonly endLine: number;
   readonly fileSignature: string;
   readonly symbolLabel?: string;
+  readonly deferStallTracking?: boolean;
 }
 
 interface LessonReadQuery {
@@ -215,11 +227,42 @@ export type InspectorReadUsageRecorder = (
 export interface RecordSearchActionInput {
   readonly runKey: string | undefined;
   readonly threadId?: ThreadId | string | undefined;
+  readonly sessionKey?: string | undefined;
   readonly canonicalRoot: string;
   readonly query: string;
   readonly path?: string | undefined;
   readonly glob?: string | undefined;
   readonly cursor?: string | undefined;
+  readonly mode?: "files" | "content" | undefined;
+  readonly literal?: boolean | undefined;
+  readonly caseSensitive?: boolean | undefined;
+  readonly contextLines?: number | undefined;
+  readonly offset?: number | undefined;
+  readonly limit?: number | undefined;
+  readonly resultFingerprint?: string | undefined;
+}
+
+export interface ClippedReadEvidence {
+  readonly canonicalRoot: string;
+  readonly relPath: string;
+  readonly startLine: number;
+  readonly fileSignature: string;
+  readonly fingerprint: string;
+}
+
+export interface RecordReadInvocationInput extends ReadCacheIdentity {
+  readonly outcome: "fresh" | "recovery_first" | "unproductive" | "neutral";
+  readonly force?: boolean | undefined;
+  readonly deduplicated?: boolean | undefined;
+  readonly actionDescription?: string | undefined;
+  readonly clippedEvidence?: ReadonlyArray<ClippedReadEvidence> | undefined;
+}
+
+export interface ReadInvocationVerdict {
+  readonly blocked: boolean;
+  readonly consecutiveUnproductiveActions: number;
+  readonly warning: string | undefined;
+  readonly reason: string | undefined;
 }
 
 export interface RunStallStatus {
@@ -232,8 +275,12 @@ export interface RunStallStatus {
 }
 
 export interface WorkspaceRunStateShape {
+  readonly classifyReadSlice: (
+    input: Omit<CheckReadSliceInput, "force" | "deferStallTracking">,
+  ) => ReadSliceClassification;
   readonly checkReadSlice: (input: CheckReadSliceInput) => CheckReadSliceResult;
   readonly recordReadSlice: (input: RecordReadSliceInput) => void;
+  readonly recordReadInvocation: (input: RecordReadInvocationInput) => ReadInvocationVerdict;
   readonly checkLessonRead: (input: CheckLessonReadInput) => CheckLessonReadResult;
   readonly recordLessonRead: (input: RecordLessonReadInput) => void;
   readonly invalidateLessonReads: (canonicalRoot: string) => void;
@@ -244,7 +291,7 @@ export interface WorkspaceRunStateShape {
   readonly checkDiffRead: (input: CheckDiffReadInput) => CachedReadResult;
   readonly recordDiffRead: (input: RecordDiffReadInput) => void;
   readonly recordSearchAction: (input: RecordSearchActionInput) => RunStallStatus;
-  readonly recordRunProgress: (runKey: string | undefined) => void;
+  readonly recordRunProgress: (runKey: string | undefined, identity?: ReadCacheIdentity) => void;
   readonly getRunStallStatus: (runKey: string | undefined) => RunStallStatus;
   readonly consumeCompactionLedger: (
     threadId: ThreadId | string,
@@ -300,6 +347,49 @@ interface ReadCaches {
   >;
 }
 
+interface RecoveryLineInterval {
+  startLine: number;
+  endLine: number;
+  seenInEpoch: number;
+}
+
+interface RecoveryFileState {
+  fileSignature: string;
+  seenIntervals: Array<RecoveryLineInterval>;
+  recoveredIntervals: Array<ReadLineInterval>;
+}
+
+interface RecoverySearchState {
+  fingerprint: string;
+  seenInEpoch: number;
+  recoveredOnce: boolean;
+}
+
+interface RecoveryClippedState {
+  fileSignature: string;
+  maxPrefixLength: number;
+  seenInEpoch: number;
+  recoveredOnce: boolean;
+}
+
+interface CompactedStallStreak {
+  readonly epoch: number;
+  readonly consecutiveUnproductiveActions: number;
+  readonly stalled: boolean;
+  readonly stallReason: string | undefined;
+  readonly consumedByRunKey: string | undefined;
+}
+
+interface SessionRecoveryState {
+  readFiles: BoundedLruMap<string, RecoveryFileState>;
+  searchResults: BoundedLruMap<string, RecoverySearchState>;
+  clippedReads: BoundedLruMap<string, RecoveryClippedState>;
+  consecutiveUnproductiveActions: number;
+  stalled: boolean;
+  stallReason: string | undefined;
+  compactedStreak: CompactedStallStreak | undefined;
+}
+
 interface RunStateEntry extends ReadCaches {
   inspectorCalls: number;
   inspectorLines: number;
@@ -313,6 +403,8 @@ interface RunStateEntry extends ReadCaches {
   recentActionCounts: Map<string, number>;
   stalled: boolean;
   stallReason: string | undefined;
+  recovery: SessionRecoveryState | undefined;
+  lastSessionRecovery: SessionRecoveryState | undefined;
 }
 
 interface LedgerSymbolAnnotation {
@@ -330,6 +422,8 @@ interface ThreadLedgerFileEntry {
 
 interface ThreadLedgerEntry {
   sessionCaches: BoundedLruMap<string, ReadCaches>;
+  sessionRecovery: BoundedLruMap<string, SessionRecoveryState>;
+  compactionEpoch: number;
   lastConsumedCompactionMarkerKey: string | undefined;
   lastContextBoundaryOrdinal: number;
   files: BoundedLruMap<string, ThreadLedgerFileEntry>;
@@ -411,10 +505,26 @@ export function computeWorkspaceFileSignature(
   return `${normalizedMtime}:${normalizedSize}:${fnv1a32Hex(content)}`;
 }
 
+export function computeClippedReadFingerprint(content: string): string {
+  return `${utf8ByteLength(content)}:${fnv1a32Hex(content)}`;
+}
+
+function parseClippedPrefixLength(fingerprint: string): number | undefined {
+  const separator = fingerprint.indexOf(":");
+  const rawLength = separator === -1 ? fingerprint : fingerprint.slice(0, separator);
+  if (!/^\d+$/.test(rawLength)) return undefined;
+  const length = Number(rawLength);
+  return Number.isSafeInteger(length) ? length : undefined;
+}
+
 function normalizeFileKey(canonicalRoot: string, relPath: string): string {
   const rootKey = normalizeProjectPathForComparison(canonicalRoot);
   const relKey = relPath.replaceAll("\\", "/").replace(/^\/+/, "");
   return `${rootKey}\0${relKey}`;
+}
+
+function makeClippedReadKey(canonicalRoot: string, relPath: string, startLine: number): string {
+  return JSON.stringify([normalizeFileKey(canonicalRoot, relPath), startLine]);
 }
 
 function normalizeStateDirKey(stateDir: string | undefined): string {
@@ -456,6 +566,56 @@ function coalesceIntervals(
     previous.endLine = Math.max(previous.endLine, interval.endLine);
   }
   return merged;
+}
+
+function isRangeCovered(
+  intervals: ReadonlyArray<{ readonly startLine: number; readonly endLine: number }>,
+  startLine: number,
+  endLine: number,
+): boolean {
+  const sorted = intervals
+    .filter((interval) => interval.endLine >= startLine && interval.startLine <= endLine)
+    .sort((a, b) => a.startLine - b.startLine || a.endLine - b.endLine);
+  let cursor = startLine;
+  for (const interval of sorted) {
+    if (interval.startLine > cursor) return false;
+    if (interval.endLine >= cursor) {
+      cursor = interval.endLine + 1;
+      if (cursor > endLine) return true;
+    }
+  }
+  return cursor > endLine;
+}
+
+function capIntervals<T>(intervals: ReadonlyArray<T>): Array<T> {
+  return intervals.length > MAX_RECOVERY_INTERVALS_PER_FILE
+    ? intervals.slice(-MAX_RECOVERY_INTERVALS_PER_FILE)
+    : [...intervals];
+}
+
+function coalesceEpochIntervals(
+  existing: ReadonlyArray<RecoveryLineInterval>,
+  next: RecoveryLineInterval,
+): Array<RecoveryLineInterval> {
+  const sameEpoch = existing.filter((interval) => interval.seenInEpoch === next.seenInEpoch);
+  const otherEpoch = existing.filter((interval) => interval.seenInEpoch !== next.seenInEpoch);
+  const merged = coalesceIntervals(sameEpoch, {
+    startLine: next.startLine,
+    endLine: next.endLine,
+  }).map((interval) => ({
+    startLine: interval.startLine,
+    endLine: interval.endLine,
+    seenInEpoch: next.seenInEpoch,
+  }));
+  return capIntervals([...otherEpoch, ...merged]);
+}
+
+function formatStallWarning(count: number): string {
+  return `[stall_warning: ${count} repeated reads/searches without progress]`;
+}
+
+function formatStallBlock(count: number, actionDescription: string): string {
+  return `[stall_block: ${count} consecutive repeated reads/searches without progress; repeated content withheld (latest: ${actionDescription}). Read a new range/file, change search query/mode/page, edit, or synthesize current evidence.]`;
 }
 
 function formatLedgerFileLine(entry: ThreadLedgerFileEntry): string {
@@ -587,11 +747,23 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
     diffReads: new BoundedLruMap(MAX_LEDGER_FILES_PER_THREAD),
   });
 
+  const createSessionRecoveryState = (): SessionRecoveryState => ({
+    readFiles: new BoundedLruMap(MAX_LEDGER_FILES_PER_THREAD),
+    searchResults: new BoundedLruMap(MAX_RECOVERY_SEARCHES),
+    clippedReads: new BoundedLruMap(MAX_RECOVERY_CLIPPED),
+    consecutiveUnproductiveActions: 0,
+    stalled: false,
+    stallReason: undefined,
+    compactedStreak: undefined,
+  });
+
   const getOrCreateThreadLedger = (threadId: string): ThreadLedgerEntry => {
     const existing = threadLedgers.get(threadId);
     if (existing !== undefined) return existing;
     const created: ThreadLedgerEntry = {
       sessionCaches: new BoundedLruMap(MAX_SESSIONS_PER_THREAD),
+      sessionRecovery: new BoundedLruMap(MAX_SESSIONS_PER_THREAD),
+      compactionEpoch: 0,
       lastConsumedCompactionMarkerKey: undefined,
       lastContextBoundaryOrdinal: 0,
       files: new BoundedLruMap<string, ThreadLedgerFileEntry>(MAX_LEDGER_FILES_PER_THREAD),
@@ -617,23 +789,88 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
       recentActionCounts: new Map<string, number>(),
       stalled: false,
       stallReason: undefined,
+      recovery: undefined,
+      lastSessionRecovery: undefined,
     };
     runStates.set(runKey, created);
     return created;
   };
 
-  const resetStallProgress = (runState: RunStateEntry): void => {
-    runState.consecutiveUnproductiveActions = 0;
-    runState.recentActionCounts.clear();
-    runState.stalled = false;
-    runState.stallReason = undefined;
+  const syncRunStateFromRecovery = (
+    runKey: string,
+    runState: RunStateEntry,
+    recovery: SessionRecoveryState | undefined,
+    epoch: number,
+  ): void => {
+    if (recovery === undefined) return;
+    runState.lastSessionRecovery = recovery;
+    const compacted = recovery.compactedStreak;
+    if (
+      compacted !== undefined &&
+      compacted.epoch === epoch &&
+      compacted.consumedByRunKey === undefined
+    ) {
+      runState.consecutiveUnproductiveActions = compacted.consecutiveUnproductiveActions;
+      runState.stalled = compacted.stalled;
+      runState.stallReason = compacted.stallReason;
+      recovery.compactedStreak = { ...compacted, consumedByRunKey: runKey };
+    }
   };
 
-  const noteUnproductiveAction = (runState: RunStateEntry, actionDescription: string): void => {
-    runState.consecutiveUnproductiveActions += 1;
-    if (runState.consecutiveUnproductiveActions >= STALL_REPEAT_BLOCK_THRESHOLD) {
+  const peekRunStallStreak = (
+    runKey: string | undefined,
+    recoveryCtx: { readonly recovery: SessionRecoveryState; readonly epoch: number } | undefined,
+  ): number => {
+    if (runKey === undefined) return 0;
+    const compacted = recoveryCtx?.recovery.compactedStreak;
+    if (
+      compacted !== undefined &&
+      compacted.epoch === recoveryCtx?.epoch &&
+      compacted.consumedByRunKey === undefined
+    ) {
+      return compacted.consecutiveUnproductiveActions;
+    }
+    return runStates.peek(runKey)?.consecutiveUnproductiveActions ?? 0;
+  };
+
+  const resetStallProgress = (
+    runState: RunStateEntry | undefined,
+    recovery?: SessionRecoveryState,
+  ): void => {
+    if (recovery !== undefined) {
+      recovery.consecutiveUnproductiveActions = 0;
+      recovery.stalled = false;
+      recovery.stallReason = undefined;
+      recovery.compactedStreak = undefined;
+    }
+    if (runState !== undefined) {
+      runState.consecutiveUnproductiveActions = 0;
+      runState.recentActionCounts.clear();
+      runState.stalled = false;
+      runState.stallReason = undefined;
+    }
+  };
+
+  const noteUnproductiveAction = (
+    runState: RunStateEntry,
+    actionDescription: string,
+    recovery?: SessionRecoveryState,
+  ): void => {
+    const next = runState.consecutiveUnproductiveActions + 1;
+    const stalled = next >= STALL_REPEAT_BLOCK_THRESHOLD;
+    const stallReason = stalled
+      ? `Detected unproductive stall loop (${next} consecutive repeated actions without progress; latest: ${actionDescription}).`
+      : undefined;
+    if (recovery !== undefined) {
+      recovery.consecutiveUnproductiveActions = next;
+      recovery.stalled = stalled;
+      recovery.stallReason = stallReason;
+      runState.lastSessionRecovery = recovery;
+    }
+    runState.consecutiveUnproductiveActions = next;
+    if (stalled) {
       runState.stalled = true;
-      runState.stallReason = `Detected unproductive stall loop (${runState.consecutiveUnproductiveActions} consecutive repeated actions without progress; latest: ${actionDescription}).`;
+      runState.stallReason = stallReason;
     }
   };
 
@@ -691,18 +928,50 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
     yield* runStates.values();
   };
 
+  const getRecoveryContext = (
+    input: ReadCacheIdentity,
+    create: boolean,
+  ): { readonly recovery: SessionRecoveryState; readonly epoch: number } | undefined => {
+    if (input.threadId !== undefined) {
+      const ledger = create
+        ? getOrCreateThreadLedger(input.threadId)
+        : threadLedgers.peek(input.threadId);
+      if (ledger === undefined) return undefined;
+      const key = sessionBucketKey(input);
+      const existing = create ? ledger.sessionRecovery.get(key) : ledger.sessionRecovery.peek(key);
+      if (existing !== undefined) {
+        return { recovery: existing, epoch: ledger.compactionEpoch };
+      }
+      if (!create) return undefined;
+      const created = createSessionRecoveryState();
+      ledger.sessionRecovery.set(key, created);
+      return { recovery: created, epoch: ledger.compactionEpoch };
+    }
+    if (input.runKey === undefined) return undefined;
+    const runState = create ? getOrCreateRunState(input.runKey) : runStates.peek(input.runKey);
+    if (runState === undefined) return undefined;
+    if (runState.recovery !== undefined) {
+      return { recovery: runState.recovery, epoch: 0 };
+    }
+    if (!create) return undefined;
+    const created = createSessionRecoveryState();
+    runState.recovery = created;
+    return { recovery: created, epoch: 0 };
+  };
+
   const noteRepeatedRead = (
     runKey: string | undefined,
     force: boolean | undefined,
     action: string,
+    recovery?: SessionRecoveryState,
   ): string => {
     if (runKey === undefined) return "";
     const runState = getOrCreateRunState(runKey);
     runState.totalRepeatedReads += 1;
     if (!force) runState.totalDeduplicatedReads += 1;
-    noteUnproductiveAction(runState, action);
+    noteUnproductiveAction(runState, action, recovery);
     return runState.consecutiveUnproductiveActions >= STALL_REPEAT_WARN_THRESHOLD
-      ? ` [stall_warning: ${runState.consecutiveUnproductiveActions} repeated reads/searches without progress]`
+      ? ` ${formatStallWarning(runState.consecutiveUnproductiveActions)}`
       : "";
   };
 
@@ -738,6 +1007,7 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
       input.force
         ? `forced re-read of lessons for ${input.displayRoot}`
         : `repeated ec_lesson_read for ${input.displayRoot}`,
+      getRecoveryContext(input, input.runKey !== undefined)?.recovery,
     );
     if (input.force === true) return { deduplicated: false };
 
@@ -765,7 +1035,12 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
     const { runKey, threadId, sessionKey, canonicalRoot, ...record } = input;
     const cache = writableReadCaches({ runKey, threadId, sessionKey });
     if (cache === undefined) return;
-    if (runKey !== undefined) resetStallProgress(getOrCreateRunState(runKey));
+    if (runKey !== undefined) {
+      resetStallProgress(
+        getOrCreateRunState(runKey),
+        getRecoveryContext({ runKey, threadId, sessionKey }, true)?.recovery,
+      );
+    }
 
     const rootKey = normalizeProjectPathForComparison(canonicalRoot);
     const paths = [...record.paths].sort();
@@ -811,6 +1086,83 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
     for (const entry of allReadCaches()) entry.lessonReads.delete(rootKey);
   };
 
+  const classifyReadSlice = (
+    input: Omit<CheckReadSliceInput, "force" | "deferStallTracking">,
+  ): ReadSliceClassification => {
+    if (input.startLine < 1 || input.endLine < input.startLine) {
+      return "fresh";
+    }
+    const fileKey = normalizeFileKey(input.canonicalRoot, input.relPath);
+    const cache = readCaches(input);
+    const ledger = input.threadId === undefined ? undefined : threadLedgers.peek(input.threadId);
+    const ledgerFile = ledger?.files.peek(fileKey);
+    if (ledgerFile !== undefined && ledgerFile.fileSignature !== input.fileSignature) {
+      ledger?.files.delete(fileKey);
+    }
+
+    const recoveryCtx = getRecoveryContext(input, false);
+    const fileState = cache?.readSlices.get(fileKey);
+    if (fileState !== undefined) {
+      if (fileState.fileSignature !== input.fileSignature) {
+        cache?.readSlices.delete(fileKey);
+        recoveryCtx?.recovery.readFiles.delete(fileKey);
+        return "fresh";
+      }
+      if (
+        fileState.intervals.some(
+          (interval) => interval.startLine <= input.startLine && input.endLine <= interval.endLine,
+        )
+      ) {
+        return "raw_duplicate";
+      }
+    }
+
+    if (input.clippedFingerprint !== undefined) {
+      if (recoveryCtx === undefined) return "fresh";
+      const prefixLength = parseClippedPrefixLength(input.clippedFingerprint);
+      if (prefixLength === undefined) return "fresh";
+      const clippedKey = makeClippedReadKey(input.canonicalRoot, input.relPath, input.startLine);
+      const prior = recoveryCtx.recovery.clippedReads.get(clippedKey);
+      if (prior === undefined) {
+        return "fresh";
+      }
+      if (prior.fileSignature !== input.fileSignature) {
+        recoveryCtx.recovery.clippedReads.delete(clippedKey);
+        return "fresh";
+      }
+      if (prefixLength > prior.maxPrefixLength) {
+        return "fresh";
+      }
+      if (prior.seenInEpoch < recoveryCtx.epoch) {
+        return !prior.recoveredOnce && peekRunStallStreak(input.runKey, recoveryCtx) === 0
+          ? "recovery_first"
+          : "recovery_repeat";
+      }
+      return "raw_duplicate";
+    }
+
+    if (recoveryCtx === undefined) return "fresh";
+    const recoveryFile = recoveryCtx.recovery.readFiles.get(fileKey);
+    if (recoveryFile === undefined) return "fresh";
+    if (recoveryFile.fileSignature !== input.fileSignature) {
+      recoveryCtx.recovery.readFiles.delete(fileKey);
+      return "fresh";
+    }
+    const priorEpochIntervals = recoveryFile.seenIntervals.filter(
+      (interval) => interval.seenInEpoch < recoveryCtx.epoch,
+    );
+    if (!isRangeCovered(priorEpochIntervals, input.startLine, input.endLine)) {
+      return "fresh";
+    }
+    if (
+      isRangeCovered(recoveryFile.recoveredIntervals, input.startLine, input.endLine) ||
+      peekRunStallStreak(input.runKey, recoveryCtx) > 0
+    ) {
+      return "recovery_repeat";
+    }
+    return "recovery_first";
+  };
+
   const checkReadSlice = (input: CheckReadSliceInput): CheckReadSliceResult => {
     if (input.startLine < 1 || input.endLine < input.startLine) {
       return { deduplicated: false };
@@ -823,24 +1175,58 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
       ledger?.files.delete(fileKey);
     }
 
+    const recoveryCtx = getRecoveryContext(input, false);
     const fileState = cache?.readSlices.get(fileKey);
-    if (fileState === undefined) return { deduplicated: false };
-    if (fileState.fileSignature !== input.fileSignature) {
+    if (fileState !== undefined && fileState.fileSignature !== input.fileSignature) {
       cache?.readSlices.delete(fileKey);
+      recoveryCtx?.recovery.readFiles.delete(fileKey);
       return { deduplicated: false };
     }
 
-    const coveringInterval = fileState.intervals.find(
+    const coveringInterval = fileState?.intervals.find(
       (interval) => interval.startLine <= input.startLine && input.endLine <= interval.endLine,
     );
-    if (coveringInterval === undefined) return { deduplicated: false };
+    if (coveringInterval === undefined) {
+      if (input.deferStallTracking !== true && recoveryCtx !== undefined) {
+        const runState = input.runKey === undefined ? undefined : getOrCreateRunState(input.runKey);
+        if (input.runKey !== undefined && runState !== undefined) {
+          syncRunStateFromRecovery(input.runKey, runState, recoveryCtx.recovery, recoveryCtx.epoch);
+        }
+        const recoveryFile = recoveryCtx.recovery.readFiles.get(fileKey);
+        if (recoveryFile !== undefined && recoveryFile.fileSignature !== input.fileSignature) {
+          recoveryCtx.recovery.readFiles.delete(fileKey);
+        } else if (recoveryFile !== undefined) {
+          const priorEpochIntervals = recoveryFile.seenIntervals.filter(
+            (interval) => interval.seenInEpoch < recoveryCtx.epoch,
+          );
+          if (
+            isRangeCovered(priorEpochIntervals, input.startLine, input.endLine) &&
+            (isRangeCovered(recoveryFile.recoveredIntervals, input.startLine, input.endLine) ||
+              (runState?.consecutiveUnproductiveActions ?? 0) > 0)
+          ) {
+            const action = input.force ? "forced re-read" : "repeated read";
+            noteRepeatedRead(
+              input.runKey,
+              input.force,
+              `${action} of ${input.displayPath}:L${input.startLine}-L${input.endLine}`,
+              recoveryCtx.recovery,
+            );
+          }
+        }
+      }
+      return { deduplicated: false };
+    }
 
     const action = input.force ? "forced re-read" : "repeated read";
-    const warning = noteRepeatedRead(
-      input.runKey,
-      input.force,
-      `${action} of ${input.displayPath}:L${input.startLine}-L${input.endLine}`,
-    );
+    const warning =
+      input.deferStallTracking === true
+        ? ""
+        : noteRepeatedRead(
+            input.runKey,
+            input.force,
+            `${action} of ${input.displayPath}:L${input.startLine}-L${input.endLine}`,
+            getRecoveryContext(input, input.runKey !== undefined)?.recovery,
+          );
     if (input.force === true) return { deduplicated: false };
 
     const source =
@@ -861,19 +1247,16 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
     }
     const threadId = input.threadId;
     const fileKey = normalizeFileKey(input.canonicalRoot, input.relPath);
+    const recoveryCtx = getRecoveryContext(input, true);
 
+    let wasInRawDedup = false;
     const cache = writableReadCaches(input);
     if (cache !== undefined) {
       const existing = cache.readSlices.get(fileKey);
       const intervals = existing?.fileSignature === input.fileSignature ? existing.intervals : [];
-      if (
-        input.runKey !== undefined &&
-        !intervals.some(
-          (range) => range.startLine <= input.startLine && input.endLine <= range.endLine,
-        )
-      ) {
-        resetStallProgress(getOrCreateRunState(input.runKey));
-      }
+      wasInRawDedup = intervals.some(
+        (range) => range.startLine <= input.startLine && input.endLine <= range.endLine,
+      );
       cache.readSlices.set(fileKey, {
         fileSignature: input.fileSignature,
         intervals: coalesceIntervals(intervals, {
@@ -882,6 +1265,60 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
           recordedRunKey: input.runKey,
         }),
       });
+    }
+
+    let wasCoveredInPriorEpoch = false;
+    if (recoveryCtx !== undefined) {
+      const existingRecovery = recoveryCtx.recovery.readFiles.get(fileKey);
+      if (
+        existingRecovery === undefined ||
+        existingRecovery.fileSignature !== input.fileSignature
+      ) {
+        recoveryCtx.recovery.readFiles.set(fileKey, {
+          fileSignature: input.fileSignature,
+          seenIntervals: [
+            {
+              startLine: input.startLine,
+              endLine: input.endLine,
+              seenInEpoch: recoveryCtx.epoch,
+            },
+          ],
+          recoveredIntervals: [],
+        });
+      } else {
+        const priorEpochIntervals = existingRecovery.seenIntervals.filter(
+          (interval) => interval.seenInEpoch < recoveryCtx.epoch,
+        );
+        wasCoveredInPriorEpoch = isRangeCovered(
+          priorEpochIntervals,
+          input.startLine,
+          input.endLine,
+        );
+        if (wasCoveredInPriorEpoch) {
+          existingRecovery.recoveredIntervals = capIntervals(
+            coalesceIntervals(existingRecovery.recoveredIntervals, {
+              startLine: input.startLine,
+              endLine: input.endLine,
+            }),
+          );
+        } else {
+          existingRecovery.seenIntervals = coalesceEpochIntervals(existingRecovery.seenIntervals, {
+            startLine: input.startLine,
+            endLine: input.endLine,
+            seenInEpoch: recoveryCtx.epoch,
+          });
+        }
+        recoveryCtx.recovery.readFiles.set(fileKey, existingRecovery);
+      }
+    }
+
+    if (
+      input.deferStallTracking !== true &&
+      input.runKey !== undefined &&
+      !wasInRawDedup &&
+      !wasCoveredInPriorEpoch
+    ) {
+      resetStallProgress(getOrCreateRunState(input.runKey), recoveryCtx?.recovery);
     }
 
     if (threadId !== undefined) {
@@ -987,6 +1424,14 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
     }
   };
 
+  const resetRunStallForThread = (threadId: ThreadId | string): void => {
+    for (const [key, entry] of runStates.entries()) {
+      if (!runKeyBelongsToThread(key, threadId)) continue;
+      resetStallProgress(entry, entry.recovery);
+      entry.lastSessionRecovery = undefined;
+    }
+  };
+
   const consumeCompactionLedger = (
     threadId: ThreadId | string,
     compactionMarkerKey: string,
@@ -997,6 +1442,16 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
       return undefined;
     }
     ledger.lastConsumedCompactionMarkerKey = compactionMarkerKey;
+    ledger.compactionEpoch += 1;
+    for (const recovery of ledger.sessionRecovery.values()) {
+      recovery.compactedStreak = {
+        epoch: ledger.compactionEpoch,
+        consecutiveUnproductiveActions: recovery.consecutiveUnproductiveActions,
+        stalled: recovery.stalled,
+        stallReason: recovery.stallReason,
+        consumedByRunKey: undefined,
+      };
+    }
     ledger.sessionCaches.clear();
     clearRunDedupForThread(threadId);
     return renderCompactionLedger(ledger.files);
@@ -1008,8 +1463,11 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
       ledger.files.clear();
       ledger.lastConsumedCompactionMarkerKey = undefined;
       ledger.sessionCaches.clear();
+      ledger.sessionRecovery.clear();
+      ledger.compactionEpoch = 0;
     }
     clearRunDedupForThread(threadId);
+    resetRunStallForThread(threadId);
   };
 
   const syncThreadContextBoundary = (
@@ -1022,14 +1480,18 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
       const created = getOrCreateThreadLedger(threadId);
       created.lastContextBoundaryOrdinal = boundaryOrdinal;
       clearRunDedupForThread(threadId);
+      resetRunStallForThread(threadId);
       return;
     }
     if (boundaryOrdinal > ledger.lastContextBoundaryOrdinal) {
       ledger.files.clear();
       ledger.lastConsumedCompactionMarkerKey = undefined;
       ledger.sessionCaches.clear();
+      ledger.sessionRecovery.clear();
+      ledger.compactionEpoch = 0;
       ledger.lastContextBoundaryOrdinal = boundaryOrdinal;
       clearRunDedupForThread(threadId);
+      resetRunStallForThread(threadId);
     }
   };
 
@@ -1136,11 +1598,160 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
     runState.delegatedRole = role;
   };
 
+  const recordClippedEvidence = (
+    recovery: SessionRecoveryState | undefined,
+    epoch: number,
+    clippedEvidence: ReadonlyArray<ClippedReadEvidence> | undefined,
+  ): void => {
+    if (recovery === undefined || clippedEvidence === undefined || clippedEvidence.length === 0) {
+      return;
+    }
+    for (const item of clippedEvidence) {
+      if (item.startLine < 1) continue;
+      const prefixLength = parseClippedPrefixLength(item.fingerprint);
+      if (prefixLength === undefined) continue;
+      const key = makeClippedReadKey(item.canonicalRoot, item.relPath, item.startLine);
+      const prior = recovery.clippedReads.get(key);
+      if (prior === undefined || prior.fileSignature !== item.fileSignature) {
+        recovery.clippedReads.set(key, {
+          fileSignature: item.fileSignature,
+          maxPrefixLength: prefixLength,
+          seenInEpoch: epoch,
+          recoveredOnce: false,
+        });
+      } else if (prefixLength > prior.maxPrefixLength) {
+        recovery.clippedReads.set(key, {
+          fileSignature: prior.fileSignature,
+          maxPrefixLength: prefixLength,
+          seenInEpoch: epoch,
+          recoveredOnce: false,
+        });
+      } else if (prior.seenInEpoch < epoch) {
+        recovery.clippedReads.set(key, {
+          fileSignature: prior.fileSignature,
+          maxPrefixLength: prior.maxPrefixLength,
+          seenInEpoch: epoch,
+          recoveredOnce: true,
+        });
+      }
+    }
+  };
+
+  const recordReadInvocation = (input: RecordReadInvocationInput): ReadInvocationVerdict => {
+    if (input.runKey === undefined) {
+      return {
+        blocked: false,
+        consecutiveUnproductiveActions: 0,
+        warning: undefined,
+        reason: undefined,
+      };
+    }
+    const runState = getOrCreateRunState(input.runKey);
+    const recoveryCtx = getRecoveryContext(input, true);
+    const recovery = recoveryCtx?.recovery;
+    const epoch = recoveryCtx?.epoch ?? 0;
+    syncRunStateFromRecovery(input.runKey, runState, recovery, epoch);
+    if (input.outcome === "fresh") {
+      resetStallProgress(runState, recovery);
+      recordClippedEvidence(recovery, epoch, input.clippedEvidence);
+      return {
+        blocked: false,
+        consecutiveUnproductiveActions: 0,
+        warning: undefined,
+        reason: undefined,
+      };
+    }
+    if (input.outcome === "recovery_first" || input.outcome === "neutral") {
+      if (input.outcome === "recovery_first") {
+        recordClippedEvidence(recovery, epoch, input.clippedEvidence);
+      }
+      return {
+        blocked: false,
+        consecutiveUnproductiveActions: runState.consecutiveUnproductiveActions,
+        warning: undefined,
+        reason: undefined,
+      };
+    }
+    const actionDescription = input.actionDescription ?? "repeated read";
+    runState.totalRepeatedReads += 1;
+    if (!input.force && input.deduplicated) {
+      runState.totalDeduplicatedReads += 1;
+    }
+    noteUnproductiveAction(runState, actionDescription, recovery);
+    const count = runState.consecutiveUnproductiveActions;
+    const blocked = count >= STALL_REPEAT_BLOCK_THRESHOLD;
+    if (!blocked) {
+      recordClippedEvidence(recovery, epoch, input.clippedEvidence);
+    }
+    return {
+      blocked,
+      consecutiveUnproductiveActions: count,
+      warning: count >= STALL_REPEAT_WARN_THRESHOLD ? formatStallWarning(count) : undefined,
+      reason: blocked ? formatStallBlock(count, actionDescription) : undefined,
+    };
+  };
+
   const recordSearchAction = (input: RecordSearchActionInput): RunStallStatus => {
     if (input.runKey === undefined) {
       return formatRunStallStatus(undefined);
     }
     const runState = getOrCreateRunState(input.runKey);
+    const recoveryCtx = getRecoveryContext(
+      { runKey: input.runKey, threadId: input.threadId, sessionKey: input.sessionKey },
+      true,
+    );
+    const recovery = recoveryCtx?.recovery;
+    const epoch = recoveryCtx?.epoch ?? 0;
+    syncRunStateFromRecovery(input.runKey, runState, recovery, epoch);
+
+    if (input.resultFingerprint !== undefined && recovery !== undefined) {
+      const signature = JSON.stringify([
+        normalizeProjectPathForComparison(input.canonicalRoot),
+        input.query,
+        input.path ?? "",
+        input.glob ?? "",
+        input.mode ?? "content",
+        input.literal === true,
+        input.caseSensitive === true,
+        input.contextLines ?? 0,
+        input.offset ?? input.cursor ?? 0,
+        input.limit ?? 0,
+      ]);
+      const prior = recovery.searchResults.get(signature);
+      if (prior === undefined || prior.fingerprint !== input.resultFingerprint) {
+        recovery.searchResults.set(signature, {
+          fingerprint: input.resultFingerprint,
+          seenInEpoch: epoch,
+          recoveredOnce: false,
+        });
+        resetStallProgress(runState, recovery);
+        return formatRunStallStatus(runState);
+      }
+      if (
+        prior.seenInEpoch < epoch &&
+        !prior.recoveredOnce &&
+        runState.consecutiveUnproductiveActions === 0
+      ) {
+        recovery.searchResults.set(signature, {
+          fingerprint: prior.fingerprint,
+          seenInEpoch: epoch,
+          recoveredOnce: true,
+        });
+        return formatRunStallStatus(runState);
+      }
+      recovery.searchResults.set(signature, {
+        fingerprint: prior.fingerprint,
+        seenInEpoch: epoch,
+        recoveredOnce: prior.recoveredOnce || prior.seenInEpoch < epoch,
+      });
+      noteUnproductiveAction(
+        runState,
+        `repeated search "${input.query.trim().slice(0, 60)}"`,
+        recovery,
+      );
+      return formatRunStallStatus(runState);
+    }
+
     const signature = [
       normalizeProjectPathForComparison(input.canonicalRoot),
       input.query.trim(),
@@ -1151,19 +1762,28 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
     const nextCount = (runState.recentActionCounts.get(signature) ?? 0) + 1;
     runState.recentActionCounts.set(signature, nextCount);
     if (nextCount >= 2) {
-      noteUnproductiveAction(runState, `repeated search "${input.query.trim().slice(0, 60)}"`);
+      noteUnproductiveAction(
+        runState,
+        `repeated search "${input.query.trim().slice(0, 60)}"`,
+        recovery,
+      );
     } else {
-      resetStallProgress(runState);
+      resetStallProgress(runState, recovery);
       runState.recentActionCounts.set(signature, 1);
     }
     return formatRunStallStatus(runState);
   };
 
-  const recordRunProgress = (runKey: string | undefined): void => {
+  const recordRunProgress = (runKey: string | undefined, identity?: ReadCacheIdentity): void => {
     if (runKey === undefined) return;
     const runState = runStates.peek(runKey);
+    if (identity !== undefined) {
+      const recovery = getRecoveryContext(identity, false)?.recovery;
+      resetStallProgress(runState, recovery);
+      return;
+    }
     if (runState !== undefined) {
-      resetStallProgress(runState);
+      resetStallProgress(runState, runState.lastSessionRecovery ?? runState.recovery);
     }
   };
 
@@ -1171,8 +1791,10 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
     formatRunStallStatus(runKey === undefined ? undefined : runStates.peek(runKey));
 
   return {
+    classifyReadSlice,
     checkReadSlice,
     recordReadSlice,
+    recordReadInvocation,
     checkLessonRead,
     recordLessonRead,
     invalidateLessonReads,
