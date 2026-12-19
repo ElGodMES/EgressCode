@@ -38,6 +38,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import { CommandPolicyCapabilityUnsupportedError } from "../CommandPolicy.ts";
+import { withInlineContext } from "../ContextHandoffDelivery.ts";
 import {
   ClaudeAgentSdkQueryRunnerError,
   ClaudeAppendSystemPromptFileError,
@@ -1117,7 +1118,15 @@ describe("orchestration v2 provider switching", () => {
           );
         } else {
           assert.equal(handoff.delivery?.status, "injected");
-          assert.equal((yield* Ref.get(capturedTurns)).at(-1)!.text, current);
+          assert.equal(
+            (yield* Ref.get(capturedTurns)).at(-1)!.text,
+            scenario === "screenshot-option-change-retry-native"
+              ? withInlineContext(
+                  `Note: the model was changed from ${CLAUDE_MODEL_SELECTION.model} to ${CLAUDE_MODEL_SELECTION.model} (contextWindow=1m).`,
+                  current,
+                )
+              : current,
+          );
           assert.include(
             yield* encodeJson(yield* Ref.get(injectedHistory)),
             "Original request with constraints",

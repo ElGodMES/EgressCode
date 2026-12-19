@@ -201,4 +201,21 @@ describe("deliveredModelSwitchNote", () => {
       "Note: the model was changed from a (effort=high) to a (effort=low).",
     );
   });
+
+  it("names an added option after an undelivered attempt on the same model", () => {
+    const previous = deliveredRun("first", 1, "claude-sonnet-4-6");
+    const undelivered = {
+      ...deliveredRun("undelivered", 2, "claude-sonnet-4-6", threadId, "failed"),
+      turn: null,
+    };
+    undelivered.run.modelSelection = {
+      ...selection("claude-sonnet-4-6"),
+      options: [{ id: "contextWindow", value: "1m" }],
+    };
+    expect(
+      note("claude-sonnet-4-6", [previous, undelivered], [{ id: "contextWindow", value: "1m" }]),
+    ).toBe(
+      "Note: the model was changed from claude-sonnet-4-6 to claude-sonnet-4-6 (contextWindow=1m).",
+    );
+  });
 });

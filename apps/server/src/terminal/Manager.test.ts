@@ -1,5 +1,6 @@
 import { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceRegistryHydration.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
@@ -341,8 +342,13 @@ const createManager = (
     }),
   );
 
-const layerWithHostPlatform = (platform: NodeJS.Platform) =>
-  Layer.succeed(HostProcess.Platform, platform);
+const layerWithHostPlatform = (
+  platform: NodeJS.Platform,
+  options?: { readonly posixPath?: boolean },
+) =>
+  options?.posixPath && platform !== "win32"
+    ? Layer.mergeAll(Layer.succeed(HostProcess.Platform, platform), NodePath.layerPosix)
+    : Layer.succeed(HostProcess.Platform, platform);
 
 function retainedHistory(text: string, maxLines: number, maxBytes = Infinity): string {
   const terminated = text.endsWith("\n");
@@ -2349,7 +2355,7 @@ it.layer(
       const { manager, ptyAdapter } = yield* createManager(5, {
         env: { SHELL: "/shell-fixture/Jane -Doe Smith/.local/bin/fish -l" },
       }).pipe(
-        Effect.provide(layerWithHostPlatform("darwin")),
+        Effect.provide(layerWithHostPlatform("darwin", { posixPath: true })),
         Effect.provideService(FileSystem.FileSystem, fixtureFs),
       );
 
@@ -2369,7 +2375,7 @@ it.layer(
       ]) {
         const { manager, ptyAdapter } = yield* createManager(5, {
           env: { SHELL: shell },
-        }).pipe(Effect.provide(layerWithHostPlatform("darwin")));
+        }).pipe(Effect.provide(layerWithHostPlatform("darwin", { posixPath: true })));
 
         yield* manager.open(openInput());
 
@@ -2443,7 +2449,7 @@ it.layer(
     Effect.gen(function* () {
       const { manager, ptyAdapter } = yield* createManager(5, {
         env: { ECCODE_TERMINAL_SHELL: ` ${shell} `, SHELL: "/bin/zsh" },
-      }).pipe(Effect.provide(layerWithHostPlatform(platform)));
+      }).pipe(Effect.provide(layerWithHostPlatform(platform, { posixPath: platform !== "win32" })));
 
       yield* manager.open(openInput());
 
