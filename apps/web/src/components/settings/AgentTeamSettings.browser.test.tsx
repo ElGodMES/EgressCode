@@ -19,7 +19,7 @@ import { page, userEvent } from "vite-plus/test/browser";
 import "~/index.css";
 import { deriveProviderInstanceEntries } from "../../providerInstances";
 import { render } from "../../../test/render";
-import { AgentTeamSettings } from "./AgentTeamSettings";
+import { AgentTeamEditor, AgentTeamSettings } from "./AgentTeamSettings";
 
 const claudeInstanceId = ProviderInstanceId.make("claude-primary");
 const codexInstanceId = ProviderInstanceId.make("codex-primary");
@@ -281,7 +281,6 @@ it("edits named teams independently at 300px and resets team defaults", async ()
   const resetPatch = state.onPatch.mock.calls.at(-1)?.[0] as Partial<UnifiedSettings> | undefined;
   expect(resetPatch?.agentRoles?.map(({ id }) => id)).toEqual([
     "orchestrator",
-    "planner",
     "coder",
     "reviewer",
   ]);
@@ -650,4 +649,249 @@ it("preserves explicit multi-provider team assignments alongside an OpenAI API i
   expect(screen.container.textContent).toContain("GPT-5.4");
   expect(screen.container.textContent).toContain("5.4 Mini");
   expect(screen.container.textContent).toContain("None");
+});
+
+it("hides built-in planner across legacy, assignment-only, and override editors while preserving saved legacy data and custom roles", async () => {
+  state.onPatch.mockReset();
+
+  const claudeSel = createModelSelection(claudeInstanceId, "claude-sonnet-4-6");
+  const codexSel = createModelSelection(codexInstanceId, "gpt-5.4");
+  const unavailablePlannerSel = createModelSelection(
+    ProviderInstanceId.make("retired-provider"),
+    "retired-planner",
+  );
+  const customPlannerRole: AgentRole = {
+    id: "custom-planner",
+    label: "Release Planner",
+    prompt: "Coordinate release windows.",
+  };
+  const legacyRoles: ReadonlyArray<AgentRole> = [
+    ...DEFAULT_AGENT_ROLES.map((role) =>
+      role.id === "planner"
+        ? {
+            ...role,
+            prompt: "Legacy custom planner prompt.",
+            fallbackModelSelection: codexSel,
+          }
+        : role,
+    ),
+    customPlannerRole,
+  ];
+  const legacyTeams: ReadonlyArray<AgentTeam> = [
+    {
+      id: "team1",
+      label: "Team 1",
+      assignments: {
+        orchestrator: codexSel,
+        planner: unavailablePlannerSel,
+        coder: claudeSel,
+        reviewer: codexSel,
+        "custom-planner": claudeSel,
+      },
+    },
+    {
+      id: "team2",
+      label: "Team 2",
+      assignments: {
+        orchestrator: claudeSel,
+        planner: codexSel,
+        coder: codexSel,
+      },
+    },
+  ];
+
+  // 1. Legacy saved team in Settings: hides built-in Planner, ignores its unavailable model & custom
+  // prompt for readiness/prompt-reset, preserves its data & indices across unrelated edits, and
+  // keeps custom roles visible.
+  {
+    function ControlledLegacyTeamSettings() {
+      const [settings, setSettings] = useState<UnifiedSettings>(() => ({
+        ...DEFAULT_UNIFIED_SETTINGS,
+        agentRoles: legacyRoles,
+        agentRoleAssignments: legacyTeams[0]!.assignments,
+        agentTeams: legacyTeams,
+      }));
+      state.onPatch.mockImplementation((patch: Partial<UnifiedSettings>) => {
+        setSettings((prev) => ({
+          ...prev,
+          ...(patch.agentRoles !== undefined ? { agentRoles: patch.agentRoles } : {}),
+          ...(patch.agentRoleAssignments !== undefined
+            ? { agentRoleAssignments: patch.agentRoleAssignments }
+            : {}),
+          ...(patch.agentTeams !== undefined ? { agentTeams: patch.agentTeams } : {}),
+        }));
+      });
+      return (
+        <AgentTeamSettings
+          entries={entries}
+          providers={providers}
+          settings={settings}
+          environmentId={null}
+          scopeKey="legacy-planner-scope"
+          mixed={false}
+          modelDisabledReason={(instanceId) =>
+            instanceId === unavailablePlannerSel.instanceId ? "Unavailable provider" : null
+          }
+        />
+      );
+    }
+
+    await using _screen = await render(<ControlledLegacyTeamSettings />);
+
+    await expect.element(page.getByText("All roles ready")).toBeVisible();
+    await expect
+      .element(page.getByRole("textbox", { name: "Planner role name", exact: true }))
+      .not.toBeInTheDocument();
+    await expect
+      .element(page.getByRole("button", { name: /^Team 1 Planner model\b/ }))
+      .not.toBeInTheDocument();
+    await expect
+      .element(page.getByRole("button", { name: "Use default role prompts", exact: true }))
+      .not.toBeInTheDocument();
+    await expect
+      .element(page.getByRole("textbox", { name: "Release Planner role name", exact: true }))
+      .toBeVisible();
+
+    // Rename Coder (index 2 in roles because hidden planner is at index 1) and verify indices + legacy planner survive.
+    const coderInput = page.getByRole("textbox", { name: "Coder role name", exact: true });
+    await coderInput.fill("Builder");
+    await page.getByRole("textbox", { name: "Orchestrator role name", exact: true }).click();
+    await expect
+      .poll(() =>
+        state.onPatch.mock.calls.some((call) =>
+          (call[0] as Partial<UnifiedSettings>).agentRoles?.some(
+            (role) => role.id === "coder" && role.label === "Builder",
+          ),
+        ),
+      )
+      .toBe(true);
+
+    const renamePatch = state.onPatch.mock.calls.at(-1)?.[0] as Partial<UnifiedSettings>;
+    expect(renamePatch.agentRoles?.map((role) => role.id)).toEqual([
+      "orchestrator",
+      "planner",
+      "coder",
+      "reviewer",
+      "custom-planner",
+    ]);
+    expect(renamePatch.agentRoles?.[1]).toMatchObject({
+      id: "planner",
+      label: "Planner",
+      prompt: "Legacy custom planner prompt.",
+      fallbackModelSelection: codexSel,
+    });
+    expect(renamePatch.agentTeams?.[0]?.assignments.planner).toEqual(unavailablePlannerSel);
+    expect(renamePatch.agentTeams?.[1]?.assignments.planner).toEqual(codexSel);
+    expect(renamePatch.agentRoleAssignments?.planner).toEqual(unavailablePlannerSel);
+
+    // Edit Reviewer instructions (index 3 in roles) and verify hidden planner is untouched.
+    await page
+      .getByRole("textbox", { name: "Reviewer instructions", exact: true })
+      .fill("Audit diff carefully.");
+    await page.getByRole("textbox", { name: "Orchestrator role name", exact: true }).click();
+    const promptPatch = state.onPatch.mock.calls.at(-1)?.[0] as Partial<UnifiedSettings>;
+    expect(promptPatch.agentRoles?.[1]?.prompt).toBe("Legacy custom planner prompt.");
+    expect(promptPatch.agentRoles?.[3]).toMatchObject({
+      id: "reviewer",
+      prompt: "Audit diff carefully.",
+    });
+
+    // "Use default role prompts" resets visible built-in Reviewer while preserving hidden legacy Planner prompt.
+    await page.getByRole("button", { name: "Use default role prompts", exact: true }).click();
+    const resetPromptsPatch = state.onPatch.mock.calls.at(-1)?.[0] as Partial<UnifiedSettings>;
+    expect(resetPromptsPatch.agentRoles?.[1]?.prompt).toBe("Legacy custom planner prompt.");
+    expect(resetPromptsPatch.agentRoles?.[3]?.prompt).toBe(
+      DEFAULT_AGENT_ROLES.find((role) => role.id === "reviewer")?.prompt,
+    );
+
+    // Removing Builder leaves hidden legacy planner intact and offers "+ Coder" without "+ Planner".
+    await page.getByRole("button", { name: "Remove Builder", exact: true }).click();
+    const removePatch = state.onPatch.mock.calls.at(-1)?.[0] as Partial<UnifiedSettings>;
+    expect(removePatch.agentRoles?.map((role) => role.id)).toEqual([
+      "orchestrator",
+      "planner",
+      "reviewer",
+      "custom-planner",
+    ]);
+    expect(removePatch.agentTeams?.[0]?.assignments.planner).toEqual(unavailablePlannerSel);
+    await expect.element(page.getByRole("button", { name: "Coder", exact: true })).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Planner", exact: true }))
+      .not.toBeInTheDocument();
+
+    // Reset restores defaults without built-in planner and clears dirty state.
+    const resetButton = page.getByRole("button", { name: "agent team" });
+    await expect.element(resetButton).toBeVisible();
+    await resetButton.click();
+    const resetPatch = state.onPatch.mock.calls.at(-1)?.[0] as Partial<UnifiedSettings>;
+    expect(resetPatch.agentRoles?.map((role) => role.id)).toEqual([
+      "orchestrator",
+      "coder",
+      "reviewer",
+    ]);
+    expect(resetPatch.agentRoleAssignments).toEqual({});
+    expect(resetPatch.agentTeams).toEqual([
+      { id: "team1", label: "Team 1", assignments: {} },
+      { id: "team2", label: "Team 2", assignments: {} },
+    ]);
+    await expect.element(page.getByRole("button", { name: "agent team" })).not.toBeInTheDocument();
+    await expect
+      .element(page.getByRole("button", { name: "Planner", exact: true }))
+      .not.toBeInTheDocument();
+  }
+
+  // 2. Assignment-only planner in a thread-override AgentTeamEditor: stays hidden, ignored for
+  // readiness, no "+ Planner" preset, and preserved when an unrelated role assignment changes.
+  {
+    const onOverrideUpdate = vi.fn();
+    const rolesWithoutPlanner = DEFAULT_AGENT_ROLES.filter((role) => role.id !== "planner");
+    const overrideTeams: ReadonlyArray<AgentTeam> = [
+      {
+        id: "team1",
+        label: "Thread Team",
+        assignments: {
+          orchestrator: codexSel,
+          planner: unavailablePlannerSel,
+          coder: claudeSel,
+          reviewer: codexSel,
+        },
+      },
+    ];
+
+    await using _editorScreen = await render(
+      <AgentTeamEditor
+        entries={entries}
+        providers={providers}
+        settings={DEFAULT_UNIFIED_SETTINGS}
+        environmentId={null}
+        scopeKey="thread-override-scope"
+        roles={rolesWithoutPlanner}
+        teams={overrideTeams}
+        mixed={false}
+        modelDisabledReason={(instanceId) =>
+          instanceId === unavailablePlannerSel.instanceId ? "Unavailable provider" : null
+        }
+        update={onOverrideUpdate}
+      />,
+    );
+
+    await expect.element(page.getByText("All roles ready")).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: /^Thread Team Planner model\b/ }))
+      .not.toBeInTheDocument();
+    await expect
+      .element(page.getByRole("button", { name: "Planner", exact: true }))
+      .not.toBeInTheDocument();
+
+    await page.getByRole("button", { name: "Clear Thread Team Coder model", exact: true }).click();
+    expect(onOverrideUpdate).toHaveBeenCalledTimes(1);
+    const overridePatch = onOverrideUpdate.mock.calls[0]?.[0] as {
+      readonly agentTeams?: ReadonlyArray<AgentTeam>;
+    };
+    expect(overridePatch.agentTeams?.[0]?.assignments).toEqual({
+      orchestrator: codexSel,
+      planner: unavailablePlannerSel,
+      reviewer: codexSel,
+    });
+  }
 });

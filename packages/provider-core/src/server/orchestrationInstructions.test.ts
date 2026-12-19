@@ -391,6 +391,14 @@ describe("EC orchestration instructions", () => {
       assert.include(text, "timeoutMs <= 150000");
       assert.include(
         text,
+        "use bounded `ec_ws_map`/`ec_ws_search`/`ec_ws_symbols`/`ec_ws_read`/`ec_ws_recent` reads yourself for surveys and planning",
+      );
+      assert.include(
+        text,
+        "Delegate a read-only survey teammate only when listed in the supplied roster.",
+      );
+      assert.notInclude(
+        text,
         'send read-only surveys to the assigned Planner via `delegate_task` with `role:"planner"`',
       );
       assert.notInclude(text, "route read-only codebase surveys to a leaf Inspector");

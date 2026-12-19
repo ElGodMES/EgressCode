@@ -39,7 +39,11 @@ import {
   type ServerProvider,
   type UnifiedSettings,
 } from "@egresscode/contracts";
-import { moveAgentTeam, sanitizeModelSelectionOptions } from "@egresscode/shared/agentTeamSend";
+import {
+  isRetiredTeamRoleId,
+  moveAgentTeam,
+  sanitizeModelSelectionOptions,
+} from "@egresscode/shared/agentTeamSend";
 import { createModelSelection, pickModelSelection } from "@egresscode/shared/model";
 import { useNavigate } from "@tanstack/react-router";
 import {
@@ -120,6 +124,14 @@ function copyAssignments(assignments: AgentRoleAssignments): Record<string, Mode
   return copy;
 }
 
+function copyVisibleAssignments(assignments: AgentRoleAssignments): Record<string, ModelSelection> {
+  const copy: Record<string, ModelSelection> = {};
+  for (const [roleId, selection] of Object.entries(assignments)) {
+    if (!isRetiredTeamRoleId(roleId)) copy[roleId] = selection;
+  }
+  return copy;
+}
+
 function prunedAssignments(
   assignments: AgentRoleAssignments,
   removedIds: ReadonlySet<string>,
@@ -153,6 +165,10 @@ function mirrorLegacyTeamFields(
 
 function defaultAgentTeams(): AgentTeam[] {
   return DEFAULT_AGENT_TEAMS.map((team) => ({ ...team, assignments: {} }));
+}
+
+function defaultTeamRoles(): AgentRole[] {
+  return DEFAULT_AGENT_ROLES.filter((role) => !isRetiredTeamRoleId(role.id));
 }
 
 function newTeamId(teams: ReadonlyArray<AgentTeam>): string {
@@ -189,14 +205,20 @@ export function AgentTeamEditor({
     ? teams.findIndex((team) => team.id === selectedTeam.id)
     : -1;
 
+  const visibleRoleEntries = roles
+    .map((role, roleIndex) => ({ role, roleIndex }))
+    .filter(({ role }) => !isRetiredTeamRoleId(role.id));
+
   const assignments = selectedTeam?.assignments ?? {};
-  const missingAssignments = roles.filter((role) => !assignments[role.id]).length;
-  const unavailableAssignments = Object.values(assignments).filter(
-    (selection) => modelDisabledReason(selection.instanceId, selection.model) !== null,
+  const missingAssignments = visibleRoleEntries.filter(({ role }) => !assignments[role.id]).length;
+  const unavailableAssignments = Object.entries(assignments).filter(
+    ([roleId, selection]) =>
+      !isRetiredTeamRoleId(roleId) &&
+      modelDisabledReason(selection.instanceId, selection.model) !== null,
   ).length;
 
   const assignmentOnlyRoles: ReadonlyArray<AgentRole> = Object.keys(selectedTeam?.assignments ?? {})
-    .filter((id) => roles.every((role) => role.id !== id))
+    .filter((id) => !isRetiredTeamRoleId(id) && roles.every((role) => role.id !== id))
     .map((id) => ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === id) ?? { id, label: id });
 
   const updateTeams = (nextTeams: ReadonlyArray<AgentTeam>, nextRoles = roles) => {
@@ -264,7 +286,7 @@ export function AgentTeamEditor({
       {
         id,
         label: source ? `${source.label} copy` : gt("New team"),
-        assignments: source ? copyAssignments(source.assignments) : {},
+        assignments: source ? copyVisibleAssignments(source.assignments) : {},
       },
     ]);
     setSelectedTeamId(id);
@@ -483,14 +505,19 @@ export function AgentTeamEditor({
           ) : null}
         </div>
       ) : null}
-      {(mixed ? [] : [...roles, ...assignmentOnlyRoles]).map((role, index) => {
-        const hasRoleDefinition = index < roles.length;
+      {(mixed
+        ? []
+        : [
+            ...visibleRoleEntries,
+            ...assignmentOnlyRoles.map((role) => ({ role, roleIndex: null as number | null })),
+          ]
+      ).map(({ role, roleIndex }) => {
         const assigned = selectedTeam?.assignments[role.id] ?? null;
         return (
           <div key={role.id} className="space-y-1.5 rounded-md border border-border/60 px-3 py-2.5">
             <div className="flex flex-wrap items-center gap-1.5">
               <div className="w-36 shrink-0">
-                {hasRoleDefinition ? (
+                {roleIndex !== null ? (
                   <Input
                     aria-label={gt("{role} role name", { role: role.label })}
                     size="compact"
@@ -501,7 +528,7 @@ export function AgentTeamEditor({
                       const label = event.target.value.trim();
                       if (label.length > 0 && label !== role.label) {
                         const next = roles.slice();
-                        next[index] = { ...role, label };
+                        next[roleIndex] = { ...role, label };
                         setRoles(next);
                       }
                     }}
@@ -541,20 +568,20 @@ export function AgentTeamEditor({
                     <T>Clear</T>
                   </Button>
                 ) : null}
-                {hasRoleDefinition ? (
+                {roleIndex !== null ? (
                   <Button
                     variant="ghost"
                     size="icon-xs"
                     disabled={readOnly}
                     aria-label={gt("Remove {role}", { role: role.label })}
-                    onClick={() => setRoles(roles.filter((r) => r.id !== role.id))}
+                    onClick={() => setRoles(roles.filter((_, idx) => idx !== roleIndex))}
                   >
                     <XIcon className="size-3.5" />
                   </Button>
                 ) : null}
               </div>
             </div>
-            {hasRoleDefinition ? (
+            {roleIndex !== null ? (
               <Textarea
                 aria-label={gt("{role} instructions", { role: role.label })}
                 disabled={readOnly}
@@ -568,7 +595,7 @@ export function AgentTeamEditor({
                   if (prompt !== (role.prompt ?? "").replace(/\r\n?/gu, "\n")) {
                     const next = roles.slice();
                     const { prompt: _previousPrompt, ...roleWithoutPrompt } = role;
-                    next[index] = prompt.trim() ? { ...role, prompt } : roleWithoutPrompt;
+                    next[roleIndex] = prompt.trim() ? { ...role, prompt } : roleWithoutPrompt;
                     setRoles(next);
                   }
                 }}
@@ -602,8 +629,9 @@ export function AgentTeamEditor({
               <PlusIcon className="size-3.5" />
               <T>Add role</T>
             </Button>
-            {DEFAULT_AGENT_ROLES.filter((preset) =>
-              roles.every((role) => role.id !== preset.id),
+            {DEFAULT_AGENT_ROLES.filter(
+              (preset) =>
+                !isRetiredTeamRoleId(preset.id) && roles.every((role) => role.id !== preset.id),
             ).map((preset) => (
               <Button
                 key={preset.id}
@@ -616,7 +644,7 @@ export function AgentTeamEditor({
                 {preset.label}
               </Button>
             ))}
-            {roles.some((role) => {
+            {visibleRoleEntries.some(({ role }) => {
               const preset = ALL_BUILT_IN_AGENT_ROLES.find((candidate) => candidate.id === role.id);
               return preset !== undefined && (role.prompt ?? "") !== (preset.prompt ?? "");
             }) ? (
@@ -627,6 +655,7 @@ export function AgentTeamEditor({
                 onClick={() =>
                   setRoles(
                     roles.map((role) => {
+                      if (isRetiredTeamRoleId(role.id)) return role;
                       const preset = ALL_BUILT_IN_AGENT_ROLES.find(
                         (candidate) => candidate.id === role.id,
                       );
@@ -789,6 +818,8 @@ export function AgentTeamSettings({
 
   const roles = settings.agentRoles;
   const teams = settings.agentTeams;
+  const defaultRoles = defaultTeamRoles();
+  const visibleRoles = roles.filter((role) => !isRetiredTeamRoleId(role.id));
   const adaptive: AdaptiveExecutionSettings =
     settings.adaptiveExecution ?? DEFAULT_ADAPTIVE_EXECUTION_SETTINGS;
   const dirty =
@@ -799,12 +830,12 @@ export function AgentTeamSettings({
       return (
         team.id !== preset?.id ||
         team.label !== preset.label ||
-        Object.keys(team.assignments).length > 0
+        Object.keys(team.assignments).some((roleId) => !isRetiredTeamRoleId(roleId))
       );
     }) ||
-    roles.length !== DEFAULT_AGENT_ROLES.length ||
-    roles.some((role, i) => {
-      const preset = DEFAULT_AGENT_ROLES[i];
+    visibleRoles.length !== defaultRoles.length ||
+    visibleRoles.some((role, i) => {
+      const preset = defaultRoles[i];
       return (
         role.id !== preset?.id ||
         role.label !== preset.label ||
@@ -885,7 +916,7 @@ export function AgentTeamSettings({
               ariaLabel={gt("agent team")}
               onClick={() =>
                 updateSettings({
-                  agentRoles: [...DEFAULT_AGENT_ROLES],
+                  agentRoles: defaultTeamRoles(),
                   agentRoleAssignments: {},
                   agentTeams: defaultAgentTeams(),
                 })

@@ -779,8 +779,21 @@ describe("ServerSettings agentRoles across versions", () => {
     expect(orchestrator).toContain("Known small change");
     expect(orchestrator).toContain("Multi-slice or unknown scope");
     expect(orchestrator).toContain(
-      "1 upfront Planner pass (<=3 disjoint items) -> Coder -> Reviewer.",
+      "plan directly with bounded ec_ws_* reads (<=3 disjoint items) -> Coder -> Reviewer.",
     );
+    expect(orchestrator).not.toContain("1 upfront Planner pass");
+    expect(
+      normalizeAgentRoles([
+        {
+          id: "orchestrator",
+          label: "Orchestrator",
+          prompt: orchestrator.replace(
+            "plan directly with bounded ec_ws_* reads (<=3 disjoint items) -> Coder -> Reviewer.",
+            "1 upfront Planner pass (<=3 disjoint items) -> Coder -> Reviewer.",
+          ),
+        },
+      ])[0]?.prompt,
+    ).toBe(orchestrator);
     expect(orchestrator).not.toMatch(/\bgpt-[\w.-]+|\bgemini-[\w.-]+|\bclaude-[\w.-]+/i);
     expect(orchestrator).toContain('ec_checklist(action:"extend_cap")');
 

@@ -429,7 +429,7 @@ describe("Agent Team Send Plan", () => {
     const coderAcpEmpty = createModelSelection(acpEmptyId, "devin-smart", [
       { id: "mode", value: "smart" },
     ]);
-    const plannerAcpRegistryEmpty = createModelSelection(acpRegistryEmptyId, "default", [
+    const architectAcpRegistryEmpty = createModelSelection(acpRegistryEmptyId, "default", [
       { id: "mode", value: "smart" },
     ]);
     const designerAcpTyped = createModelSelection(acpTypedId, "devin-typed", [
@@ -446,7 +446,7 @@ describe("Agent Team Send Plan", () => {
     const plan = buildAgentTeamSendPlan({
       selections: [
         mockSelections[0]!,
-        plannerAcpRegistryEmpty,
+        architectAcpRegistryEmpty,
         coderAcpEmpty,
         designerAcpTyped,
         reviewerAcpUndef,
@@ -457,7 +457,7 @@ describe("Agent Team Send Plan", () => {
       messageText: "Review the PR",
       roleAssignments: new Map([
         ["orchestrator", mockSelections[0]!],
-        ["planner", plannerAcpRegistryEmpty],
+        ["architect", architectAcpRegistryEmpty],
         ["coder", coderAcpEmpty],
         ["designer", designerAcpTyped],
         ["reviewer", reviewerAcpUndef],
@@ -474,7 +474,7 @@ describe("Agent Team Send Plan", () => {
       '- Coder (ACP Empty): providerInstanceId "acp-empty-inst", model "devin-smart", options [{"id":"mode","value":"smart"}].',
     );
     expect(plan?.leadPrompt).toContain(
-      '- Planner (Devin): providerInstanceId "acp-registry-empty-inst", model "default", options [{"id":"mode","value":"smart"}].',
+      '- Architect (Devin): providerInstanceId "acp-registry-empty-inst", model "default", options [{"id":"mode","value":"smart"}].',
     );
     expect(plan?.leadPrompt).toContain(
       '- Designer (ACP Typed): providerInstanceId "acp-typed-inst", model "devin-typed", options [{"id":"mode","value":"smart"}].',
@@ -489,7 +489,7 @@ describe("Agent Team Send Plan", () => {
     expect(plan?.leadPrompt).not.toContain("drop-me");
   });
 
-  it("routes read-only probes to the assigned Planner", () => {
+  it("omits legacy Planner routing and roster entries while keeping direct Orchestrator planning", () => {
     const plan = buildAgentTeamSendPlan({
       selections: [mockSelections[0]!, mockSelections[1]!],
       providerInstanceEntries: mockEntries,
@@ -501,12 +501,16 @@ describe("Agent Team Send Plan", () => {
       roles: DEFAULT_AGENT_ROLES,
     });
     expect(plan?.leadPrompt).toMatch(
-      /Multi-slice or unknown scope.*1 upfront Planner pass \(<=3 disjoint items\)/i,
+      /Multi-slice or unknown scope.*plan directly with bounded ec_ws_\* reads \(<=3 disjoint items\)/i,
     );
+    expect(plan?.leadPrompt).not.toContain("1 upfront Planner pass");
     expect(plan?.leadPrompt).not.toContain('role "inspector".');
-    expect(plan?.leadPrompt).toContain(
+    expect(plan?.leadPrompt).not.toContain(
       'Delegate read-only surveys to the assigned Planner with role "planner".',
     );
+    expect(plan?.leadPrompt).not.toContain("Teammates:");
+    expect(plan?.leadPrompt).not.toContain("- Planner (");
+    expect(plan?.leadPrompt).not.toContain("- Teammate (");
   });
 
   it("syncs known legacy prompts without appending Inspector", () => {

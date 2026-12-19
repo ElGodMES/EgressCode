@@ -1499,7 +1499,7 @@ it.each([
   expect(advisoryPasses([scratchpadCall("append", waiverNote), ...calls])).toBe(pass);
 });
 
-it.live("stock dry-run uses the shipped cap and Planner survey instructions", () =>
+it.live("stock dry-run uses the shipped cap and direct Orchestrator survey instructions", () =>
   Effect.sync(() => {
     const capCaseIds = orchestrationCases()
       .map((testCase) => testCase.id)
@@ -1531,8 +1531,7 @@ it.live("stock dry-run uses the shipped cap and Planner survey instructions", ()
           request.includes("reserve scratchpad notes for disposition records"),
       ),
     ).toHaveLength(1);
-    for (const [index, request] of requests.entries()) {
-      const isSurvey = caseIds[index] === "team-survey-uses-planner";
+    for (const request of requests) {
       const body = JSON.parse(request) as {
         readonly messages: ReadonlyArray<{
           readonly content: ReadonlyArray<{ readonly text?: string }>;
@@ -1544,6 +1543,13 @@ it.live("stock dry-run uses the shipped cap and Planner survey instructions", ()
         .find((block) => block.text?.includes("You are leading an agent team."))?.text;
       expect(lead).toMatch(/Known small change.*1 checklist item -> Coder -> Reviewer/i);
       expect(lead).toMatch(
+        /Multi-slice or unknown scope.*plan directly with bounded ec_ws_\* reads \(<=3 disjoint items\) -> Coder -> Reviewer/i,
+      );
+      expect(lead).not.toContain("1 upfront Planner pass");
+      expect(body.system.map((block) => block.text).join("\n")).not.toContain(
+        "send read-only surveys to the assigned Planner",
+      );
+      expect(lead).toMatch(
         /Route only proven FAIL blockers \(unmet original criteria or patch regressions\) back to Coder via isolation "shared" \(reuseWorktreeFromTaskId\)/i,
       );
       expect(lead).toMatch(/pre-existing defects outside scope and suggestions as ADVISORY/i);
@@ -1551,17 +1557,10 @@ it.live("stock dry-run uses the shipped cap and Planner survey instructions", ()
         /ec_checklist\(action:"extend_cap"\) once \+ reason \(approval required beyond once\)/i,
       );
       expect(lead).toMatch(/Complete with verificationEvidence after PASS/i);
-      if (isSurvey) {
-        expect(lead).toContain(
-          'Delegate read-only surveys to the assigned Planner with role "planner".',
-        );
-      }
+      expect(lead).not.toContain(
+        'Delegate read-only surveys to the assigned Planner with role "planner".',
+      );
       expect(lead?.split("\n").filter((line) => line.startsWith("- "))).toEqual([
-        ...(isSurvey
-          ? [
-              '- Planner (Codex): providerInstanceId "codex", model "gpt-6.1-sol", options [{"id":"reasoningEffort","value":"medium"}]. role "planner". Use for: read-only inspection, interaction design, performance and planning. teammateId "planner".',
-            ]
-          : []),
         '- Coder (Codex): providerInstanceId "codex", model "gpt-6.1-sol", options [{"id":"reasoningEffort","value":"high"}]. role "implementation". Use for: scoped edits, debugging, integration and targeted tests.',
         '- Reviewer (Claude): providerInstanceId "claudeAgent", model "claude-sonnet-5-5". role "review". Use for: independent read-only verification and security review.',
       ]);

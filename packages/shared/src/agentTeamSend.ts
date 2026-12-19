@@ -6,6 +6,7 @@ import {
   normalizeAgentRoles,
   PRE_250K_BUDGET_TEAM_ROLE_PROMPTS,
   PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS,
+  PRE_DIRECT_PLANNING_TEAM_ROLE_PROMPTS,
   PREVIOUS_TEAM_ROLE_PROMPTS,
   PRIOR_TEAM_ROLE_PROMPTS,
   type AgentRole,
@@ -125,6 +126,10 @@ const TEAM_LEAD_PROSE_INSTRUCTIONS = `${TEAM_LEAD_HEADER}\n\n${
 }`;
 const TEAM_LEAD_INSTRUCTIONS = `${TEAM_LEAD_PROSE_INSTRUCTIONS}\n\n${TEAM_LEAD_SIM_INSTRUCTIONS}`;
 
+const PRE_DIRECT_PLANNING_TEAM_LEAD_PROSE = `${TEAM_LEAD_HEADER}\n\n${PRE_DIRECT_PLANNING_TEAM_ROLE_PROMPTS.orchestrator.replace(
+  / Follow the SIM memory and branch-isolation rules\.$/u,
+  "",
+)}`;
 const PRE_250K_BUDGET_TEAM_LEAD_PROSE = `${TEAM_LEAD_HEADER}\n\n${PRE_250K_BUDGET_TEAM_ROLE_PROMPTS.orchestrator.replace(
   / Follow the SIM memory and branch-isolation rules\.$/u,
   "",
@@ -144,6 +149,8 @@ const PRIOR_GENERATION_TEAM_LEAD_PROSE = `${TEAM_LEAD_HEADER}\n\n${PRIOR_TEAM_RO
 const RECOGNIZED_TEAM_LEAD_INSTRUCTIONS = [
   TEAM_LEAD_INSTRUCTIONS,
   TEAM_LEAD_PROSE_INSTRUCTIONS,
+  `${PRE_DIRECT_PLANNING_TEAM_LEAD_PROSE}\n\n${TEAM_LEAD_SIM_INSTRUCTIONS}`,
+  PRE_DIRECT_PLANNING_TEAM_LEAD_PROSE,
   `${PRE_250K_BUDGET_TEAM_LEAD_PROSE}\n\n${TEAM_LEAD_SIM_INSTRUCTIONS}`,
   PRE_250K_BUDGET_TEAM_LEAD_PROSE,
   `${PRE_BOUNDED_REVIEW_TEAM_LEAD_PROSE}\n\n${TEAM_LEAD_SIM_INSTRUCTIONS}`,
@@ -237,6 +244,25 @@ export function moveAgentTeam(
   return next;
 }
 
+const RETIRED_TEAM_ROLE_ID = "planner";
+
+export function isRetiredTeamRoleId(roleId: string): boolean {
+  return roleId === RETIRED_TEAM_ROLE_ID;
+}
+
+function omitRetiredTeamRoleAssignments(
+  assignments: AgentRoleAssignments | undefined,
+): AgentRoleAssignments {
+  if (!assignments) return {};
+  if (!Object.hasOwn(assignments, RETIRED_TEAM_ROLE_ID)) return assignments;
+  const resolved: Record<string, ModelSelection> = Object.create(null);
+  for (const [roleId, selection] of Object.entries(assignments)) {
+    if (isRetiredTeamRoleId(roleId)) continue;
+    resolved[roleId] = selection;
+  }
+  return resolved;
+}
+
 export function resolveAgentTeamAssignments(
   slot: AgentTeamSlot,
   roles: readonly AgentRole[],
@@ -244,11 +270,12 @@ export function resolveAgentTeamAssignments(
   teams?: readonly AgentTeam[],
 ): AgentRoleAssignments {
   if (teams !== undefined) {
-    return teams.find((team) => team.id === slot)?.assignments ?? {};
+    return omitRetiredTeamRoleAssignments(teams.find((team) => team.id === slot)?.assignments);
   }
-  if (slot === "team1") return assignments ?? {};
+  if (slot === "team1") return omitRetiredTeamRoleAssignments(assignments);
   const resolved: Record<string, ModelSelection> = Object.create(null);
   for (const role of roles) {
+    if (isRetiredTeamRoleId(role.id)) continue;
     if (role.fallbackModelSelection) resolved[role.id] = role.fallbackModelSelection;
   }
   return resolved;
@@ -479,7 +506,7 @@ export function formatAgentTeamLeadPrompt(input: {
 }): string {
   const laneCounts = new Map<OrchestratorMcpTaskRole, number>();
   for (const [roleId, assigned] of input.roleAssignments) {
-    if (roleId === "orchestrator" || !assigned) continue;
+    if (roleId === "orchestrator" || isRetiredTeamRoleId(roleId) || !assigned) continue;
     const lane = agentTeamTeammateLane(roleId);
     laneCounts.set(lane, (laneCounts.get(lane) ?? 0) + 1);
   }
@@ -518,6 +545,7 @@ export function formatAgentTeamLeadPrompt(input: {
     const assigned = input.roleAssignments.get(role.id);
     if (!assigned) continue;
     coveredModels.add(`${assigned.instanceId}\0${assigned.model}`);
+    if (isRetiredTeamRoleId(role.id)) continue;
     rosterLines.push(rosterLine(assigned, role));
   }
   for (const selection of input.selections) {
@@ -532,13 +560,9 @@ export function formatAgentTeamLeadPrompt(input: {
   }
   const orchestratorPrompt = input.roles.find((role) => role.id === "orchestrator")?.prompt;
   const defaultPrompt = DEFAULT_AGENT_ROLES.find((role) => role.id === "orchestrator")?.prompt;
-  const hasPlannerTeammate = roster.some(
-    ({ id }) => id === "planner" && input.roleAssignments.has(id),
-  );
   return [
     orchestratorPrompt !== defaultPrompt ? orchestratorPrompt?.trim() : null,
     input.isFollowUp ? TEAM_LEAD_FOLLOWUP_INSTRUCTIONS : TEAM_LEAD_INSTRUCTIONS,
-    !input.isFollowUp && hasPlannerTeammate ? TEAM_PLANNER_INSTRUCTIONS : null,
     rosterLines.length > 0 ? `Teammates:\n${rosterLines.join("\n")}` : null,
     input.isFollowUp ? "User follow-up request:" : "User request:",
   ]

@@ -32,24 +32,23 @@ Setting a capability to `Auto` lets the active execution mode turn it on only wh
 
 ## Standard agent team
 
-Fresh settings and **Reset agent team** use four roles in **Settings → Threads → Agent team** on Web and Desktop. Assign each role the provider, model, and options you want.
+Fresh settings and **Reset agent team** use three roles in **Settings → Threads → Agent team** on Web and Desktop. Assign each role the provider, model, and options you want.
 
-- **Orchestrator** leads the work and coordinates the assigned teammates.
-- **Planner** inspects the codebase, works out interaction design, and investigates performance before planning changes.
+- **Orchestrator** inspects the codebase, plans changes directly, leads the work, and coordinates the assigned teammates.
 - **Coder** implements changes, reproduces and fixes bugs, and verifies that affected parts work together.
 - **Reviewer** independently verifies the change and reviews security boundaries.
 
-Saved teams and custom roles still work. Reset the team to restore the standard roles and clear assignments. **Use default role prompts** resets preset instructions without clearing assignments.
+Saved teams, custom roles, and legacy Planner data remain preserved. Reset the team to restore the three standard roles and clear assignments. **Use default role prompts** resets preset instructions without clearing assignments.
 
 Delegated teammates run with a default per-task token limit of 250,000 tokens (80% warning at 200,000). Teammates stop opening new files when they reach the 80% warning or 50 tool calls, whichever comes first, and report their findings and any unread paths. The server checks limits when providers report usage, so a single update can cross both thresholds. Explicit user budget or role settings can override this default.
 
 ### Following a checklist item across teammates
 
-Ask the team to continue an item by name or ID. For example, “Continue the parser item. Check the grammar decision first and tell me which test passed.” The Planner records the scope, dependencies and acceptance criteria on the Checklist. The Coder gets the assignment and relevant notes, including decisions on direct prerequisites. The Orchestrator keeps the item open until it has verification evidence.
+Ask the team to continue an item by name or ID. For example, “Continue the parser item. Check the grammar decision first and tell me which test passed.” The Orchestrator records the scope, dependencies and acceptance criteria on the Checklist. The Coder gets the assignment and relevant notes, including decisions on direct prerequisites. The Orchestrator keeps the item open until it has verification evidence.
 
 The Scratchpad keeps decisions and handoffs separate from verification. A delegated worker’s notes follow its active item automatically. A saved handoff is a report from a teammate. The Reviewer checks the original requirements, patch and test results independently, without team notes or chat.
 
-When the team needs more context, it can look up notes and related teammate threads by checklist item ID. The lookup returns links without copying conversations. The Planner and Coder can also search other active threads in the project for a missing decision and read just the relevant part. Existing custom role instructions stay in place.
+When the team needs more context, it can look up notes and related teammate threads by checklist item ID. The lookup returns links without copying conversations. The Orchestrator and Coder can also search other active threads in the project for a missing decision and read just the relevant part. Existing custom role instructions stay in place.
 
 ## Orchestration limits and reservation conflict mode
 

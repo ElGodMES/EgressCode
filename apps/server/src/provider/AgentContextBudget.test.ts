@@ -75,7 +75,6 @@ import budget from "./agentContextBudget.json" with { type: "json" };
 const leadPromptMeasurement = (mixed: boolean) => {
   const instanceId = ProviderInstanceId.make("codex");
   const orchestrator = { instanceId, model: "gpt-5.4" };
-  const planner = { instanceId, model: "gpt-5.4" };
   const coder = {
     instanceId,
     model: "gpt-5.4",
@@ -91,7 +90,6 @@ const leadPromptMeasurement = (mixed: boolean) => {
   const claudeId = ProviderInstanceId.make("claude");
   const roleAssignments = {
     orchestrator,
-    planner,
     coder,
     reviewer,
     ...(mixed
@@ -134,8 +132,8 @@ const leadPromptMeasurement = (mixed: boolean) => {
 };
 
 it.each([
-  { count: 3, mixed: false, budgetKey: "defaultTeamLeadPromptBytes" },
-  { count: 8, mixed: true, budgetKey: "mixedTeamLeadPromptBytes" },
+  { count: 2, mixed: false, budgetKey: "defaultTeamLeadPromptBytes" },
+  { count: 7, mixed: true, budgetKey: "mixedTeamLeadPromptBytes" },
 ] as const)(
   "keeps the $count-teammate first-turn lead prompt within 4,200 UTF-8 bytes",
   ({ count, mixed, budgetKey }) => {

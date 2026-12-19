@@ -65,9 +65,11 @@ describe("resolveAgentTeamAssignments", () => {
     const instanceId = ProviderInstanceId.make("codex");
     const primary = { instanceId, model: "same", options: [{ id: "effort", value: "high" }] };
     const secondary = { instanceId, model: "same", options: [{ id: "effort", value: "low" }] };
+    const orchestratorRole = DEFAULT_AGENT_ROLES.find(({ id }) => id === "orchestrator")!;
+    const coderRole = DEFAULT_AGENT_ROLES.find(({ id }) => id === "coder")!;
     const roles = [
-      { ...DEFAULT_AGENT_ROLES[0]!, fallbackModelSelection: secondary },
-      { ...DEFAULT_AGENT_ROLES[1]!, fallbackModelSelection: null },
+      { ...orchestratorRole, fallbackModelSelection: secondary },
+      { ...coderRole, fallbackModelSelection: null },
     ];
     const assignments = { [roles[1]!.id]: primary };
     expect(resolveAgentTeamAssignments("team1", roles, assignments)).toEqual(assignments);
@@ -76,6 +78,69 @@ describe("resolveAgentTeamAssignments", () => {
     });
     expect(resolveAgentTeamAssignments("team1", roles, undefined)).toEqual({});
     expect(resolveAgentTeamAssignments("team2", [], assignments)).toEqual({});
+  });
+
+  it("excludes built-in planner from named, legacy primary, and fallback team assignments while preserving custom roles and inputs", () => {
+    const instanceId = ProviderInstanceId.make("codex");
+    const lead = { instanceId, model: "lead" };
+    const plannerSel = { instanceId, model: "planner-model" };
+    const coderSel = { instanceId, model: "coder-model" };
+    const customPlannerSel = { instanceId, model: "custom-planner-model" };
+    const protoSel = { instanceId, model: "proto-model" };
+
+    const teamAssignments: Record<string, ModelSelection> = Object.create(null);
+    teamAssignments.orchestrator = lead;
+    teamAssignments.planner = plannerSel;
+    teamAssignments.coder = coderSel;
+    teamAssignments["custom-planner"] = customPlannerSel;
+    teamAssignments["__proto__"] = protoSel;
+    const teams = [
+      { id: "team1", label: "Team 1", assignments: teamAssignments },
+      {
+        id: "cheap-models",
+        label: "Cheap",
+        assignments: { orchestrator: lead, planner: plannerSel },
+      },
+    ];
+
+    const resolvedNamed = resolveAgentTeamAssignments("cheap-models", [], undefined, teams);
+    expect(resolvedNamed).toEqual({ orchestrator: lead });
+    expect(Object.hasOwn(resolvedNamed, "planner")).toBe(false);
+    expect(teams[1]!.assignments.planner).toEqual(plannerSel);
+
+    const resolvedTeam1FromList = resolveAgentTeamAssignments("team1", [], undefined, teams);
+    expect(Object.entries(resolvedTeam1FromList)).toEqual([
+      ["orchestrator", lead],
+      ["coder", coderSel],
+      ["custom-planner", customPlannerSel],
+      ["__proto__", protoSel],
+    ]);
+    expect(Object.hasOwn(resolvedTeam1FromList, "planner")).toBe(false);
+    expect(Object.hasOwn(resolvedTeam1FromList, "__proto__")).toBe(true);
+    expect(teamAssignments.planner).toEqual(plannerSel);
+
+    const resolvedLegacyPrimary = resolveAgentTeamAssignments("team1", [], teamAssignments);
+    expect(Object.entries(resolvedLegacyPrimary)).toEqual([
+      ["orchestrator", lead],
+      ["coder", coderSel],
+      ["custom-planner", customPlannerSel],
+      ["__proto__", protoSel],
+    ]);
+    expect(Object.hasOwn(resolvedLegacyPrimary, "planner")).toBe(false);
+
+    const legacyRoles = [
+      { id: "orchestrator", label: "Orchestrator", fallbackModelSelection: lead },
+      { id: "planner", label: "Planner", fallbackModelSelection: plannerSel },
+      { id: "coder", label: "Coder", fallbackModelSelection: coderSel },
+      { id: "custom-planner", label: "Planner", fallbackModelSelection: customPlannerSel },
+    ];
+    const resolvedLegacyFallback = resolveAgentTeamAssignments("team2", legacyRoles, undefined);
+    expect(resolvedLegacyFallback).toEqual({
+      orchestrator: lead,
+      coder: coderSel,
+      "custom-planner": customPlannerSel,
+    });
+    expect(Object.hasOwn(resolvedLegacyFallback, "planner")).toBe(false);
   });
 
   it("resolves named team rosters instead of the legacy fallback slots", () => {
@@ -347,12 +412,12 @@ describe("buildAgentTeamLeadPrompt", () => {
     );
     const previousLaunch = leadPrompt.replace(preSimDefaultOrchestratorPrompt, previous);
     expect(initialAgentTeamRequest(`${previousLaunch}\nFix the parser.`)).toBe("Fix the parser.");
-    expect(leadPrompt).toContain(
+    expect(leadPrompt).not.toContain(
       'Delegate read-only surveys to the assigned Planner with role "planner".',
     );
+    expect(leadPrompt).not.toContain("Planner (");
     const roster = leadPrompt.split("\n\nTeammates:\n")[1]?.split("\n\n")[0]?.split("\n");
     expect(roster).toEqual([
-      '- Planner (Claude): providerInstanceId "claude", model "claude-opus-4-6", options [{"id":"effort","value":"medium"}]. role "planner". Use for: read-only inspection, interaction design, performance and planning. teammateId "planner".',
       '- Coder (Codex): providerInstanceId "codex", model "gpt-5.4", options [{"id":"reasoningEffort","value":"high"}]. role "implementation". Use for: scoped edits, debugging, integration and targeted tests.',
       '- Reviewer (Codex): providerInstanceId "codex", model "gpt-5.4", options [{"id":"reasoningEffort","value":"low"}]. role "review". Use for: independent read-only verification and security review.',
       '- Designer (Antigravity): providerInstanceId "antigravity", model "gemini-3.1-pro". role "design". Use for: UI/UX specs, visual checks.',
@@ -598,9 +663,53 @@ describe("buildAgentTeamLeadPrompt", () => {
       isFollowUp: false,
       providerFor,
     })!.leadPrompt;
-    expect(distinctPlannerOnly).toContain(
-      'Use for: read-only inspection, interaction design, performance and planning. teammateId "planner".',
+    expect(distinctPlannerOnly).not.toContain("Teammates:");
+    expect(distinctPlannerOnly).not.toContain("Planner (");
+    expect(distinctPlannerOnly).not.toContain("Teammate (");
+    expect(distinctPlannerOnly).not.toContain(
+      'Delegate read-only surveys to the assigned Planner with role "planner".',
     );
+  });
+
+  it("omits retired built-in planner from formatAgentTeamLeadPrompt without leaking generic models while preserving custom roles", () => {
+    const orchestrator: ModelSelection = { instanceId: claudeId, model: "claude-opus-4-6" };
+    const legacyPlanner: ModelSelection = { instanceId: codexId, model: "gpt-5.4-mini" };
+    const coder: ModelSelection = { instanceId: codexId, model: "gpt-5.4" };
+    const customPlanner: ModelSelection = { instanceId: claudeId, model: "claude-sonnet-4-6" };
+    const roles = [
+      ...DEFAULT_AGENT_ROLES,
+      {
+        id: "custom-planner",
+        label: "Custom Planner",
+        prompt: "Custom planning brief.",
+      },
+    ];
+
+    const prompt = formatAgentTeamLeadPrompt({
+      selections: [orchestrator, legacyPlanner, coder, customPlanner],
+      roles,
+      roleAssignments: new Map<string, ModelSelection>([
+        ["orchestrator", orchestrator],
+        ["planner", legacyPlanner],
+        ["coder", coder],
+        ["custom-planner", customPlanner],
+      ]),
+      leadSelection: orchestrator,
+      providerFor,
+      isFollowUp: false,
+    });
+
+    expect(prompt).not.toContain(
+      'Delegate read-only surveys to the assigned Planner with role "planner".',
+    );
+    expect(prompt).not.toContain("gpt-5.4-mini");
+    expect(prompt).not.toContain("- Planner (");
+    expect(prompt).not.toContain("- Teammate (");
+    const roster = prompt.split("\n\nTeammates:\n")[1]?.split("\n\n")[0]?.split("\n");
+    expect(roster).toEqual([
+      '- Coder (Codex): providerInstanceId "codex", model "gpt-5.4". role "implementation". Use for: scoped edits, debugging, integration and targeted tests.',
+      '- Custom Planner (Claude): providerInstanceId "claude", model "claude-sonnet-4-6". role "general". Use for: general support. teammateId "custom-planner".',
+    ]);
   });
 
   it("names every assigned teammate in a lane even when selections differ", () => {
@@ -1052,8 +1161,8 @@ User request:`;
     expect(leadPrompt).toMatch(/redact sensitive data/i);
 
     const roster = leadPrompt.split("\n\nTeammates:\n")[1]?.split("\n\n")[0]?.split("\n") ?? [];
-    expect(roster.some((line) => /planner/i.test(line) && line.includes("gpt-6.3-astra"))).toBe(
-      true,
+    expect(roster.some((line) => /planner/i.test(line) || line.includes("gpt-6.3-astra"))).toBe(
+      false,
     );
     expect(roster.some((line) => /coder/i.test(line) && line.includes("gemini-4-neon"))).toBe(true);
     expect(
