@@ -429,21 +429,21 @@ export function resolveInteractionMode(
 }
 
 const CHILD_WRAP_UP_RULE =
-  "1 recon slice (line/symbol); at 80% budget or 50 tool calls, whichever comes first, stop opening files immediately, report exact paths/symbols/ranges, invariants, risks/questions, unread.";
+  "1 recon slice; ec_ws_read given locations. At 80% budget or 50 tool calls, whichever comes first, stop opening files; report paths/symbols/ranges, invariants, risks/questions, unread.";
 
 const WRITABLE_CHILD_WRAP_UP_RULE =
-  "1 recon slice (line/symbol); at 80% budget, 100 tool calls for Coder (implementation/implementer), or 50 for other roles, whichever comes first, stop opening files immediately, report exact paths/symbols/ranges, invariants, risks/questions, unread.";
+  "1 recon slice; ec_ws_read given locations. At 80% budget, 100 tool calls for Coder (implementation/implementer), or 50 for other roles, whichever comes first, stop opening files; report paths/symbols/ranges, invariants, risks/questions, unread.";
 
 const READ_ONLY_SIM_MEMORY_NOTICE =
   "SIM memory is read-only for this role: use lessons when evidence supports them, but do not write, revise, or promote memory.";
 
 export const STANDING_CHILD_PREAMBLE = `${SIM_MEMORY_AGENT_INSTRUCTIONS} ${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS} Read root AGENTS.md, ec_lesson_read & needed SKILL.md once. Stay in role/scope; no unpermitted edits/builds/writes. ${WRITABLE_CHILD_WRAP_UP_RULE}`;
 
-export const PREINJECTED_STANDING_CHILD_PREAMBLE = `${SIM_MEMORY_AGENT_INSTRUCTIONS} ${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS} Use pre-injected context (only truncated slices, SKILL.md or other root). Stay in role/scope; no unpermitted edits/builds/writes. ${WRITABLE_CHILD_WRAP_UP_RULE}`;
+export const PREINJECTED_STANDING_CHILD_PREAMBLE = `${SIM_MEMORY_AGENT_INSTRUCTIONS} ${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS} Use pre-injected context (truncated/SKILL.md/other root). Stay in role/scope; no unpermitted edits/builds/writes. ${WRITABLE_CHILD_WRAP_UP_RULE}`;
 
 export const READ_ONLY_STANDING_CHILD_PREAMBLE = `${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS} ${READ_ONLY_SIM_MEMORY_NOTICE} Read root AGENTS.md, ec_lesson_read & needed SKILL.md once. Stay in role/scope. Do not edit files or start builds. ${CHILD_WRAP_UP_RULE}`;
 
-export const READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE = `${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS} ${READ_ONLY_SIM_MEMORY_NOTICE} Use pre-injected context (only truncated slices, SKILL.md or other root). Stay in role/scope. Do not edit files or start builds. ${CHILD_WRAP_UP_RULE}`;
+export const READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE = `${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS} ${READ_ONLY_SIM_MEMORY_NOTICE} Use pre-injected context (truncated/SKILL.md/other root). Stay in role/scope. Do not edit files or start builds. ${CHILD_WRAP_UP_RULE}`;
 
 export const DEFAULT_MAX_ACTIVE_LEAF_INSPECTORS_PER_THREAD = 3;
 

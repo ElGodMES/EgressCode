@@ -7,11 +7,11 @@
   "claudeSystemAppendBytes": 10134,
   "codexAdditionalContextBytes": 11532,
   "defaultTeamLeadPromptBytes": 2778,
-  "delegatedCoderTurn1WrapperBytes": 1921,
-  "delegatedInspectorTurn1WrapperBytes": 2070,
-  "delegatedPlannerTurn1WrapperBytes": 1946,
-  "delegatedReviewerTurn1WrapperBytes": 2190,
+  "delegatedCoderTurn1WrapperBytes": 1901,
+  "delegatedInspectorTurn1WrapperBytes": 2066,
+  "delegatedPlannerTurn1WrapperBytes": 1926,
+  "delegatedReviewerTurn1WrapperBytes": 2170,
   "hostEnvironmentGuidanceBytes": 219,
-  "mcpToolListJsonBytes": 70788,
+  "mcpToolListJsonBytes": 70783,
   "mixedTeamLeadPromptBytes": 3603
 }

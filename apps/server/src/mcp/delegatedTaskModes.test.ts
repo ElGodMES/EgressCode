@@ -170,6 +170,20 @@ it.each([
   },
 );
 
+it("directs child prompts to use ec_ws_read on given locations while preserving preinjected exceptions", () => {
+  const workspace =
+    '<preinjected_workspace_context root="/repo">rules</preinjected_workspace_context>';
+  for (const role of ["planner", "implementation", "review"] as const) {
+    for (const preinjectedRootContext of [undefined, workspace]) {
+      const prompt = taskPrompt({ role, task: "Check target." }, { preinjectedRootContext });
+      expect(prompt).toContain("ec_ws_read given locations");
+      if (preinjectedRootContext !== undefined) {
+        expect(prompt).toContain("truncated/SKILL.md/other root");
+      }
+    }
+  }
+});
+
 it("upgrades resumed stock pre-100 Coder configuredRoleBrief while preserving custom and non-Coder briefs", () => {
   const task = "Resume the assigned fix.";
   const oldCoderBrief = PRE_CODER_100_CALL_TEAM_ROLE_PROMPTS.coder;

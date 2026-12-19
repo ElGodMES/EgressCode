@@ -2,6 +2,7 @@ import {
   FullGitCommitOid,
   OrchestratorMcpFailure,
   type ReviewVerificationError,
+  type ReviewVerifyDiffResult,
   type ThreadId,
   TrimmedNonEmptyString,
 } from "@egresscode/contracts";
@@ -28,6 +29,7 @@ import {
   teamScratchpadScope,
 } from "../../../teamScratchpadStore.ts";
 import { ACP_REGISTRY_INLINE_CAP_BYTES, callerInlineCapBytes } from "../../acpCallers.ts";
+import { resolveSimMemoryMode } from "../../delegatedRootContext.ts";
 import { isIndependentReviewerRole } from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -346,6 +348,48 @@ const boundVerificationFailure = (failure: OrchestratorMcpFailure) => {
   });
 };
 
+const resolveSafeTraceRef = Effect.fn("ReviewHandlers.resolveSafeTraceRef")(function* () {
+  const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  if (Option.isNone(serverConfig)) return undefined;
+  const { stateDir, serverTracePath } = serverConfig.value;
+  if (!stateDir || !serverTracePath) return undefined;
+  const path = yield* Path.Path;
+  const relative = path.relative(stateDir, serverTracePath);
+  if (!relative || path.isAbsolute(relative)) return undefined;
+  const normalized = relative.replace(/\\/g, "/");
+  if (
+    normalized === "." ||
+    normalized === ".." ||
+    normalized.startsWith("../") ||
+    normalized.startsWith("/") ||
+    /^[a-zA-Z]:/.test(normalized) ||
+    normalized.includes("\0") ||
+    normalized.trim() !== normalized
+  ) {
+    return undefined;
+  }
+  return normalized;
+});
+
+const fitVerifyDiffResultWithTelemetry = (
+  result: ReviewVerifyDiffResult,
+  capBytes: number,
+  simMemoryMode: ReviewVerifyDiffResult["simMemoryMode"],
+  traceRef: string | undefined,
+): ReviewVerifyDiffResult | undefined => {
+  const fitsVerbatim = (candidate: ReviewVerifyDiffResult) =>
+    candidate.checks.every((check) => (check.logTail?.length ?? 0) <= capBytes) &&
+    jsonUtf8Bytes(candidate) <= capBytes;
+  const withSim: ReviewVerifyDiffResult =
+    simMemoryMode !== undefined ? { ...result, simMemoryMode } : result;
+  const withTelemetry: ReviewVerifyDiffResult =
+    traceRef !== undefined ? { ...withSim, traceRef } : withSim;
+  if (fitsVerbatim(withTelemetry)) return withTelemetry;
+  // Drop optional telemetry before displacing any diagnostics or log tails.
+  if (traceRef !== undefined && fitsVerbatim(withSim)) return withSim;
+  return fitVerifyDiffResult(result, capBytes);
+};
+
 const handlers = {
   ec_verify_diff: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {
@@ -473,7 +517,15 @@ const handlers = {
     }).pipe(
       Effect.flatMap((result) =>
         Effect.gen(function* () {
-          const fitted = fitVerifyDiffResult(result, yield* resolveCallerInlineCapBytes());
+          const capBytes = yield* resolveCallerInlineCapBytes();
+          const simMemoryMode = yield* resolveSimMemoryMode();
+          const traceRef = yield* resolveSafeTraceRef();
+          const fitted = fitVerifyDiffResultWithTelemetry(
+            result,
+            capBytes,
+            simMemoryMode,
+            traceRef,
+          );
           if (fitted !== undefined) return fitted;
           return yield* new OrchestratorMcpFailure({
             code: "orchestration_error",

@@ -1,6 +1,7 @@
 import * as Schema from "effect/Schema";
 import { NonNegativeInt, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { GitCommandError } from "./git.ts";
+import { SimMemoryMode } from "./simMemory.ts";
 import { VcsError } from "./vcs.ts";
 
 export const ReviewDiffPreviewInput = Schema.Struct({
@@ -288,6 +289,8 @@ export const ReviewVerifyDiffResult = Schema.Struct({
   scopedChecksStatus: Schema.optionalKey(Schema.Literals(["passed", "failed"])),
   scopeFindings: Schema.optionalKey(VerificationScopeFindings),
   partial: Schema.optionalKey(Schema.Boolean),
+  simMemoryMode: Schema.optionalKey(SimMemoryMode),
+  traceRef: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type ReviewVerifyDiffResult = typeof ReviewVerifyDiffResult.Type;
 

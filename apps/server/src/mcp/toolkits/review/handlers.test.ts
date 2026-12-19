@@ -21,6 +21,7 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "@egresscode/contracts";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -314,33 +315,60 @@ const verifyDiffCallerLimits = [
   ["devin", ACP_REGISTRY_INLINE_CAP_BYTES],
 ] as const;
 
-const runLiveVerifyDiff = (result: ReviewVerifyDiffResult, instance: string) => {
+const runLiveVerifyDiff = (
+  result: ReviewVerifyDiffResult,
+  instance: string,
+  options?: {
+    readonly serverConfig?: Pick<
+      ServerConfig.ServerConfig["Service"],
+      "stateDir" | "serverTracePath"
+    >;
+    readonly env?: Readonly<Record<string, string>>;
+  },
+) => {
   const providerInstanceId = ProviderInstanceId.make(instance);
+  const baseLayer = Layer.mergeAll(
+    McpToolAccess.HandlersLayer.layer(ReviewHandlers.layer),
+    threadManagementFor(providerInstanceId),
+    mockProject,
+    mockSettings,
+    NodeServices.layer,
+    NodeCrypto.layer,
+    Layer.mock(ReviewVerificationService.ReviewVerificationService)({
+      verifyDiff: () => Effect.succeed(result),
+    }),
+    ...(options?.serverConfig !== undefined
+      ? [
+          Layer.mock(ServerConfig.ServerConfig)(
+            options.serverConfig as ServerConfig.ServerConfig["Service"],
+          ),
+        ]
+      : []),
+  );
+  const layer =
+    options?.env !== undefined
+      ? baseLayer.pipe(
+          Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: options.env }))),
+        )
+      : baseLayer;
   return Effect.gen(function* () {
     const built = yield* ReviewToolkit;
     return yield* built
       .handle("ec_verify_diff", {})
       .pipe(Stream.unwrap, Stream.run(Sink.last()), Effect.flatMap(Effect.fromOption));
   }).pipe(
-    Effect.provide(
-      Layer.mergeAll(
-        McpToolAccess.HandlersLayer.layer(ReviewHandlers.layer),
-        threadManagementFor(providerInstanceId),
-        mockProject,
-        mockSettings,
-        NodeServices.layer,
-        NodeCrypto.layer,
-        Layer.mock(ReviewVerificationService.ReviewVerificationService)({
-          verifyDiff: () => Effect.succeed(result),
-        }),
-      ),
-    ),
+    Effect.provide(layer),
     Effect.provideService(
       McpInvocationContext.McpInvocationContext,
       scopeFor(orchestratorThreadId, providerInstanceId),
     ),
   );
 };
+
+const safeTraceServerConfig = {
+  stateDir: "/home/alice/.ec/userdata",
+  serverTracePath: "/home/alice/.ec/userdata/logs/server.trace.ndjson",
+} satisfies Pick<ServerConfig.ServerConfig["Service"], "stateDir" | "serverTracePath">;
 
 const expectFittedEvidence = (
   wireResult: unknown,
@@ -371,7 +399,9 @@ it.effect.each(verifyDiffCallerLimits)(
     Effect.gen(function* () {
       const result = verifyDiffResult(4_000, 60);
       const original = JSON.stringify(result);
-      const response = yield* runLiveVerifyDiff(result, instance);
+      const response = yield* runLiveVerifyDiff(result, instance, {
+        serverConfig: safeTraceServerConfig,
+      });
       expectFittedEvidence(response.result, result, capBytes);
       expect(JSON.stringify(result)).toBe(original);
 
@@ -382,7 +412,25 @@ it.effect.each(verifyDiffCallerLimits)(
         ...small,
         diagnostics: [{ ...row, message: row.message + "x".repeat(padding) }],
       };
-      expect((yield* runLiveVerifyDiff(atLimit, instance)).result).toEqual(atLimit);
+      expect(
+        (yield* runLiveVerifyDiff(atLimit, instance, { serverConfig: safeTraceServerConfig }))
+          .result,
+      ).toEqual(atLimit);
+
+      const roomForSimOnly = {
+        ...small,
+        diagnostics: [{ ...row, message: row.message + "x".repeat(padding - 30) }],
+      };
+      const simOnlyResponse = yield* runLiveVerifyDiff(roomForSimOnly, instance, {
+        serverConfig: safeTraceServerConfig,
+      });
+      expect(Buffer.byteLength(JSON.stringify(simOnlyResponse.result), "utf8")).toBeLessThanOrEqual(
+        capBytes,
+      );
+      expect(yield* decodeReviewVerifyDiffResult(simOnlyResponse.result)).toEqual({
+        ...roomForSimOnly,
+        simMemoryMode: "shadow",
+      });
     }),
 );
 
@@ -392,7 +440,10 @@ it.effect(
     Effect.gen(function* () {
       const small = { ...verifyDiffResult(1, 1), truncated: true };
       const response = yield* runLiveVerifyDiff(small, "devin");
-      expect(yield* decodeReviewVerifyDiffResult(response.result)).toEqual(small);
+      expect(yield* decodeReviewVerifyDiffResult(response.result)).toEqual({
+        ...small,
+        simMemoryMode: "shadow",
+      });
 
       const oversized = { ...small, cwd: TrimmedNonEmptyString.make("界".repeat(3_000)) };
       const failure = yield* runLiveVerifyDiff(oversized, "devin").pipe(Effect.flip);
@@ -400,6 +451,48 @@ it.effect(
       expect(Buffer.byteLength(JSON.stringify(failure))).toBeLessThanOrEqual(
         ACP_REGISTRY_INLINE_CAP_BYTES,
       );
+    }),
+);
+
+it.effect(
+  "ec_verify_diff attaches simMemoryMode and private-safe state-relative traceRef while preserving checks[].durationMs",
+  () =>
+    Effect.gen(function* () {
+      const small = verifyDiffResult(1, 1);
+
+      const withSafeTrace = yield* runLiveVerifyDiff(small, "codex", {
+        serverConfig: safeTraceServerConfig,
+        env: { ECCODE_SIM_MEMORY_MODE: "strict" },
+      });
+      const decodedSafe = yield* decodeReviewVerifyDiffResult(withSafeTrace.result);
+      expect(decodedSafe.simMemoryMode).toBe("strict");
+      expect(decodedSafe.traceRef).toBe("logs/server.trace.ndjson");
+      expect(decodedSafe.traceRef).not.toContain("alice");
+      expect(decodedSafe.traceRef).not.toContain("userdata");
+      expect(decodedSafe.checks.map((check) => check.durationMs)).toEqual([19, 0]);
+
+      for (const unsafeConfig of [
+        {
+          stateDir: "/home/alice/.ec/userdata",
+          serverTracePath: "/home/alice/outside/server.trace.ndjson",
+        },
+        {
+          stateDir: "C:\\Users\\alice\\.ec\\userdata",
+          serverTracePath: "D:\\logs\\server.trace.ndjson",
+        },
+        {
+          stateDir: "/home/alice/.ec/userdata",
+          serverTracePath: "/home/alice/.ec/userdata",
+        },
+      ]) {
+        const unsafeResponse = yield* runLiveVerifyDiff(small, "codex", {
+          serverConfig: unsafeConfig,
+        });
+        const decodedUnsafe = yield* decodeReviewVerifyDiffResult(unsafeResponse.result);
+        expect(decodedUnsafe.simMemoryMode).toBe("shadow");
+        expect(decodedUnsafe.traceRef).toBeUndefined();
+        expect(decodedUnsafe.checks.map((check) => check.durationMs)).toEqual([19, 0]);
+      }
     }),
 );
 

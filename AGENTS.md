@@ -1,59 +1,59 @@
 # Egress Code
 
-Egress Code is an open-source GUI for coding agents. A Node WebSocket server wraps provider
-runtimes and serves web, desktop, and mobile clients. See [Product principles](docs/PRODUCT_PRINCIPLES.md)
-for product direction, craft, and terminology.
+Open-source GUI for coding agents: a Node WebSocket server wraps provider runtimes for web,
+desktop, and mobile. See [Product principles](docs/PRODUCT_PRINCIPLES.md).
+
+Orientation:
+
+- Root-only `AGENTS.md`; use targeted `ec_ws_read` on supplied paths/lines/symbols.
+- Root: `vp test run <files>`, `vp run typecheck` (`node_modules\.bin\vp.cmd` on Windows).
+- Server: `apps/server/src/config.ts` (`deriveServerPaths`, `logs/server.trace.ndjson`),
+  `apps/server/src/review/ReviewVerificationService.ts`, `apps/server/src/persistence/SimMemoryRepository.ts`,
+  `apps/server/src/mcp/delegatedRootContext.ts` (`runSimMemorySelection`), `apps/server/src/mcp/toolkits/workspace/handlers.ts`.
 
 ## Commands & Verification
 
-- Run `vp i` to install and `vp run dev` to start server and web. On Windows use
-  `node_modules\.bin\vp.cmd` if needed.
-- Use `vp test run <files>` with `-t "<name>"` as needed. Run cached `vp run typecheck`
-  (`effect-tsgo tsrs --noEmit`) and `node -e` snippets importing Effect in the owning package.
-- Before pushing, run `vp run check:changed`. CI owns repo-wide checks. Run `vp check`,
+- `vp i` to install; `vp run dev` for server and web (Windows: `node_modules\.bin\vp.cmd`).
+- `vp test run <files>` (`-t "<name>"`), cached `vp run typecheck` (`effect-tsgo tsrs --noEmit`),
+  and `node -e` Effect snippets in the owning package.
+- Run `vp run check:changed` before pushing; CI owns repo-wide checks. Run `vp check`,
   `vp run -r test`, or `vp run -r typecheck` only when asked.
-- Test backend behavior at the lowest relevant layer. Extend cases and prove bugs fail first.
-  Skip tests of trivial logic, copy, types, mock calls, wiring, and static markup.
+- Test backend behavior at the lowest relevant layer; extend cases and prove bugs fail first. Skip tests
+  of trivial logic, copy, types, mock calls, wiring, and static markup.
 - After commit, use `OrchestrationEffectWorkerV2.drain` or await a persisted event, `Deferred`, or
-  `Queue`. Advance `it.effect` sleeps via `TestClock.adjust`. Use `it.live` for subprocess or
-  network fixtures only. Avoid polling, wall-clock assertions, per-test timeouts, and retries.
-- Capture visual fixes before and after. Server-only fixes need a test and runtime transcript.
-  Use [`vp run scenarios:prove`](docs/operations/scenarios.md) for web-reproducible bugs.
-- For user-visible frontend changes, the primary agent verifies once after integration using
-  isolated state and [test-ec-app](.agents/skills/test-ec-app/SKILL.md) for web or
-  [test-ec-mobile](.agents/skills/test-ec-mobile/SKILL.md) for mobile. Subagents run targeted tests.
-  Use Replay (dev) for streaming or the cheapest real model for provider-specific behavior.
-- Keep [Testing](docs/internals/testing.md) in sync with the test rules here.
+  `Queue`. Advance `it.effect` sleeps with `TestClock.adjust`. Use `it.live` only for subprocess or
+  network fixtures. Avoid polling, wall-clock assertions, per-test timeouts, and retries.
+- Capture visual fixes before/after; server-only fixes need a test and runtime transcript. Use
+  [`vp run scenarios:prove`](docs/operations/scenarios.md) for web-reproducible bugs.
+- For user-visible frontend changes, the primary agent verifies once after integration with isolated
+  state ([test-ec-app](.agents/skills/test-ec-app/SKILL.md) / [test-ec-mobile](.agents/skills/test-ec-mobile/SKILL.md));
+  subagents run targeted tests. Use Replay (dev) for streaming or cheapest real model for providers.
+- Keep [Testing](docs/internals/testing.md) in sync with these test rules.
 
 ## Safety & Guardrails
 
-- Never kill by pattern (`pkill -f`, `pgrep | kill`, name, path, or worktree). Use a tracked PID or
-  a port owner from `ss -H -ltnp` after confirming `/proc/<pid>/cwd` is your worktree.
-- Read or copy from live `~/.ec/userdata` only. Never write, run a server against it, or clean it up.
-  Copy data into disposable state. Never symlink it.
-- Never set `VITE_HTTP_URL` or `VITE_WS_URL` in dev. Vite serves a single origin and proxies
-  `/api`, `/ws`, `/oauth`, and `/.well-known`.
-- If a repo rule conflicts with the task, surface it and get maintainer sign-off before breaking it.
+- Never kill by pattern (`pkill -f`, `pgrep | kill`, name, path, worktree). Use a tracked PID or
+  port owner from `ss -H -ltnp` after confirming `/proc/<pid>/cwd` is your worktree.
+- Read/copy live `~/.ec/userdata` only; never write, run a server against, clean up, or symlink it.
+  Copy data into disposable state.
+- Never set `VITE_HTTP_URL` or `VITE_WS_URL` in dev; Vite proxies `/api`, `/ws`, `/oauth`, `/.well-known`.
+- Surface rule conflicts and get maintainer sign-off before breaking them.
 
 ## Monorepo Map & Architecture
 
-- `apps/server` owns WebSocket, providers, orchestration, and checkpoints. Start with
-  [Effect services](docs/internals/effect-services.md). For upstream guidance, run
+- `apps/server`: WebSocket, providers, orchestration, checkpoints. Start with
+  [Effect services](docs/internals/effect-services.md); for upstream guidance run
   `vp run sync:repos --repo effect` from the repo root, then read `.repos/effect/LLMS.md`.
-- `apps/web` is React/Vite, `apps/desktop` is Electron/IPC, `apps/mobile` is React Native
-  with its own navigation, and `apps/marketing` is the site.
-- `packages/contracts` defines wire types and small helpers. `packages/shared` exports runtime
-  utilities by subpath. `packages/client-runtime` shares client behavior, `packages/provider-core`
-  shares provider interfaces, and `oxlint-plugin-eccode` defines repo lint rules.
-- Treat `.repos/` as a read-only reference cache and keep it out of product imports. When bumping
-  Effect or Alchemy, update its version and commit in `scripts/lib/reference-repos.ts` alongside the catalog.
-  See [Reference snapshots](docs/operations/development.md#reference-snapshots).
+- `apps/web` (React/Vite), `apps/desktop` (Electron/IPC), `apps/mobile` (React Native), `apps/marketing` (site).
+- `packages/contracts` (wire types/helpers), `packages/shared` (subpath utils), `packages/client-runtime`,
+  `packages/provider-core`, `oxlint-plugin-eccode`.
+- Keep `.repos/` read-only and out of product imports. When bumping Effect/Alchemy, update
+  its version and commit in `scripts/lib/reference-repos.ts` alongside the catalog
+  ([Reference snapshots](docs/operations/development.md#reference-snapshots)).
 
-Typed WebSocket requests become commands. The V2 orchestrator serializes commands and decides events
-without I/O. The sink commits events, projections, receipts, and outbox effects together.
-The worker sends back effect results as commands. Adapters translate provider subprocess events.
-Hidden Git checkpoints support diff and restore.
-See [Architecture](docs/internals/overview.md).
+Typed WebSocket requests become commands. The pure V2 orchestrator decides events; the sink commits
+events, projections, receipts, and outbox effects together; the worker sends results back. Adapters
+translate provider subprocess events. Hidden Git checkpoints handle diff/restore ([Architecture](docs/internals/overview.md)).
 
 ## Key Invariants & Lint Rules
 
@@ -61,28 +61,25 @@ See [Architecture](docs/internals/overview.md).
 
 Before declaring frontend work done, report which checks applied.
 
-- Check chat, Settings, palette, and keybindings across web, desktop, and mobile. Update
-  contracts, server, and clients together. Share client behavior in `packages/client-runtime`.
-- For provider-shaped changes, decide behavior for Codex, Claude, Cursor, Grok, OpenCode, Antigravity,
+- Check chat, Settings, palette, and keybindings across web, desktop, mobile. Update contracts,
+  server, and clients together; share client behavior in `packages/client-runtime`.
+- For provider-shaped changes, decide for Codex, Claude, Cursor, Grok, OpenCode, Antigravity,
   Kiro, Pi, Muse Code, fx, and ACP Registry.
-- Share services across clients, MCP tools, and schedules. Handlers decode, call a service, and map errors.
-- Expose reverse actions and current state. Check local, relay, and tunnel across devices and environments.
-- Translate user-facing strings in `apps/{web,mobile}/src/i18n/translations` and `apps/marketing/src/i18n`.
-  Run `vp run i18n:generate` and `vp run i18n:check` for new keys. Check the relevant user docs.
+- Share services across clients, MCP tools, and schedules; handlers decode, call a service, map errors.
+- Expose reverse actions and current state; check local, relay, tunnel across devices/environments.
+- Translate user-facing strings in `apps/{web,mobile}/src/i18n/translations` and `apps/marketing/src/i18n`;
+  run `vp run i18n:generate` and `vp run i18n:check` for new keys. Check user docs.
 
 ### Coding conventions
 
-- Use inferred types and keep orchestration pure. Put provider-specific complexity in adapters.
+- Use inferred types and keep orchestration pure; put provider complexity in adapters.
 - Use `createEnvironmentRpcCommand` for mutations. Protected methods need `CLIENT_GUARDED_RPC_SCOPES`,
-  UI `permissionAtom`, and tests. The destination server enforces grants. Keep raw clients in `rpc/`.
-- Use `Effect.fn("Service.operation")` for reusable functions. Keep span names and options and pass
-  combinators to the builder. Use `Effect.gen` inline or in layers. Explain `Effect.fnUntraced` for
-  hot paths or duplicate spans.
-- Shared UI uses `variant` or `size`, parent layout, and feature-local styling. See
-  [Web UI](docs/internals/web-ui.md) and `shadcn/no-restyle`.
-- Keep comments for constraints and invariants the code cannot show, at most four lines
-  (`eccode/no-low-value-comments`). Keep em dashes out of TS copy (`eccode/no-em-dash-copy`).
-- Derive React state in render and act in handlers. Effects synchronize external systems and need
+  UI `permissionAtom`, and tests; the destination server enforces grants. Keep raw clients in `rpc/`.
+- Use `Effect.fn("Service.operation")` for reusable fns (keep spans/options, pass combinators to builder),
+  `Effect.gen` inline/layers, and comment why for `Effect.fnUntraced`.
+- Shared UI uses `variant`/`size`, parent layout, feature-local styling ([Web UI](docs/internals/web-ui.md), `shadcn/no-restyle`).
+- Keep comments for non-obvious constraints/invariants, <=4 lines (`eccode/no-low-value-comments`). No em dashes in TS copy (`eccode/no-em-dash-copy`).
+- Derive React state in render and act in handlers; effects sync external systems with
   `// oxlint-disable-next-line eccode/no-unreasoned-state-sync -- <why>`. Avoid perpetual animations.
 
 ## Dev Servers & Isolated State

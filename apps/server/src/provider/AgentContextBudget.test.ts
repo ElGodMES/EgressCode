@@ -1,3 +1,4 @@
+import * as NodeURL from "node:url";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
@@ -11,6 +12,7 @@ import {
 import { buildAgentTeamLeadPrompt } from "@egresscode/shared/agentTeamSend";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import { McpServer } from "effect/ai";
 
 import { AssetSigner } from "../assets/AssetSigner.ts";
@@ -23,6 +25,8 @@ import { GitWorkflowService } from "../git/GitWorkflowService.ts";
 import { ACP_INLINE_CAP_BYTES } from "../mcp/acpCallers.ts";
 import {
   buildOrchestratorToolSignaturesSection,
+  createDelegatedRootContextLoader,
+  DELEGATED_ROOT_CONTEXT_MAX_BYTES,
   formatCompactToolSignature,
   ORCHESTRATOR_PREINJECTED_TOOL_NAMES,
 } from "../mcp/delegatedRootContext.ts";
@@ -419,4 +423,44 @@ it.effect(
 
       expect(buildOrchestratorToolSignaturesSection()).toBe(expectedSection);
     }).pipe(Effect.provide(layerAdvertisedTools)),
+);
+
+it.effect("renders the Egress Code root orientation guide within the preinjected budget", () =>
+  Effect.gen(function* () {
+    const path = yield* Path.Path;
+    const repoRoot = path.resolve(NodeURL.fileURLToPath(new URL("../../../../", import.meta.url)));
+    const selection = yield* createDelegatedRootContextLoader().loadWithSelection({
+      root: repoRoot,
+      task: BUDGET_TASK,
+      role: "coder",
+    });
+
+    expect(selection.text).toBeDefined();
+    expect(utf8Bytes(selection.text!)).toBeLessThanOrEqual(DELEGATED_ROOT_CONTEXT_MAX_BYTES);
+    expect(selection.caps?.inlineMaxBytes).toBe(DELEGATED_ROOT_CONTEXT_MAX_BYTES);
+
+    const match =
+      /^Orientation:\r?\n([\s\S]*?)(?=\r?\n## |\r?\n### |<\/preinjected_workspace_context>)/m.exec(
+        selection.text!,
+      );
+    expect(match).not.toBeNull();
+    const orientationSection = match![0].trimEnd();
+    expect(orientationSection.split(/\r?\n/).length).toBeLessThanOrEqual(12);
+    expect(utf8Bytes(orientationSection)).toBeLessThanOrEqual(768);
+    for (const expected of [
+      "Root-only `AGENTS.md`",
+      "vp test run <files>",
+      "vp run typecheck",
+      "apps/server/src/config.ts",
+      "deriveServerPaths",
+      "server.trace.ndjson",
+      "apps/server/src/review/ReviewVerificationService.ts",
+      "apps/server/src/persistence/SimMemoryRepository.ts",
+      "apps/server/src/mcp/delegatedRootContext.ts",
+      "runSimMemorySelection",
+      "apps/server/src/mcp/toolkits/workspace/handlers.ts",
+    ]) {
+      expect(orientationSection).toContain(expected);
+    }
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
