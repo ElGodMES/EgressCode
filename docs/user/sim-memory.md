@@ -1,10 +1,10 @@
 # SIM memory
 
-On web or desktop, open **Settings → Agents → Memory** to see the **SIM memory** ledger.
+On web or desktop, open **Settings → Memory** (`/settings/memory`) to see the **SIM memory** ledger.
 It is the view for browsing project and environment-wide lessons and comparing evidence
 across models. There is no native mobile Memory page.
 
-**Settings → Agents → Memory** is connected live to the selected environment's SIM
+**Settings → Memory** is connected live to the selected environment's SIM
 memory ledger via `SimMemoryService`. Browsing, creating, revising, superseding,
 promoting to global, moving to a private project, retiring or reactivating, and
 recording observations all work end to end.

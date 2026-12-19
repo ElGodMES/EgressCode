@@ -10,9 +10,13 @@ launch Egress Code and configure providers afterwards.
 
 ## Command line
 
-Standalone `ec` archives are available for Windows (`x64` and `arm64`), Linux
-(`x64` and `arm64`), and Apple Silicon (`arm64`). Installers and `npx ec`
-resolve the archive for your platform and architecture.
+Public [GitHub Releases](https://github.com/ElGodMES/EgressCode/releases) do not
+currently publish prebuilt standalone `ec` archives. To run Egress Code now,
+[build and run from source](../../README.md#build-and-run-from-source).
+
+Once prebuilt standalone `ec` archives are published for Windows (`x64` and
+`arm64`), Linux (`x64` and `arm64`), and Apple Silicon (`arm64`), installers and
+`npx ec` resolve the archive for your platform and architecture:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ElGodMES/EgressCode/main/scripts/install.sh | sh
@@ -68,14 +72,18 @@ update it with `git pull` and a rebuild.
 
 ## Desktop app
 
-Download the Windows `x64` or `arm64` NSIS installer (`.exe`) from
-[GitHub Releases](https://github.com/ElGodMES/EgressCode/releases). It bundles the
-local server and the `ec` command and supports WSL environments. On macOS and
-Linux, use the standalone CLI and web app.
+Public [GitHub Releases](https://github.com/ElGodMES/EgressCode/releases) do not
+currently publish prebuilt desktop installers. To run Egress Code now,
+[build and run from source](../../README.md#build-and-run-from-source), or package
+a Windows installer from source with `vp run dist:desktop:win`,
+`vp run dist:desktop:win:x64`, or `vp run dist:desktop:win:arm64` (see the
+[development runbook](../operations/development.md#desktop-artifacts)).
 
-To package a Windows installer from source, use `vp run dist:desktop:win`,
-`vp run dist:desktop:win:x64`, or `vp run dist:desktop:win:arm64`. See the
-[development runbook](../operations/development.md#desktop-artifacts).
+Once prebuilt desktop installers are published on
+[GitHub Releases](https://github.com/ElGodMES/EgressCode/releases), download the
+Windows `x64` or `arm64` NSIS installer (`.exe`). It bundles the local server
+and the `ec` command and supports WSL environments. On macOS and Linux, use the
+web app from source (or the standalone CLI once published).
 
 ### The `ec` command
 
@@ -87,7 +95,7 @@ settings section to take it off. If you already have another `ec`, it stays as i
 
 ### Windows Subsystem for Linux
 
-Choose a WSL distro in **Settings → Sharing & access** to run agents and projects
+Choose a WSL distro in **Settings → System & iPhone → Advanced → WSL backend** (`/settings/maintenance`) to run agents and projects
 there. Install the provider CLIs inside that distro. Egress Code installs its own
 server runtime there automatically; the first launch after an app update can
 take longer.
@@ -130,7 +138,7 @@ messages can quote values from the app, so read it over before sharing.
 
 ## Providers
 
-Open **Settings → Providers** in the web or desktop app, select the environment,
+Open **Settings → Providers & tools** (`/settings/providers`) in the web or desktop app, select the environment,
 and enable the provider you want. Installation, login, and configuration belong
 to that environment's machine, even when you connect from a phone or another
 computer.
@@ -142,12 +150,12 @@ computer.
 | Cursor      | Install [Cursor CLI](https://cursor.com/cli), then run `agent login`.                                                                                                         |
 | Grok Build  | Install [Grok Build CLI](https://x.ai/cli), then run `grok login`.                                                                                                            |
 | Kiro        | Install [Kiro CLI](https://kiro.dev/docs/cli/), then run `kiro-cli login`.                                                                                                    |
-| OpenAI API  | Opt-in direct API provider in Settings → Providers; see [OpenAI API](./providers-openai.md).                                                                                  |
+| OpenAI API  | Opt-in direct API provider in **Settings → Providers & tools**; see [OpenAI API](./providers-openai.md).                                                                      |
 | Gemini API  | Opt-in direct Vertex AI provider using a Google Cloud API key (no CLI required) or server ADC with automatic Google Cloud CLI setup; see [Gemini API](./providers-gemini.md). |
 | OpenCode    | Install [OpenCode](https://opencode.ai), then run `opencode auth login`.                                                                                                      |
 | Antigravity | Install and sign in with Google from Egress Code's provider settings.                                                                                                         |
 | Pi          | Install [Pi](./providers-pi.md#set-up-pi) with Node.js 22.19 or newer, then run `pi` and `/login`.                                                                            |
-| Muse Code   | Install [Muse Code](https://dev.meta.ai/docs/muse-code) on the server, run `muse login`, then enable it in Settings → Providers.                                              |
+| Muse Code   | Install [Muse Code](https://dev.meta.ai/docs/muse-code) on the server, run `muse login`, then enable it in **Settings → Providers & tools**.                                  |
 | fx          | Install [fx](https://fx.sh) with `curl -fsSL https://fx.sh/setup.sh \| bash`, then run `fx login`.                                                                            |
 
 Provider CLIs must be on the server's `PATH`. If Egress Code cannot find one, set its
@@ -157,7 +165,7 @@ Cursor's executable is `cursor-agent`, although its login command is
 Google Cloud ADC mode can use their managed runtimes without a `PATH` entry.
 
 Egress Code warns when a provider version has known compatibility problems with your
-release. Check **Settings → Providers** on that environment for the recommended
+release. Check **Settings → Providers & tools** on that environment for the recommended
 version or range. When its package manager supports installing a specific version,
 you can install the recommendation there. Otherwise use the provider's installer
 on the environment's machine. An unlisted version is unverified.
@@ -182,7 +190,7 @@ or machine-wide WinGet through that package manager on the host machine.
 
 The managed runtimes for Antigravity and for Codex connected through ChatGPT
 first install the release Egress Code tested. When Egress Code finds a newer compatible
-release, their setup in **Settings → Providers** offers an update.
+release, their setup in **Settings → Providers & tools** offers an update.
 
 Add another provider instance for a separate account or configuration. Each
 instance can have its own environment variables, such as API keys or a custom
@@ -210,7 +218,7 @@ Keep them in your launcher or service configuration to retain them across
 updates, then restart the server. For systemd, add
 `Environment=ECCODE_CODEX_PROBE_TIMEOUT_MS=60000` under `[Service]` in a service
 override, reload systemd, and restart the service. Provider instances can also
-set their own overrides in Settings → Providers.
+set their own overrides in **Settings → Providers & tools**.
 
 Each variable extends that provider's readiness-probe deadlines; a phase whose
 default is already longer keeps its default. Providers with several phases can

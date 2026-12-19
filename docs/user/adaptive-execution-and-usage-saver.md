@@ -6,7 +6,7 @@ Egress Code can match orchestration depth to each task automatically. Small loca
 
 Configure the default execution strategy at the environment or project level:
 
-- **Web and Desktop:** **Settings -> Threads -> Execution mode** (`/settings/threads`)
+- **Web and Desktop:** **Settings → Agent Teams → Execution mode** (`/settings/teams`)
 - **Mobile:** **Settings -> Threads** (environment defaults) or **Settings -> Project overview** (project overrides)
 
 Available modes:
@@ -32,7 +32,7 @@ Setting a capability to `Auto` lets the active execution mode turn it on only wh
 
 ## Standard agent team
 
-Fresh settings and **Reset agent team** use three roles in **Settings → Threads → Agent team** on Web and Desktop. Assign each role the provider, model, and options you want.
+Fresh settings and **Reset agent team** use three roles in **Settings → Agent Teams → Agent team** (`/settings/teams`) on Web and Desktop. Assign each role the provider, model, and options you want.
 
 - **Orchestrator** inspects the codebase, plans changes directly, leads the work, and coordinates the assigned teammates.
 - **Coder** implements changes, reproduces and fixes bugs, and verifies that affected parts work together.
@@ -67,7 +67,7 @@ Review rounds limit delegations, not the size of a patch one reviewer can inspec
 
 Configure Usage Saver presets and custom budgets in:
 
-- **Web and Desktop:** **Settings -> Providers -> Usage saver & execution budgets** (`/settings/providers`)
+- **Web and Desktop:** **Settings → Agent Teams → Usage saver & execution budgets** (`/settings/teams`)
 - **Mobile:** **Settings -> Threads** or **Settings -> Project overview**
 
 ### Presets

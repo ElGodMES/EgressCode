@@ -8,11 +8,11 @@ yourself. Agents get the same device through `device_*` tools and the
 ## Open a device
 
 Device testing is off by default. In **Settings → Providers & tools →
-Device testing**, select the environment that runs the project and turn on
-**Use devices**. Then open the right panel in a project thread and choose
-**Device** to open the panel directly. Egress Code checks the available device
-hosts and starts the device hub as needed. To let agents control devices, turn
-on **Agent device access** in **Device testing**.
+Device testing** (`/settings/providers`), select the environment that runs the
+project and turn on **Use devices**. Then open the right panel in a project
+thread and choose **Device** to open the panel directly. Egress Code checks
+the available device hosts and starts the device hub as needed. To let agents
+control devices, turn on **Agents can use devices** in **Device testing**.
 
 While Device testing is off for an environment, Egress Code does not check its
 device hosts. Device controls and agent tools are unavailable for that
@@ -73,9 +73,11 @@ back from the device after a change.
 ## Agents and devices
 
 When an agent opens a device, it floats over the chat in web and desktop clients
-connected to the thread, the same way an agent-driven browser does. Turn off
-**Auto-show floating preview** in **Settings → Browser** to open a
-right-panel tab instead. In the mobile app, open the agent's thread and tap the
+connected to the thread, the same way an agent-driven browser does. Only the
+desktop app lets you turn off **Auto-show floating preview** in **Settings →
+Providers & tools → Browser profiles, presentation & recording → Browsing**
+(`/settings/providers`) to open a right-panel tab instead. In the mobile app,
+open the agent's thread and tap the
 device button above the composer to watch the live screen and control it.
 On iOS layouts with an inspector, the device opens beside the thread. Maximize
 it to fill the screen; closing the full-screen view returns to the inspector.

@@ -5,8 +5,9 @@ composer; it applies to that thread. A new thread names its mode under the compo
 on your default mode, open the model picker and choose **Permissions** at its bottom, or press
 `mod+shift+a`. A thread on another mode shows the mode next to the model.
 
-Set the default for new threads in **Settings → Threads → New threads → Permissions**.
-Projects can override the environment default. New threads use this setting rather than the
+Set the default for new threads in **Settings → Agent Teams → Permissions** (`/settings/teams`).
+Projects can override the environment default in **Settings → Projects & worktrees → New threads → Project permissions** (`/settings/projects`).
+New threads use this setting rather than the
 mode of the thread you were viewing. The initial default is **Full access**; existing threads
 and modes you choose in a draft keep their permissions.
 

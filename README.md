@@ -26,7 +26,7 @@
 
 <p align="center">
   <a href="./.github/readme/egress-code-trailer.mp4">
-    <img src="./.github/readme/trailer-poster.webp" width="100%" alt="Egress Code workspace showing a four-role team, a TypeScript diff and 12 passing tests." />
+    <img src="./.github/readme/trailer-cover.png" width="100%" alt="Egress Code trailer cover reading Your coding agents. One workspace. with a Watch the trailer (00:43) button and a diagram connecting Orchestrator, Coder, and Reviewer." />
   </a>
   <br />
   <a href="./.github/readme/egress-code-trailer.mp4"><strong>Open the extended trailer (MP4, 42.7 seconds · 16.2 MB)</strong></a>
@@ -37,9 +37,9 @@
 <details>
   <summary>View the full desktop workspace screenshot</summary>
   <p align="center">
-    <img src="./.github/readme/workspace-hero.webp" width="100%" alt="Live Egress Code workspace showing clean demo projects acme-api, checkout-web, and mobile-client, a completed Showcase turn with a 12 passed test summary and TypeScript code block, composer controls for Execution mode, Showcase, and voice input, and acme-api src math.ts open in the right-hand Diff and file inspector" />
+    <img src="./.github/readme/workspace-hero.webp" width="100%" alt="Egress Code workspace showing demo projects acme-api, checkout-web, and mobile-client, a simulated Showcase replay turn with a 12 passed summary and TypeScript snippet, composer controls for Execution mode, Showcase, and voice input, and an independent acme-api src math.ts example open in the right-hand inspector" />
     <br />
-    <sub>Live workspace with <code>acme-api</code>, <code>checkout-web</code>, and <code>mobile-client</code>, a completed <code>Showcase</code> turn (<code>12 passed</code>), composer controls (<code>Execution mode</code>, <code>Showcase</code>, voice input), and <code>acme-api &gt; src &gt; math.ts</code> open in the right-hand inspector.</sub>
+    <sub>Workspace screenshot with <code>acme-api</code>, <code>checkout-web</code>, and <code>mobile-client</code>, a simulated <code>Showcase</code> replay turn (<code>12 passed</code>) displayed alongside an independent <code>acme-api &gt; src &gt; math.ts</code> example in the right-hand inspector (the replay does not edit the displayed file), and composer controls for <code>Execution mode</code>, <code>Showcase</code>, and voice input.</sub>
   </p>
 </details>
 
@@ -122,7 +122,7 @@ vp i
 vp run dev
 ```
 
-Optionally copy `.env.example` to `.env` if you want to configure EC Connect or mobile/hosted settings; it is not required for local development (never commit `.env`). On Windows, use `node_modules\.bin\vp.cmd` if `vp` is not on your `PATH`. To package local desktop installers from source, run `vp run dist:desktop:win` (or append `:x64` or `:arm64` to select the architecture).
+Open the pairing URL printed by the dev runner to authenticate a new browser; the bare origin does not sign you in. Optionally copy `.env.example` to `.env` if you want to configure EC Connect or mobile/hosted settings; it is not required for local development (never commit `.env`). On Windows, use `node_modules\.bin\vp.cmd` if `vp` is not on your `PATH`. To package local desktop installers from source, run `vp run dist:desktop:win` (or append `:x64` or `:arm64` to select the architecture).
 
 ### Developing iPhone Apps from Windows (Optional)
 
@@ -155,14 +155,14 @@ Open **Settings → Providers & tools**, choose an environment, and enable any i
 Egress Code replaces fragile single-prompt loops with structured multi-agent orchestration ([adaptive execution & Usage Saver](./docs/user/adaptive-execution-and-usage-saver.md)):
 
 - **6 execution modes:** `auto`, `native`, `augmented`, `team`, `hybrid`, and `manual`, paired with selective capability policies for `Scratchpad`, `Checklist`, and `Agent team`.
-- **Four standard roles plus custom teams:** Configure prioritized `Preferred` and `Fallback` teams in **Settings → Agent Teams** with the standard `Orchestrator`, `Planner`, `Coder`, and `Reviewer` roles, or customize role prompts and assignments to fit your workflow.
+- **Three standard roles plus custom teams:** Configure ordered `Preferred` and `Fallback` teams in **Settings → Agent Teams** with the standard `Orchestrator`, `Coder`, and `Reviewer` roles, or add custom roles and customize role prompts and assignments to fit your workflow.
 - **Evidence-gated coordination:** Checklist DAGs track dependencies and verification evidence; the Visual Scratchpad detects stale notes via file hashes; Candidate Verification Receipts and Zero-Context Independent Reviews catch regressions before landing; persistent repo lessons live in `.agents/lessons.md`.
 - **Safe concurrency & resilience:** Isolated Git worktrees, file reservations (`advisory` or `enforce`), automatic provider failover on usage limits, and operator-approved cap extensions.
 
 <p align="center">
-  <img src="./.github/readme/team-switcher-showcase.webp" width="543" alt="Active Team popover showing Orchestrator (Lead) and Planner on GPT-6.3-Astra, Coder on Gemini 4 Neon High, and Reviewer on Claude Opus 5.5." />
+  <img src="./.github/readme/team-priority.png" width="100%" alt="Settings Agent Teams showing All roles ready and two ordered teams under Team priority: Team 1 marked Preferred and Team 2 marked Fallback, with Team 1 selected below." />
   <br />
-  <sub>Switch between single-agent runs and mixed-model teams right from the composer.</sub>
+  <sub>Order <code>Preferred</code> and <code>Fallback</code> teams by priority in <code>Settings → Agent Teams</code>. The card shows <code>All roles ready</code>, and reordering keeps existing threads on their assigned team.</sub>
 </p>
 
 ### SIM Memory and Cross-Model Lesson Transfer
@@ -174,9 +174,9 @@ SIM memory carries lessons into future agent turns and shows which lessons hold 
 - **Cross-model transfer evidence:** Track active and global rule counts, confirmed transfers, regressions, and per-model pass rates. Evidence comes from verification runs, reviews, completion receipts, and manual observations.
 
 <p align="center">
-  <img src="./.github/readme/sim-memory.webp" width="100%" alt="Settings Memory showing the live SIM memory ledger with summary cards for active and global rules, confirmed transfers, regressions, and pass rate above search, filters, and grouped lesson records" />
+  <img src="./.github/readme/sim-memory.png" width="100%" alt="Settings Memory showing SIM memory with 3 active example project lessons, 0 global rules, 0 confirmed transfer, 0 regressed rules, no pass/fail verdicts yet, search, Grouped and List views, filters including Problem group and Transfer status, and records for Boundary values, Currency rounding, and Pagination." />
   <br />
-  <sub>The live SIM memory ledger in <code>Settings → Memory</code> shows transfer and pass-rate summaries alongside searchable, filterable lesson groups.</sub>
+  <sub><code>Settings → Memory</code> showing three example project lessons with search, <code>Grouped</code>/<code>List</code> views, and group and transfer filters.</sub>
 </p>
 
 ### Multi-Provider Control Plane and Usage Saver
@@ -227,7 +227,7 @@ Keep tools, secrets, checkpoints, and pull requests tightly integrated:
 
 Test UI changes, streaming turns, and end-to-end flows with **$0 in model tokens**:
 
-- **Isolated dev state:** On a main checkout or plain `git clone`, `vp run dev` stores state in `~/.ec/dev` (or `ECCODE_HOME`) unless you pass `--home-dir .ec` (linked Git worktrees default to `<worktree>/.ec`). It never touches `~/.ec/userdata`.
+- **Isolated dev state:** On a main checkout or plain `git clone`, `vp run dev` stores state in `~/.ec/dev` (or `ECCODE_HOME`) unless you pass `--home-dir .ec`. Linked Git worktrees default to `<worktree>/.ec` and may seed a missing dev database from a read-only snapshot of `~/.ec/userdata/statev2.sqlite` on first run (when at most 500 MiB); skip seeding with `--no-seed` or `ECCODE_DEV_SEED=0`. Dev runs never write to `~/.ec/userdata`.
 - **Replay (dev) `showcase` scenario:** Trigger deterministic simulated streaming through the real adapter and orchestrator via `Ctrl+Alt+Shift+R` → `showcase`, `window.ecdev.replay("showcase")` in the browser console, or from a terminal with `vp run dev --home-dir .ec` running and this repository added as a project:
 
 ```bash
