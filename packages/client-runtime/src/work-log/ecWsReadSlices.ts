@@ -415,8 +415,9 @@ const PARTIAL_DEDUP_PATTERN =
   /^\[.+ L\d+-L?\d+(?:, L\d+-L?\d+)* already read earlier in this run\]$/;
 const READ_RESULT_MAX_LENGTH = 128 * 1024;
 
-function extractReadResultText(output: unknown): string | undefined {
-  if (typeof output === "string") return output;
+function extractReadResultText(value: unknown): string | undefined {
+  if (typeof value === "string") return value;
+  const output = Array.isArray(value) ? { content: value } : value;
   if (!isPlainRecord(output) || output.isError === true || output.truncated === true) {
     return undefined;
   }

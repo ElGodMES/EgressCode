@@ -96,6 +96,17 @@ describe("workspace read identity", () => {
 });
 
 describe("parseEcWsReadResult", () => {
+  it("recognizes batched reads stored as a bare array of MCP text parts", () => {
+    const first = "src/app.tsx L3-3/10 (tsx, 42B, truncated, next_start_line=4)\n3|   const a = 1;";
+    const second = "src/app.tsx L8-8/10 (tsx, 42B)\n8|   return <div />;";
+    const text = { type: "text", text: first + "\n\n" + second };
+    expect(parseEcWsReadResult([text])).toMatchObject([
+      { kind: "source", language: "tsx", note: "truncated, next_start_line=4", rawText: first },
+      { kind: "source", lines: [{ number: 8, text: "  return <div />;" }] },
+    ]);
+    expect(parseEcWsReadResult([text, { type: "image", data: "opaque" }])).toBeNull();
+  });
+
   it("retains recorded file metadata for the inspector", () => {
     expect(
       parseEcWsReadResult("src/app.ts L3-4/10 (typescript, 42B)\n3| const a = 1;\n4| a;")?.[0],
