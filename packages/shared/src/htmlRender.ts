@@ -222,19 +222,20 @@ export function htmlRenderTheme(
 }
 
 export const HTML_RENDER_THEME_GUIDE = [
-  "Use theme CSS variables on :root, not fixed colors:",
+  "Use :root theme vars, not fixed colors:",
   "--background, --foreground, --muted, --card, --popover, --secondary, --border, --ring, --primary, --accent, --destructive, --warning, --success, --info, --code-background",
-  "(most have a matching -foreground; accent, destructive, and warning also have -surface),",
-  "--chart-1 to --chart-6, --radius, --font-sans, --font-mono.",
-  "The base sheet sets background, text, and font.",
+  "(most have -foreground; accent/destructive/warning also -surface),",
+  "--chart-1..6, --radius, --font-sans, --font-mono.",
+  "Base sets bg/text/font.",
 ].join(" ");
 
 export const HTML_RENDER_LAYOUT_GUIDE = [
-  `Frame width is reply width (${HTML_RENDER_COLUMN_WIDTH}px desktop, about 360px phones), on the thread background.`,
-  "Leave html, body, and the outer element with no background color, no outer card, border, banner title, or side padding. This wins over any rule that sets a page background.",
-  "EC adds an overridable 8px html gutter for selection rings and shadows. Use fluid widths within it.",
-  "A box that needs its own background gets 16px padding and var(--radius) corners. Give charts fixed pixel heights.",
-  "Let content set the height. Do not use vh units or height:100% on html or body. Both are rejected or loop.",
+  `Width: ${HTML_RENDER_COLUMN_WIDTH}px desktop, ~360px phone.`,
+  "Keep html/body/outer transparent: no outer card, border, banner title, or side padding (overrides page-bg rules).",
+  "8px overridable html gutter; fluid widths.",
+  "Shaded boxes: 16px padding, var(--radius).",
+  "Charts: fixed px height.",
+  "Content sets height; no vh or height:100% on html/body (rejected/loops).",
 ].join(" ");
 
 const HOST_CONTEXT_CHANGED_METHOD = "ui/notifications/host-context-changed";

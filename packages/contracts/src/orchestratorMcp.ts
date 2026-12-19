@@ -58,21 +58,20 @@ export const OrchestratorMcpClientRequestId = TrimmedNonEmptyString.check(Schema
         : "clientRequestId must contain valid paired Unicode surrogates.",
     ),
   )
-  .annotate({ description: "Same call retry: reuse key. New call: new key." });
+  .annotate({ description: "Retry key: reuse on retry." });
 
 // OpenCode 1.15 serializes nested MCP union objects as JSON strings; decode that form at the boundary.
 const OrchestratorMcpScheduleFromJsonString = Schema.fromJsonString(
   ScheduledTaskUpsertSchedule,
 ).annotate({
-  description: "JSON-text schedule. Prefer the object form.",
+  description: "JSON string; prefer object.",
 });
 
 const OrchestratorMcpSchedule = Schema.Union([
   ScheduledTaskUpsertSchedule,
   OrchestratorMcpScheduleFromJsonString,
 ]).annotate({
-  description:
-    "Trigger types: interval (everyMs), fixed_time (timeOfDay, weekdays?), once (runAt), webhook.",
+  description: "interval|fixed_time|once|webhook.",
 });
 
 const OrchestratorMcpTargetOptionsFromRecord = Schema.Record(
@@ -173,7 +172,7 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   title: Schema.optional(OrchestratorMcpTitle),
   role: Schema.optional(OrchestratorMcpTaskRole),
   teammateId: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(64))).annotate({
-    description: "Copy the roster's optional teammateId to select its configured brief.",
+    description: "Roster teammateId for its brief.",
   }),
   tier: Schema.optional(OrchestratorMcpTaskTier),
   isolation: Schema.optional(Schema.Literals(["shared", "worktree"])),
@@ -591,7 +590,7 @@ export const OrchestratorMcpThreadSendInput = Schema.Struct({
   mode: Schema.optional(Schema.Literals(["auto", "queue", "steer", "restart"])),
   freshContext: Schema.optional(
     Schema.Boolean.annotate({
-      description: "New provider session, no prior thread context (/clear). Never steers.",
+      description: "New session (/clear); never steers.",
     }),
   ),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
@@ -616,8 +615,7 @@ export const OrchestratorMcpThreadWaitInput = Schema.Struct({
   timeoutMs: Schema.optional(Schema.Finite),
   untilDelegatedWorkSettled: Schema.optional(
     Schema.Boolean.annotate({
-      description:
-        "Await delegated/background tasks and completions; `resultRun` is the final-answer run.",
+      description: "Await delegated/bg tasks; `resultRun` is final.",
     }),
   ),
 });
@@ -752,8 +750,7 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
   enabled: Schema.optional(Schema.Boolean.annotate({ description: "Default true." })),
   bindToCurrentThread: Schema.optional(
     Schema.Boolean.annotate({
-      description:
-        "Post here or new thread/run. Default true in own project, else false; updates keep it.",
+      description: "Def true in own project, else false; updates keep.",
     }),
   ),
   freshSession: Schema.optional(
@@ -854,10 +851,10 @@ export const OrchestratorMcpRequestSecretInput = Schema.Struct({
   }),
   placeholder: Schema.optional(TrimmedNonEmptyString),
   delivery: Schema.optional(Schema.Literals(["secretRef", "file"])).annotate({
-    description: "secretRef (default) for tool; file for command.",
+    description: "secretRef (def) or file.",
   }),
   value: Schema.optional(PastedSecretValue).annotate({
-    description: "Pasted here; no card.",
+    description: "Pasted; no card.",
   }),
   /** Default 10 minutes. */
   timeoutMs: Schema.optional(
@@ -895,19 +892,19 @@ export type OrchestratorMcpRequestSecretResult = typeof OrchestratorMcpRequestSe
 
 export const OrchestratorMcpEnvironmentLinkInput = Schema.Struct({
   environmentId: Schema.optional(EnvironmentId).annotate({
-    description: "Known machine ID; otherwise user picks in the card.",
+    description: "Known machine ID; else user picks.",
   }),
   url: Schema.optional(TrimmedNonEmptyString).annotate({
-    description: "User-provided address only: HTTPS, Tailscale, LAN, loopback.",
+    description: "User-given HTTPS/Tailscale/LAN/loopback URL.",
   }),
   hint: Schema.optional(TrimmedNonEmptyString).annotate({
-    description: 'User\'s machine wording (e.g. "vps") preselects it.',
+    description: "User wording preselects machine.",
   }),
   reason: Schema.optional(TrimmedNonEmptyString).annotate({
-    description: "One card sentence.",
+    description: "Card sentence.",
   }),
   requestedAccess: Schema.optional(AuthMcpClientAccess).annotate({
-    description: "User chooses; suggestion defaults to approval-required.",
+    description: "Def: approval-required; user chooses.",
   }),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
 });

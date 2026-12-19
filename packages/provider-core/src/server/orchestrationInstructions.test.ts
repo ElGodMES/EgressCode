@@ -947,7 +947,11 @@ describe("EC orchestration instructions", () => {
       assert.include(contract, "stop on evidenced pass", role);
       assert.notMatch(contract, /<session_checkout/, role);
       assert.notMatch(contract, /\u2014/, role);
-      assert.isBelow(Buffer.byteLength(contract, "utf8"), 1_400, role);
+      assert.isBelow(
+        Buffer.byteLength(contract, "utf8"),
+        role === "orchestrator" ? 1_700 : 1_400,
+        role,
+      );
     }
 
     assert.include(EC_AGENT_TOOL_CONTRACTS.coder, "`ec_ws_replace`");
@@ -1233,8 +1237,30 @@ describe("EC orchestration instructions", () => {
       assert.notMatch(text, /<session_checkout/, label);
       assert.notMatch(text, /cwd=/, label);
       assert.notMatch(text, /\u2014/, label);
-      assert.isBelow(Buffer.byteLength(text, "utf8"), 1_400, label);
+      const maxBytes = label.endsWith("rchestrator") ? 1_700 : 1_400;
+      assert.isBelow(Buffer.byteLength(text, "utf8"), maxBytes, label);
     }
+
+    const cheatSheet = orchestrator.split("### Core eccode tools\n")[1];
+    assert.isDefined(cheatSheet);
+    const cheatSheetLines = ["### Core eccode tools", ...cheatSheet!.split("\n")];
+    assert.isAtLeast(cheatSheetLines.length, 6);
+    assert.isAtMost(cheatSheetLines.length, 10);
+    assert.match(cheatSheet!, /^[\x00-\x7F]+$/);
+    for (const toolName of [
+      "ec_ws_read",
+      "ec_ws_replace",
+      "ec_verify",
+      "ec_verify_diff",
+      "ec_checklist",
+    ]) {
+      assert.include(cheatSheet!, toolName);
+    }
+    assert.notInclude(planOrchestrator, "ec_ws_replace");
+    assert.notInclude(planner, "### Core eccode tools");
+    assert.notInclude(inspector, "### Core eccode tools");
+    assert.notInclude(coder, "### Core eccode tools");
+    assert.notInclude(reviewer, "### Core eccode tools");
 
     assert.include(orchestrator, "`delegate_task`");
     assert.notInclude(

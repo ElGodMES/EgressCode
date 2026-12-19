@@ -15,9 +15,8 @@ import { BrowserProfileId } from "./browserProfile.ts";
 const BoundedUrl = Schema.String.check(Schema.isTrimmed())
   .check(Schema.isNonEmpty())
   .check(Schema.isMaxLength(2048));
-const URL_GUIDANCE = "Absolute http(s) URL, or a bare host (https; http for loopback).";
-const PROFILE_GUIDANCE =
-  "Profile id or name from preview_status, for a new tab. Default: the user's. A tab keeps its profile.";
+const URL_GUIDANCE = "http(s) URL or bare host.";
+const PROFILE_GUIDANCE = "New-tab profile id/name from preview_status; default user's.";
 const OptionalTimeoutMs = Schema.optional(
   Schema.Int.check(Schema.isGreaterThan(0)).check(Schema.isLessThanOrEqualTo(60_000)),
 ).annotate({ description: "Default 15000." });
@@ -151,21 +150,21 @@ export type PreviewAutomationDialogInput = typeof PreviewAutomationDialogInput.T
 export const PreviewAutomationOpenInput = Schema.Struct({
   ...PreviewAutomationTabTargetFields,
   url: Schema.optional(BoundedUrl).annotate({
-    description: `First page URL. ${URL_GUIDANCE} Omit to open a blank tab.`,
+    description: `${URL_GUIDANCE} Omit for blank.`,
   }),
   open: Schema.optional(
     Schema.Boolean.annotate({
-      description: "Show the preview to the user. Default true. False for background only.",
+      description: "Show tab. Default true.",
     }),
   ),
   show: Schema.optional(
     Schema.Boolean.annotate({
-      description: "Old alias for `open`.",
+      description: "Alias for `open`.",
     }),
   ),
   reuseExistingTab: Schema.optional(
     Schema.Boolean.annotate({
-      description: "Reuse `tabId`, or your current tab. Default true. False makes a new tab.",
+      description: "Default true; false opens new tab.",
     }),
   ),
   profileId: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(64))).annotate({
@@ -184,7 +183,7 @@ export const BrowserNavigationTarget = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("url"),
     url: BoundedUrl.annotate({
-      description: `Website URL. ${URL_GUIDANCE}`,
+      description: URL_GUIDANCE,
     }),
   }),
   Schema.Struct({
@@ -199,7 +198,7 @@ export const BrowserNavigationTarget = Schema.Union([
     ),
     path: Schema.optional(
       Schema.String.annotate({
-        description: "Path, query, and fragment, such as /settings?tab=account.",
+        description: "Path/query/fragment, e.g. /settings?tab=account.",
       }),
     ),
   }),
@@ -209,7 +208,7 @@ export type BrowserNavigationTarget = typeof BrowserNavigationTarget.Type;
 export const PreviewAutomationNavigateInput = Schema.Struct({
   ...PreviewAutomationTabTargetFields,
   url: Schema.optional(BoundedUrl).annotate({
-    description: `Website URL. ${URL_GUIDANCE} For public pages.`,
+    description: URL_GUIDANCE,
   }),
   target: Schema.optional(BrowserNavigationTarget),
   readiness: Schema.optional(Schema.Literals(["load", "domContentLoaded", "none"])).annotate({

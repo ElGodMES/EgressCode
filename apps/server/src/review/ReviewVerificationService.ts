@@ -3407,6 +3407,7 @@ export const make = Effect.gen(function* () {
     let firstNonTypecheckError: ReviewDiagnosticItem | undefined;
     let currentSource: ReviewDiagnosticSource | null = null;
     let cancelAttempt: Effect.Effect<void, ReviewVerificationError> = Effect.void;
+    let mergeParallelStageResults: (cancelledNowMs?: number) => void = () => {};
     const cancelledRef = yield* Ref.make(false);
     const publishGate = yield* Semaphore.make(1);
     const runStateRef = yield* Ref.make<VerificationRunState>("running");
@@ -3435,7 +3436,7 @@ export const make = Effect.gen(function* () {
       }
     };
 
-    const finalizeParsedGate = (params: {
+    const buildParsedGate = (params: {
       readonly source: ReviewDiagnosticSource;
       readonly exitCode: number;
       readonly durationMs: number;
@@ -3446,8 +3447,12 @@ export const make = Effect.gen(function* () {
       readonly outputTruncated?: boolean | undefined;
       // A nonzero step printed no parsed error of its own, so other output cannot explain it.
       readonly unexplainedStepFailure?: boolean | undefined;
-    }): ReviewVerifyCheckResult => {
-      const items = params.parsed.diagnostics.map(toReviewDiagnosticItem);
+    }): {
+      readonly check: ReviewVerifyCheckResult;
+      readonly diagnostics: ReadonlyArray<ReviewDiagnosticItem>;
+      readonly stepTruncated: boolean;
+    } => {
+      const diagnostics = params.parsed.diagnostics.map(toReviewDiagnosticItem);
       let errorCount = params.parsed.errorCount;
       const warningCount = params.parsed.warningCount;
       const outOfScopeErrorCount = params.parsed.outOfScopeErrorCount;
@@ -3462,34 +3467,43 @@ export const make = Effect.gen(function* () {
         outOfScopeErrorCount > 0;
       const unparsedCrash = params.exitCode !== 0 && errorCount === 0 && !failedSolelyOutOfScope;
 
-      appendDiagnostics(items, params.parsed.truncated || params.outputTruncated === true);
+      const stepTruncated = params.parsed.truncated || params.outputTruncated === true;
       if (unparsedCrash) {
         errorCount = 1;
-        appendDiagnostics(
-          [
-            syntheticFailureDiagnostic(
-              params.source,
-              params.fallbackFile,
-              summarizeCommandFailure(params.source, params.exitCode, params.logTail),
-            ),
-          ],
-          false,
+        diagnostics.push(
+          syntheticFailureDiagnostic(
+            params.source,
+            params.fallbackFile,
+            summarizeCommandFailure(params.source, params.exitCode, params.logTail),
+          ),
         );
       }
 
       const status: ReviewVerifyCheckResult["status"] = errorCount > 0 ? "failed" : "passed";
       return {
-        source: params.source,
-        status,
-        exitCode: params.exitCode,
-        durationMs: params.durationMs,
-        errorCount,
-        warningCount,
-        ...(params.useScopedDiagnostics || outOfScopeErrorCount > 0
-          ? { outOfScopeErrorCount }
-          : {}),
-        ...(params.logTail !== undefined ? { logTail: params.logTail } : {}),
+        check: {
+          source: params.source,
+          status,
+          exitCode: params.exitCode,
+          durationMs: params.durationMs,
+          errorCount,
+          warningCount,
+          ...(params.useScopedDiagnostics || outOfScopeErrorCount > 0
+            ? { outOfScopeErrorCount }
+            : {}),
+          ...(params.logTail !== undefined ? { logTail: params.logTail } : {}),
+        },
+        diagnostics,
+        stepTruncated,
       };
+    };
+
+    const finalizeParsedGate = (
+      params: Parameters<typeof buildParsedGate>[0],
+    ): ReviewVerifyCheckResult => {
+      const built = buildParsedGate(params);
+      appendDiagnostics(built.diagnostics, built.stepTruncated);
+      return built.check;
     };
 
     const runWorkflow = Effect.gen(function* () {
@@ -3636,117 +3650,202 @@ export const make = Effect.gen(function* () {
           : undefined;
       const platform = yield* HostProcess.Platform;
 
-      currentSource = "typecheck";
-      currentStepStartMs = yield* Clock.currentTimeMillis;
+      type ParallelVerifySource = "typecheck" | "lint" | "test";
+      interface ParallelStageOutcome {
+        readonly check: ReviewVerifyCheckResult;
+        readonly diagnostics: ReadonlyArray<ReviewDiagnosticItem>;
+        readonly stepTruncated: boolean;
+        readonly typecheckOutputTruncated?: boolean;
+        readonly firstAttributableTypecheck?: ReviewDiagnosticItem | undefined;
+      }
+      const parallelVerifySources: ReadonlyArray<ParallelVerifySource> = [
+        "typecheck",
+        "lint",
+        "test",
+      ];
+      const parallelStageStarts = new Map<ParallelVerifySource, number>();
+      const parallelStageResults = new Map<ParallelVerifySource, ParallelStageOutcome>();
+      let parallelPhaseMerged = false;
       let typecheckOutputTruncated = false;
-      let typecheckUnexplainedStep = false;
       let firstAttributableTypecheck: ReviewDiagnosticItem | undefined;
-      const typecheckCommands =
-        targetFiles.length === 0
-          ? []
-          : yield* resolveTypecheckCommands(effectiveRoot, plan.typecheckDirs, plan.lintFiles);
-      if (typecheckCommands.length === 0) {
-        completedChecks.push({
-          source: "typecheck",
+
+      mergeParallelStageResults = (cancelledNowMs?: number) => {
+        if (parallelPhaseMerged) return;
+        parallelPhaseMerged = true;
+        for (const source of parallelVerifySources) {
+          const outcome = parallelStageResults.get(source);
+          if (outcome !== undefined) {
+            completedChecks.push(outcome.check);
+            appendDiagnostics(outcome.diagnostics, outcome.stepTruncated);
+            if (source === "typecheck") {
+              if (outcome.typecheckOutputTruncated) typecheckOutputTruncated = true;
+              if (outcome.firstAttributableTypecheck !== undefined) {
+                firstAttributableTypecheck = outcome.firstAttributableTypecheck;
+              }
+            }
+            continue;
+          }
+          const startedAtMs = parallelStageStarts.get(source);
+          if (cancelledNowMs !== undefined && startedAtMs !== undefined) {
+            completedChecks.push({
+              source,
+              status: "cancelled",
+              exitCode: null,
+              durationMs: Math.max(0, cancelledNowMs - startedAtMs),
+              errorCount: 0,
+              warningCount: 0,
+            });
+          }
+        }
+      };
+
+      const skippedStageOutcome = (
+        source: ParallelVerifySource,
+        durationMs = 0,
+      ): ParallelStageOutcome => ({
+        check: {
+          source,
           status: "skipped",
           exitCode: null,
-          durationMs: 0,
+          durationMs,
           errorCount: 0,
           warningCount: 0,
-        });
-      } else {
-        const rewrittenChunks: Array<string> = [];
-        const stdoutLogs: Array<string> = [];
-        const stderrLogs: Array<string> = [];
-        let worstExitCode = 0;
-        let executedCount = 0;
-        for (const cmd of typecheckCommands) {
-          const outcome =
-            cmd.command === "vp"
-              ? yield* runVpStepOrSkip({
-                  source: "typecheck",
-                  args: cmd.args,
-                  cwd: cmd.stepCwd,
-                  workspaceRoot: effectiveRoot,
-                  env: sanitizedEnv,
-                  requirePackageManifest: true,
-                  hasAffectedPackages: plan.affectedPackages.length > 0,
-                })
-              : yield* runSpawnedStep({
-                  source: "typecheck",
-                  command: cmd.command,
-                  args: cmd.args,
-                  cwd: cmd.stepCwd,
-                  env: sanitizedEnv,
-                }).pipe(Effect.map((step) => ({ kind: "executed" as const, step })));
-          if (outcome.kind === "skipped") continue;
-          executedCount += 1;
-          const stepResult = outcome.step;
-          if (stepResult.exitCode !== 0 && worstExitCode === 0) {
-            worstExitCode = stepResult.exitCode;
-          }
-          if (stepResult.outputTruncated) typecheckOutputTruncated = true;
-          stdoutLogs.push(stepResult.stdoutText);
-          stderrLogs.push(stepResult.stderrText);
-          const combinedStepText = [stepResult.stdoutText, stepResult.stderrText]
-            .filter((part) => part.length > 0)
-            .join("\n");
-          const rewrittenStepText = rewriteTypeScriptSubdirPaths(
-            path,
-            effectiveRoot,
-            cmd.stepCwd,
-            combinedStepText,
-          );
-          if (isUnexplainedTypecheckStep(stepResult.exitCode, rewrittenStepText, effectiveRoot)) {
-            typecheckUnexplainedStep = true;
-          }
-          rewrittenChunks.push(rewrittenStepText);
+        },
+        diagnostics: [],
+        stepTruncated: false,
+      });
+
+      const verifyCacheRoot =
+        (yield* resolveEnclosingWorkspaceRoot(effectiveRoot)) ?? effectiveRoot;
+
+      const runParallelStage = Effect.fn("runParallelStage")(function* (
+        source: ParallelVerifySource,
+        run: (stageStartMs: number) => Effect.Effect<ParallelStageOutcome, ReviewVerificationError>,
+      ) {
+        const stageStartMs = yield* Clock.currentTimeMillis;
+        parallelStageStarts.set(source, stageStartMs);
+        return yield* run(stageStartMs).pipe(
+          Effect.tap((outcome) =>
+            Effect.sync(() => {
+              parallelStageResults.set(source, outcome);
+              parallelStageStarts.delete(source);
+            }),
+          ),
+          Effect.tapError(() =>
+            Effect.sync(() => {
+              parallelStageStarts.delete(source);
+            }),
+          ),
+        );
+      });
+
+      const runTypecheckStage = Effect.fn("runTypecheckStage")(function* (
+        stageStartMs: number,
+      ): Effect.fn.Return<ParallelStageOutcome, ReviewVerificationError> {
+        const typecheckCommands =
+          targetFiles.length === 0
+            ? []
+            : yield* resolveTypecheckCommands(effectiveRoot, plan.typecheckDirs, plan.lintFiles);
+        if (typecheckCommands.length === 0) {
+          return skippedStageOutcome("typecheck");
         }
-        const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - currentStepStartMs);
-        if (executedCount === 0) {
-          completedChecks.push({
-            source: "typecheck",
-            status: "skipped",
-            exitCode: null,
-            durationMs,
-            errorCount: 0,
-            warningCount: 0,
-          });
-        } else {
-          const typecheckOutput = rewrittenChunks.join("\n");
-          // Only a full run records an outcome, and it is never path-scoped. Parse it uncapped
-          // once so an in-scope error past the display cap still keys the strike.
-          const fullParse = isPartialRun
-            ? undefined
-            : parseTypeScriptVerifyDiagnostics({
-                output: typecheckOutput,
-                workspaceRoot: effectiveRoot,
-                maxDiagnostics: Number.POSITIVE_INFINITY,
-              });
-          const parsed =
-            fullParse === undefined
-              ? parseTypeScriptVerifyDiagnostics({
+        return yield* withVerifyExecutionSlot(
+          scopedVerifyCacheKeys("typecheck", verifyCacheRoot, platform),
+          Effect.gen(function* () {
+            let stageOutputTruncated = false;
+            let stageUnexplainedStep = false;
+            let stageAttributable: ReviewDiagnosticItem | undefined;
+            const rewrittenChunks: Array<string> = [];
+            const stdoutLogs: Array<string> = [];
+            const stderrLogs: Array<string> = [];
+            let worstExitCode = 0;
+            let executedCount = 0;
+            for (const cmd of typecheckCommands) {
+              const outcome =
+                cmd.command === "vp"
+                  ? yield* runVpStepOrSkip({
+                      source: "typecheck",
+                      args: cmd.args,
+                      cwd: cmd.stepCwd,
+                      workspaceRoot: effectiveRoot,
+                      env: sanitizedEnv,
+                      requirePackageManifest: true,
+                      hasAffectedPackages: plan.affectedPackages.length > 0,
+                    })
+                  : yield* runSpawnedStep({
+                      source: "typecheck",
+                      command: cmd.command,
+                      args: cmd.args,
+                      cwd: cmd.stepCwd,
+                      env: sanitizedEnv,
+                    }).pipe(Effect.map((step) => ({ kind: "executed" as const, step })));
+              if (outcome.kind === "skipped") continue;
+              executedCount += 1;
+              const stepResult = outcome.step;
+              if (stepResult.exitCode !== 0 && worstExitCode === 0) {
+                worstExitCode = stepResult.exitCode;
+              }
+              if (stepResult.outputTruncated) stageOutputTruncated = true;
+              stdoutLogs.push(stepResult.stdoutText);
+              stderrLogs.push(stepResult.stderrText);
+              const combinedStepText = [stepResult.stdoutText, stepResult.stderrText]
+                .filter((part) => part.length > 0)
+                .join("\n");
+              const rewrittenStepText = rewriteTypeScriptSubdirPaths(
+                path,
+                effectiveRoot,
+                cmd.stepCwd,
+                combinedStepText,
+              );
+              if (
+                isUnexplainedTypecheckStep(stepResult.exitCode, rewrittenStepText, effectiveRoot)
+              ) {
+                stageUnexplainedStep = true;
+              }
+              rewrittenChunks.push(rewrittenStepText);
+            }
+            const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - stageStartMs);
+            if (executedCount === 0) {
+              return skippedStageOutcome("typecheck", durationMs);
+            }
+            const typecheckOutput = rewrittenChunks.join("\n");
+            // Only a full run records an outcome, and it is never path-scoped. Parse it uncapped
+            // once so an in-scope error past the display cap still keys the strike.
+            const fullParse = isPartialRun
+              ? undefined
+              : parseTypeScriptVerifyDiagnostics({
                   output: typecheckOutput,
                   workspaceRoot: effectiveRoot,
-                  ...(scopedFiles !== undefined ? { scopedFiles } : {}),
-                })
-              : {
-                  ...fullParse,
-                  diagnostics: fullParse.diagnostics.slice(0, MAX_VERIFY_DIAGNOSTICS),
-                  truncated: fullParse.diagnostics.length > MAX_VERIFY_DIAGNOSTICS,
-                };
-          const attributable = fullParse?.diagnostics.find(
-            (diag) =>
-              diag.severity === "error" &&
-              hasDiagnosticLocation(diag) &&
-              (checklistScope === undefined ||
-                isChangedFileInChecklistScope(diag.file, checklistScope, effectiveRoot, platform)),
-          );
-          if (attributable !== undefined) {
-            firstAttributableTypecheck = toReviewDiagnosticItem(attributable);
-          }
-          completedChecks.push(
-            finalizeParsedGate({
+                  maxDiagnostics: Number.POSITIVE_INFINITY,
+                });
+            const parsed =
+              fullParse === undefined
+                ? parseTypeScriptVerifyDiagnostics({
+                    output: typecheckOutput,
+                    workspaceRoot: effectiveRoot,
+                    ...(scopedFiles !== undefined ? { scopedFiles } : {}),
+                  })
+                : {
+                    ...fullParse,
+                    diagnostics: fullParse.diagnostics.slice(0, MAX_VERIFY_DIAGNOSTICS),
+                    truncated: fullParse.diagnostics.length > MAX_VERIFY_DIAGNOSTICS,
+                  };
+            const attributable = fullParse?.diagnostics.find(
+              (diag) =>
+                diag.severity === "error" &&
+                hasDiagnosticLocation(diag) &&
+                (checklistScope === undefined ||
+                  isChangedFileInChecklistScope(
+                    diag.file,
+                    checklistScope,
+                    effectiveRoot,
+                    platform,
+                  )),
+            );
+            if (attributable !== undefined) {
+              stageAttributable = toReviewDiagnosticItem(attributable);
+            }
+            const built = buildParsedGate({
               source: "typecheck",
               exitCode: worstExitCode,
               durationMs,
@@ -3754,61 +3853,54 @@ export const make = Effect.gen(function* () {
               useScopedDiagnostics,
               logTail: extractLogTail(stdoutLogs.join("\n"), stderrLogs.join("\n")),
               fallbackFile,
-              outputTruncated: typecheckOutputTruncated,
-              unexplainedStepFailure: typecheckUnexplainedStep,
-            }),
-          );
-        }
-      }
-      currentSource = null;
+              outputTruncated: stageOutputTruncated,
+              unexplainedStepFailure: stageUnexplainedStep,
+            });
+            return {
+              ...built,
+              typecheckOutputTruncated: stageOutputTruncated,
+              firstAttributableTypecheck: stageAttributable,
+            };
+          }),
+        );
+      });
 
-      currentSource = "lint";
-      currentStepStartMs = yield* Clock.currentTimeMillis;
-      if (plan.lintFiles.length === 0) {
-        completedChecks.push({
-          source: "lint",
-          status: "skipped",
-          exitCode: null,
-          durationMs: 0,
-          errorCount: 0,
-          warningCount: 0,
-        });
-      } else {
-        const lintOutcome = yield* runVpStepOrSkip({
-          source: "lint",
-          args: ["lint", "--format", "json", ...plan.lintFiles],
-          cwd: effectiveRoot,
-          workspaceRoot: effectiveRoot,
-          env: sanitizedEnv,
-          requirePackageManifest: true,
-          hasAffectedPackages: plan.affectedPackages.length > 0,
-        });
-        const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - currentStepStartMs);
-        if (lintOutcome.kind === "skipped") {
-          completedChecks.push({
-            source: "lint",
-            status: "skipped",
-            exitCode: null,
-            durationMs,
-            errorCount: 0,
-            warningCount: 0,
-          });
-        } else {
-          const stepResult = lintOutcome.step;
-          const trimmedStdout = stepResult.stdoutText.trim();
-          const lintParseOutput =
-            trimmedStdout.startsWith("{") || trimmedStdout.startsWith("[")
-              ? stepResult.stdoutBytes
-              : [stepResult.stdoutText, stepResult.stderrText]
-                  .filter((part) => part.length > 0)
-                  .join("\n");
-          const parsed = parseOxlintVerifyDiagnostics({
-            output: lintParseOutput,
-            workspaceRoot: effectiveRoot,
-            ...(scopedFiles !== undefined ? { scopedFiles } : {}),
-          });
-          completedChecks.push(
-            finalizeParsedGate({
+      const runLintStage = Effect.fn("runLintStage")(function* (
+        stageStartMs: number,
+      ): Effect.fn.Return<ParallelStageOutcome, ReviewVerificationError> {
+        if (plan.lintFiles.length === 0) {
+          return skippedStageOutcome("lint");
+        }
+        return yield* withVerifyExecutionSlot(
+          scopedVerifyCacheKeys("lint", verifyCacheRoot, platform),
+          Effect.gen(function* () {
+            const lintOutcome = yield* runVpStepOrSkip({
+              source: "lint",
+              args: ["lint", "--format", "json", ...plan.lintFiles],
+              cwd: effectiveRoot,
+              workspaceRoot: effectiveRoot,
+              env: sanitizedEnv,
+              requirePackageManifest: true,
+              hasAffectedPackages: plan.affectedPackages.length > 0,
+            });
+            const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - stageStartMs);
+            if (lintOutcome.kind === "skipped") {
+              return skippedStageOutcome("lint", durationMs);
+            }
+            const stepResult = lintOutcome.step;
+            const trimmedStdout = stepResult.stdoutText.trim();
+            const lintParseOutput =
+              trimmedStdout.startsWith("{") || trimmedStdout.startsWith("[")
+                ? stepResult.stdoutBytes
+                : [stepResult.stdoutText, stepResult.stderrText]
+                    .filter((part) => part.length > 0)
+                    .join("\n");
+            const parsed = parseOxlintVerifyDiagnostics({
+              output: lintParseOutput,
+              workspaceRoot: effectiveRoot,
+              ...(scopedFiles !== undefined ? { scopedFiles } : {}),
+            });
+            return buildParsedGate({
               source: "lint",
               exitCode: stepResult.exitCode,
               durationMs,
@@ -3817,98 +3909,88 @@ export const make = Effect.gen(function* () {
               logTail: extractLogTail(stepResult.stdoutText, stepResult.stderrText),
               fallbackFile,
               outputTruncated: stepResult.outputTruncated,
-            }),
-          );
+            });
+          }),
+        );
+      });
+
+      const runTestStage = Effect.fn("runTestStage")(function* (
+        stageStartMs: number,
+      ): Effect.fn.Return<ParallelStageOutcome, ReviewVerificationError> {
+        if (plan.vitestFiles.length === 0 && plan.nodeTestFiles.length === 0) {
+          return skippedStageOutcome("test");
         }
-      }
-      currentSource = null;
+        return yield* withVerifyExecutionSlot(
+          scopedVerifyCacheKeys("test", verifyCacheRoot, platform),
+          Effect.gen(function* () {
+            const testOutputs: Array<string> = [];
+            const stdoutLogs: Array<string> = [];
+            const stderrLogs: Array<string> = [];
+            let worstExitCode = 0;
+            let ranAnyTestCommand = false;
 
-      currentSource = "test";
-      currentStepStartMs = yield* Clock.currentTimeMillis;
-      if (plan.vitestFiles.length === 0 && plan.nodeTestFiles.length === 0) {
-        completedChecks.push({
-          source: "test",
-          status: "skipped",
-          exitCode: null,
-          durationMs: 0,
-          errorCount: 0,
-          warningCount: 0,
-        });
-      } else {
-        const testOutputs: Array<string> = [];
-        const stdoutLogs: Array<string> = [];
-        const stderrLogs: Array<string> = [];
-        let worstExitCode = 0;
-        let ranAnyTestCommand = false;
-
-        if (plan.vitestFiles.length > 0) {
-          const vitestOutcome = yield* runVpStepOrSkip({
-            source: "test",
-            args: ["test", "run", "--passWithNoTests", ...plan.vitestFiles],
-            cwd: effectiveRoot,
-            workspaceRoot: effectiveRoot,
-            env: sanitizedEnv,
-            requirePackageManifest: true,
-            hasAffectedPackages: plan.affectedPackages.length > 0,
-          });
-          if (vitestOutcome.kind === "executed") {
-            ranAnyTestCommand = true;
-            const vitestStep = vitestOutcome.step;
-            if (vitestStep.exitCode !== 0 && worstExitCode === 0) {
-              worstExitCode = vitestStep.exitCode;
+            if (plan.vitestFiles.length > 0) {
+              const vitestOutcome = yield* runVpStepOrSkip({
+                source: "test",
+                args: ["test", "run", "--passWithNoTests", ...plan.vitestFiles],
+                cwd: effectiveRoot,
+                workspaceRoot: effectiveRoot,
+                env: sanitizedEnv,
+                requirePackageManifest: true,
+                hasAffectedPackages: plan.affectedPackages.length > 0,
+              });
+              if (vitestOutcome.kind === "executed") {
+                ranAnyTestCommand = true;
+                const vitestStep = vitestOutcome.step;
+                if (vitestStep.exitCode !== 0 && worstExitCode === 0) {
+                  worstExitCode = vitestStep.exitCode;
+                }
+                stdoutLogs.push(vitestStep.stdoutText);
+                stderrLogs.push(vitestStep.stderrText);
+                testOutputs.push(
+                  [vitestStep.stdoutText, vitestStep.stderrText]
+                    .filter((part) => part.length > 0)
+                    .join("\n"),
+                );
+              }
             }
-            stdoutLogs.push(vitestStep.stdoutText);
-            stderrLogs.push(vitestStep.stderrText);
-            testOutputs.push(
-              [vitestStep.stdoutText, vitestStep.stderrText]
-                .filter((part) => part.length > 0)
-                .join("\n"),
-            );
-          }
-        }
 
-        if (plan.nodeTestFiles.length > 0) {
-          ranAnyTestCommand = true;
-          const nodeStep = yield* runSpawnedStep({
-            source: "test",
-            command: "node",
-            args: ["--test", ...plan.nodeTestFiles],
-            cwd: effectiveRoot,
-            env: sanitizedEnv,
-          });
-          if (nodeStep.exitCode !== 0 && worstExitCode === 0) {
-            worstExitCode = nodeStep.exitCode;
-          }
-          stdoutLogs.push(nodeStep.stdoutText);
-          stderrLogs.push(nodeStep.stderrText);
-          testOutputs.push(
-            [nodeStep.stdoutText, nodeStep.stderrText].filter((part) => part.length > 0).join("\n"),
-          );
-        }
+            if (plan.nodeTestFiles.length > 0) {
+              ranAnyTestCommand = true;
+              const nodeStep = yield* runSpawnedStep({
+                source: "test",
+                command: "node",
+                args: ["--test", ...plan.nodeTestFiles],
+                cwd: effectiveRoot,
+                env: sanitizedEnv,
+              });
+              if (nodeStep.exitCode !== 0 && worstExitCode === 0) {
+                worstExitCode = nodeStep.exitCode;
+              }
+              stdoutLogs.push(nodeStep.stdoutText);
+              stderrLogs.push(nodeStep.stderrText);
+              testOutputs.push(
+                [nodeStep.stdoutText, nodeStep.stderrText]
+                  .filter((part) => part.length > 0)
+                  .join("\n"),
+              );
+            }
 
-        const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - currentStepStartMs);
-        if (!ranAnyTestCommand) {
-          completedChecks.push({
-            source: "test",
-            status: "skipped",
-            exitCode: null,
-            durationMs,
-            errorCount: 0,
-            warningCount: 0,
-          });
-        } else {
-          // Sibling test files selected by changed source files belong to the pinned test scope.
-          const testScopedFiles =
-            scopedFiles === undefined
-              ? undefined
-              : [...new Set([...scopedFiles, ...plan.vitestFiles, ...plan.nodeTestFiles])];
-          const parsed = parseVitestVerifyDiagnostics({
-            output: testOutputs.join("\n"),
-            workspaceRoot: effectiveRoot,
-            ...(testScopedFiles !== undefined ? { scopedFiles: testScopedFiles } : {}),
-          });
-          completedChecks.push(
-            finalizeParsedGate({
+            const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - stageStartMs);
+            if (!ranAnyTestCommand) {
+              return skippedStageOutcome("test", durationMs);
+            }
+            // Sibling test files selected by changed source files belong to the pinned test scope.
+            const testScopedFiles =
+              scopedFiles === undefined
+                ? undefined
+                : [...new Set([...scopedFiles, ...plan.vitestFiles, ...plan.nodeTestFiles])];
+            const parsed = parseVitestVerifyDiagnostics({
+              output: testOutputs.join("\n"),
+              workspaceRoot: effectiveRoot,
+              ...(testScopedFiles !== undefined ? { scopedFiles: testScopedFiles } : {}),
+            });
+            return buildParsedGate({
               source: "test",
               exitCode: worstExitCode,
               durationMs,
@@ -3916,11 +3998,21 @@ export const make = Effect.gen(function* () {
               useScopedDiagnostics,
               logTail: extractLogTail(stdoutLogs.join("\n"), stderrLogs.join("\n")),
               fallbackFile: plan.vitestFiles[0] ?? plan.nodeTestFiles[0] ?? fallbackFile,
-            }),
-          );
-        }
-      }
-      currentSource = null;
+            });
+          }),
+        );
+      });
+
+      // Nonzero exits are check results. Execution errors must interrupt stuck siblings.
+      yield* Effect.all(
+        [
+          runParallelStage("typecheck", runTypecheckStage),
+          runParallelStage("lint", runLintStage),
+          runParallelStage("test", runTestStage),
+        ],
+        { concurrency: 3, discard: true },
+      );
+      mergeParallelStageResults();
 
       const cargoDirs = yield* resolveCargoDirectories(effectiveRoot, targetFiles);
       if (cargoDirs.length > 0) {
@@ -4379,6 +4471,7 @@ export const make = Effect.gen(function* () {
     if (wasCancelled || (Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause))) {
       yield* cancelAttempt;
       const nowMs = yield* Clock.currentTimeMillis;
+      mergeParallelStageResults(nowMs);
       if (currentSource !== null) {
         completedChecks.push({
           source: currentSource,

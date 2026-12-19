@@ -106,6 +106,22 @@ function renderOrchestratorRoleLine(capabilities: EcAgentContractCapabilities): 
   return `- Orchestrator: eager ${eager}; tool_search: ${toolSearch}; restricted: ${restricted}.`;
 }
 
+function renderOrchestratorCoreToolsCheatSheet(capabilities: EcAgentContractCapabilities): string {
+  const readOnly = capabilities.allowFileEdits === false || capabilities.interactionMode === "plan";
+  const caps = capabilities.activatedCapabilities;
+  const hasChecklist = caps === undefined || caps.includes("checklist");
+  return [
+    "### Core eccode tools",
+    "- ec_ws_search: locate text/files",
+    "- ec_ws_read: read files/symbols",
+    ...(readOnly ? [] : ["- ec_ws_replace: edit/create file"]),
+    "- ec_diff: inspect scoped diff",
+    "- ec_verify: run tests/types/lint",
+    "- ec_verify_diff: check changed",
+    ...(hasChecklist ? ["- ec_checklist: track task items"] : []),
+  ].join("\n");
+}
+
 export function renderEcAgentContract(
   role: EcAgentContractRole | string | undefined,
   capabilities: EcAgentContractCapabilities = {},
@@ -201,7 +217,11 @@ export function renderEcAgentContract(
     }
   }
 
-  return [...COMMON_TOOL_CONTRACT_LINES, roleLine].join("\n");
+  const sections = [...COMMON_TOOL_CONTRACT_LINES, roleLine];
+  if (!isInspector && !isReadOnlySpecialist && contractRole === "orchestrator") {
+    sections.push("", renderOrchestratorCoreToolsCheatSheet(capabilities));
+  }
+  return sections.join("\n");
 }
 
 export const EC_AGENT_TOOL_CONTRACTS: Readonly<Record<EcAgentContractRole, string>> = {

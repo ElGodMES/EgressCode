@@ -1071,6 +1071,7 @@ describe("ReviewVerificationService", () => {
         );
         yield* fs.writeFileString(path.join(appSrcDir, "cancelMe.ts"), "export const ok = 1;\n");
 
+        const typecheckStarted = yield* Deferred.make<void>();
         const lintSpawned = yield* Deferred.make<void>();
         const neverExits = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
         const killObserved = yield* Deferred.make<void>();
@@ -1083,6 +1084,7 @@ describe("ReviewVerificationService", () => {
             const inspected = inspectChildCommand(command);
             const joined = [inspected.command, ...inspected.args].join(" ");
             if (joined.includes("typecheck")) {
+              yield* Deferred.succeed(typecheckStarted, undefined);
               return makeStaticHandle({ exitCode: 0 });
             }
             yield* Effect.addFinalizer(() => Deferred.succeed(killObserved, undefined));
@@ -1115,6 +1117,12 @@ describe("ReviewVerificationService", () => {
             }),
           );
 
+          // Wait for verifyDiff's typecheck lane to finish and release its cache lock before cancelling.
+          yield* Deferred.await(typecheckStarted);
+          yield* service.verify({
+            mode: "typecheck",
+            cwd: TrimmedNonEmptyString.make(workspaceRoot),
+          });
           yield* Deferred.await(lintSpawned);
           const cancelOutcome = yield* service.cancelVerifyDiff({ runId });
           yield* Deferred.await(killObserved);
@@ -1145,6 +1153,438 @@ describe("ReviewVerificationService", () => {
           [
             ["typecheck", "passed"],
             ["lint", "cancelled"],
+            ["test", "skipped"],
+          ],
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "verifyDiff runs typecheck, lint, and test concurrently, preserves canonical order and attribution on out-of-order failing completion, and isolates typed failures",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-par-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-par-base-" });
+        const appSrcDir = path.join(workspaceRoot, "apps", "app", "src");
+        yield* fs.makeDirectory(appSrcDir, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "pnpm-workspace.yaml"),
+          "packages:\n  - apps/*\n",
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "apps", "app", "package.json"),
+          encodeJson({
+            name: "@acme/app",
+            scripts: { typecheck: "tsc --noEmit" },
+          }),
+        );
+        yield* fs.writeFileString(path.join(appSrcDir, "widget.ts"), "export const x = 1;\n");
+        yield* fs.writeFileString(path.join(appSrcDir, "widget.test.ts"), "export {};\n");
+        const targetPaths = [
+          TrimmedNonEmptyString.make("apps/app/src/widget.ts"),
+          TrimmedNonEmptyString.make("apps/app/src/widget.test.ts"),
+        ];
+
+        const classifyStage = (joined: string): "typecheck" | "lint" | "test" | undefined => {
+          if (joined.includes("run typecheck")) return "typecheck";
+          if (joined.includes("lint --format json")) return "lint";
+          if (joined.includes("test run --passWithNoTests")) return "test";
+          return undefined;
+        };
+
+        // 1. All three stages overlap and fail, releasing strictly test -> lint -> typecheck.
+        let active = 0;
+        let maxActive = 0;
+        const started = new Set<"typecheck" | "lint" | "test">();
+        const completedOrder: Array<"typecheck" | "lint" | "test"> = [];
+        const allThreeStarted = yield* Deferred.make<void>();
+        const releaseTypecheck = yield* Deferred.make<void>();
+        const releaseLint = yield* Deferred.make<void>();
+        const releaseTest = yield* Deferred.make<void>();
+        const testFinished = yield* Deferred.make<void>();
+        const lintFinished = yield* Deferred.make<void>();
+
+        const makeStageHandle = (stage: "typecheck" | "lint" | "test") => {
+          if (stage === "typecheck") {
+            return makeStaticHandle({
+              exitCode: 2,
+              stdout: "src/widget.ts(3,5): error TS2322: typecheck-error-marker\n",
+              stderr: "typecheck-stderr-marker\n",
+            });
+          }
+          if (stage === "lint") {
+            return makeStaticHandle({
+              exitCode: 1,
+              stdout: encodeJson({
+                diagnostics: [
+                  {
+                    filename: "apps/app/src/widget.ts",
+                    severity: "error",
+                    code: "eslint(no-console)",
+                    message: "lint-error-marker",
+                    labels: [{ span: { line: 7, column: 2 } }],
+                  },
+                ],
+              }),
+              stderr: "lint-stderr-marker\n",
+            });
+          }
+          return makeStaticHandle({
+            exitCode: 1,
+            stdout: [
+              " ✗ apps/app/src/widget.test.ts > widget > renders",
+              "   AssertionError: test-error-marker",
+              "    ❯ apps/app/src/widget.test.ts:12:7",
+            ].join("\n"),
+            stderr: "test-stderr-marker\n",
+          });
+        };
+
+        const overlapSpawner = ChildProcessSpawner.make((command) => {
+          const inspected = ChildProcess.isStandardCommand(command)
+            ? inspectChildCommand(command)
+            : { command: "", args: [] };
+          const stage = classifyStage([inspected.command, ...inspected.args].join(" "));
+          if (stage === undefined) {
+            return Effect.succeed(makeStaticHandle({ exitCode: 0 }));
+          }
+          const release =
+            stage === "typecheck" ? releaseTypecheck : stage === "lint" ? releaseLint : releaseTest;
+          return Effect.gen(function* () {
+            active += 1;
+            if (active > maxActive) maxActive = active;
+            started.add(stage);
+            if (started.size === 3) {
+              yield* Deferred.succeed(allThreeStarted, undefined);
+            }
+            yield* Deferred.await(release);
+            completedOrder.push(stage);
+            if (stage === "test") yield* Deferred.succeed(testFinished, undefined);
+            if (stage === "lint") yield* Deferred.succeed(lintFinished, undefined);
+            return makeStageHandle(stage);
+          }).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                active -= 1;
+              }),
+            ),
+          );
+        });
+
+        const overlapResult = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          const fiber = yield* Effect.forkChild(
+            service.verifyDiff({
+              runId: TrimmedNonEmptyString.make("run-par-overlap"),
+              cwd: TrimmedNonEmptyString.make(workspaceRoot),
+              paths: targetPaths,
+            }),
+          );
+          yield* Deferred.await(allThreeStarted);
+          assert.strictEqual(active, 3);
+          assert.strictEqual(maxActive, 3);
+          assert.deepStrictEqual([...started].sort(), ["lint", "test", "typecheck"]);
+          yield* Deferred.succeed(releaseTest, undefined);
+          yield* Deferred.await(testFinished);
+          yield* Deferred.succeed(releaseLint, undefined);
+          yield* Deferred.await(lintFinished);
+          yield* Deferred.succeed(releaseTypecheck, undefined);
+          return yield* Fiber.join(fiber);
+        }).pipe(Effect.provide(makeTestLayer({ workspaceRoot, baseDir, spawner: overlapSpawner })));
+
+        assert.deepStrictEqual(completedOrder, ["test", "lint", "typecheck"]);
+        assert.strictEqual(overlapResult.status, "failed");
+        assert.deepStrictEqual(
+          overlapResult.checks.map((check) => [check.source, check.status, check.exitCode]),
+          [
+            ["typecheck", "failed", 2],
+            ["lint", "failed", 1],
+            ["test", "failed", 1],
+          ],
+        );
+        const typecheckCheck = overlapResult.checks[0]!;
+        const lintCheck = overlapResult.checks[1]!;
+        const testCheck = overlapResult.checks[2]!;
+        assert.isAtLeast(typecheckCheck.errorCount, 1);
+        assert.isAtLeast(lintCheck.errorCount, 1);
+        assert.isAtLeast(testCheck.errorCount, 1);
+        assert.isAtLeast(typecheckCheck.durationMs, 0);
+        assert.isAtLeast(lintCheck.durationMs, 0);
+        assert.isAtLeast(testCheck.durationMs, 0);
+        assert.include(typecheckCheck.logTail ?? "", "typecheck-stderr-marker");
+        assert.notInclude(typecheckCheck.logTail ?? "", "lint-stderr-marker");
+        assert.notInclude(typecheckCheck.logTail ?? "", "test-stderr-marker");
+        assert.include(lintCheck.logTail ?? "", "lint-stderr-marker");
+        assert.notInclude(lintCheck.logTail ?? "", "typecheck-stderr-marker");
+        assert.notInclude(lintCheck.logTail ?? "", "test-stderr-marker");
+        assert.include(testCheck.logTail ?? "", "test-stderr-marker");
+        assert.notInclude(testCheck.logTail ?? "", "typecheck-stderr-marker");
+        assert.notInclude(testCheck.logTail ?? "", "lint-stderr-marker");
+        assert.deepStrictEqual(
+          overlapResult.diagnostics.map((diag) => diag.source),
+          ["typecheck", "lint", "test"],
+        );
+        assert.include(overlapResult.diagnostics[0]!.message, "typecheck-error-marker");
+        assert.include(overlapResult.diagnostics[1]!.message, "lint-error-marker");
+        assert.include(overlapResult.diagnostics[2]!.message, "test-error-marker");
+
+        // 2. An external typecheck lock serializes only verifyDiff's typecheck lane, not lint/test.
+        let typecheckActive = 0;
+        let typecheckMaxActive = 0;
+        let typecheckRuns = 0;
+        const externalTypecheckStarted = yield* Deferred.make<void>();
+        const releaseExternalTypecheck = yield* Deferred.make<void>();
+        const diffLintTestStarted = yield* Deferred.make<void>();
+        const diffLintTestSet = new Set<"lint" | "test">();
+        const lockSpawner = ChildProcessSpawner.make((command) => {
+          const inspected = ChildProcess.isStandardCommand(command)
+            ? inspectChildCommand(command)
+            : { command: "", args: [] };
+          const stage = classifyStage([inspected.command, ...inspected.args].join(" "));
+          if (stage === "typecheck") {
+            return Effect.gen(function* () {
+              typecheckActive += 1;
+              if (typecheckActive > typecheckMaxActive) typecheckMaxActive = typecheckActive;
+              typecheckRuns += 1;
+              if (typecheckRuns === 1) {
+                yield* Deferred.succeed(externalTypecheckStarted, undefined);
+                yield* Deferred.await(releaseExternalTypecheck);
+              }
+              return makeStaticHandle({ exitCode: 0, stdout: "" });
+            }).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  typecheckActive -= 1;
+                }),
+              ),
+            );
+          }
+          if (stage === "lint" || stage === "test") {
+            return Effect.gen(function* () {
+              diffLintTestSet.add(stage);
+              if (diffLintTestSet.size === 2) {
+                yield* Deferred.succeed(diffLintTestStarted, undefined);
+              }
+              return makeStaticHandle({
+                exitCode: 0,
+                stdout:
+                  stage === "test"
+                    ? " Test Files  1 passed (1)\n      Tests  1 passed (1)\n"
+                    : "[]",
+              });
+            });
+          }
+          return Effect.succeed(makeStaticHandle({ exitCode: 0 }));
+        });
+
+        const [extTc, diffWithLock] = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          const extFiber = yield* Effect.forkChild(
+            service.verify({
+              mode: "typecheck",
+              cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            }),
+          );
+          yield* Deferred.await(externalTypecheckStarted);
+          const diffFiber = yield* Effect.forkChild(
+            service.verifyDiff({
+              runId: TrimmedNonEmptyString.make("run-par-lock"),
+              cwd: TrimmedNonEmptyString.make(workspaceRoot),
+              paths: targetPaths,
+            }),
+          );
+          yield* Deferred.await(diffLintTestStarted);
+          assert.strictEqual(typecheckRuns, 1);
+          yield* Deferred.succeed(releaseExternalTypecheck, undefined);
+          return yield* Effect.all([Fiber.join(extFiber), Fiber.join(diffFiber)]);
+        }).pipe(Effect.provide(makeTestLayer({ workspaceRoot, baseDir, spawner: lockSpawner })));
+
+        assert.strictEqual(extTc.passed, true);
+        assert.strictEqual(diffWithLock.status, "passed");
+        assert.strictEqual(typecheckRuns, 2);
+        assert.strictEqual(typecheckMaxActive, 1);
+
+        // A spawn error must not wait for processes that never exit.
+        const errorSiblingsStarted = new Set<"lint" | "test">();
+        const errorSiblingsReady = yield* Deferred.make<void>();
+        const interrupted: Array<"lint" | "test"> = [];
+        const typedFailSpawner = ChildProcessSpawner.make((command) => {
+          const inspected = ChildProcess.isStandardCommand(command)
+            ? inspectChildCommand(command)
+            : { command: "", args: [] };
+          const stage = classifyStage([inspected.command, ...inspected.args].join(" "));
+          if (stage === "typecheck") {
+            return Deferred.await(errorSiblingsReady).pipe(
+              Effect.andThen(Effect.die(new Error("spawn boom"))),
+            );
+          }
+          if (stage === "lint" || stage === "test") {
+            return Effect.gen(function* () {
+              yield* Effect.addFinalizer(() => Effect.sync(() => interrupted.push(stage)));
+              errorSiblingsStarted.add(stage);
+              if (errorSiblingsStarted.size === 2) {
+                yield* Deferred.succeed(errorSiblingsReady, undefined);
+              }
+              return ChildProcessSpawner.makeHandle({
+                ...makeStaticHandle({ exitCode: 0 }),
+                exitCode: Effect.never,
+              });
+            });
+          }
+          return Effect.succeed(makeStaticHandle({ exitCode: 0 }));
+        });
+
+        const typedError = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          return yield* service
+            .verifyDiff({
+              runId: TrimmedNonEmptyString.make("run-par-typed-error"),
+              cwd: TrimmedNonEmptyString.make(workspaceRoot),
+              paths: targetPaths,
+            })
+            .pipe(Effect.flip);
+        }).pipe(
+          Effect.provide(makeTestLayer({ workspaceRoot, baseDir, spawner: typedFailSpawner })),
+        );
+
+        assert.include(typedError.detail, "typecheck");
+        assert.deepStrictEqual(interrupted.sort(), ["lint", "test"]);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "verifyDiff cancellation interrupts all in-flight parallel stages, keeps canonical check order, and allows rerun with the same runId",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "ec-verify-par-cancel-",
+        });
+        const baseDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "ec-verify-par-cancel-base-",
+        });
+        const appSrcDir = path.join(workspaceRoot, "apps", "app", "src");
+        yield* fs.makeDirectory(appSrcDir, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "pnpm-workspace.yaml"),
+          "packages:\n  - apps/*\n",
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "apps", "app", "package.json"),
+          encodeJson({
+            name: "@acme/app",
+            scripts: { typecheck: "tsc --noEmit" },
+          }),
+        );
+        yield* fs.writeFileString(path.join(appSrcDir, "cancelMe.ts"), "export const ok = 1;\n");
+        yield* fs.writeFileString(path.join(appSrcDir, "cancelMe.test.ts"), "export {};\n");
+        const targetPaths = [
+          TrimmedNonEmptyString.make("apps/app/src/cancelMe.ts"),
+          TrimmedNonEmptyString.make("apps/app/src/cancelMe.test.ts"),
+        ];
+
+        const typecheckStarted = yield* Deferred.make<void>();
+        const lintSpawned = yield* Deferred.make<void>();
+        const testSpawned = yield* Deferred.make<void>();
+        const lintKilled = yield* Deferred.make<void>();
+        const testKilled = yield* Deferred.make<void>();
+        const neverExits = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+        let allowPass = false;
+
+        const spawner = ChildProcessSpawner.make((command) =>
+          Effect.gen(function* () {
+            const inspected = ChildProcess.isStandardCommand(command)
+              ? inspectChildCommand(command)
+              : { command: "", args: [] };
+            const joined = [inspected.command, ...inspected.args].join(" ");
+            if (joined.includes("run typecheck")) {
+              if (!allowPass) yield* Deferred.succeed(typecheckStarted, undefined);
+              return makeStaticHandle({ exitCode: 0, stdout: "" });
+            }
+            if (allowPass) {
+              return makeStaticHandle({
+                exitCode: 0,
+                stdout: joined.includes("test run")
+                  ? " Test Files  1 passed (1)\n      Tests  1 passed (1)\n"
+                  : "[]",
+              });
+            }
+            const isLint = joined.includes("lint --format json");
+            const spawned = isLint ? lintSpawned : testSpawned;
+            const killed = isLint ? lintKilled : testKilled;
+            yield* Effect.addFinalizer(() => Deferred.succeed(killed, undefined));
+            yield* Deferred.succeed(spawned, undefined);
+            return ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(isLint ? 1001 : 1002),
+              exitCode: Deferred.await(neverExits),
+              isRunning: Effect.succeed(true),
+              kill: () => Deferred.succeed(killed, undefined).pipe(Effect.asVoid),
+              unref: Effect.succeed(Effect.void),
+              stdin: Sink.drain,
+              stdout: Stream.never,
+              stderr: Stream.never,
+              all: Stream.empty,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+            });
+          }),
+        );
+
+        const runId = TrimmedNonEmptyString.make("run-par-cancel");
+        const [cancelledResult, firstCancel, secondCancel, rerunResult] = yield* Effect.gen(
+          function* () {
+            const service = yield* ReviewVerificationService.ReviewVerificationService;
+            const verifyFiber = yield* Effect.forkChild(
+              service.verifyDiff({
+                runId,
+                cwd: TrimmedNonEmptyString.make(workspaceRoot),
+                paths: targetPaths,
+              }),
+            );
+            // Wait for verifyDiff's typecheck lane to finish and release its cache lock before cancelling.
+            yield* Deferred.await(typecheckStarted);
+            yield* service.verify({
+              mode: "typecheck",
+              cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            });
+            yield* Deferred.await(lintSpawned);
+            yield* Deferred.await(testSpawned);
+            const cancelOutcome = yield* service.cancelVerifyDiff({ runId });
+            yield* Deferred.await(lintKilled);
+            yield* Deferred.await(testKilled);
+            const finalVerify = yield* Fiber.join(verifyFiber);
+            const repeatCancel = yield* service.cancelVerifyDiff({ runId });
+            allowPass = true;
+            const rerun = yield* service.verifyDiff({
+              runId,
+              cwd: TrimmedNonEmptyString.make(workspaceRoot),
+              paths: targetPaths,
+            });
+            return [finalVerify, cancelOutcome, repeatCancel, rerun] as const;
+          },
+        ).pipe(Effect.provide(makeTestLayer({ workspaceRoot, baseDir, spawner })));
+
+        assert.deepStrictEqual(firstCancel, { runId, cancelled: true });
+        assert.deepStrictEqual(secondCancel, { runId, cancelled: false });
+        assert.strictEqual(cancelledResult.status, "cancelled");
+        assert.deepStrictEqual(
+          cancelledResult.checks.map((check) => [check.source, check.status]),
+          [
+            ["typecheck", "passed"],
+            ["lint", "cancelled"],
+            ["test", "cancelled"],
+          ],
+        );
+        assert.strictEqual(rerunResult.status, "passed");
+        assert.deepStrictEqual(
+          rerunResult.checks.map((check) => [check.source, check.status]),
+          [
+            ["typecheck", "passed"],
+            ["lint", "passed"],
+            ["test", "passed"],
           ],
         );
       }).pipe(Effect.provide(NodeServices.layer)),
