@@ -37,7 +37,6 @@ import { Textarea } from "../ui/textarea";
 import { AgentTeamSettings } from "./AgentTeamSettings";
 import { resolveDefaultModelSettingsPresentation } from "./ProjectDefaultsSettings.logic";
 import type { ProjectSettingsCategory } from "./ProjectSettingsPanel";
-import { ProjectSourceControlAccount } from "./ProjectSourceControlAccount";
 import { searchableSetting } from "./settingsSearch";
 import { useSettingsScope } from "./SettingsScopeContext";
 import {
@@ -507,159 +506,150 @@ export function ProjectDefaultsSettings({
   );
 
   return (
-    <>
-      <SettingsSection
-        id={
-          category === "teams"
-            ? "team-settings"
-            : category === "source-control"
-              ? "source-control-defaults"
-              : "project-defaults"
-        }
-        title={
-          category === "teams"
-            ? gt("Agent Teams")
-            : category === "source-control"
-              ? "Repositories"
-              : "New threads"
-        }
-      >
-        {category === "project" ? (
-          <>
-            {modelRow}
-            {fallbackRow}
-            {workspaceRow}
-            {workspaceRootsRow}
-            {permissionsRow}
-          </>
-        ) : category === "teams" ? (
-          <>
-            {agentTeamRow}
-            {!isProjectScope ? permissionsRow : null}
-          </>
-        ) : category === "general" ? (
-          <>
-            {modelRow}
-            {fallbackRow}
-            {workspaceRow}
-            {workspaceRootsRow}
-          </>
-        ) : (
-          <>
-            <SettingsRow
-              serverScoped
-              settingKeys={["defaultAutoPull"]}
-              mixed={mixedAutoPull}
-              id="automatic-pull"
-              title="Automatically pull"
-              description={
-                isProjectScope
-                  ? "Keeps this project's default branch current when the checkout has no local changes or commits."
-                  : "Keeps the default branch current when the checkout has no local changes or commits. Projects can override it."
-              }
-              resetAction={
-                settings.defaultAutoPull ? (
-                  <SettingResetButton
-                    ariaLabel="default automatic pull"
-                    tooltip="Reset automatic pull to off"
-                    onClick={() => updateSettings({ defaultAutoPull: false })}
-                  />
-                ) : null
-              }
-              control={
-                <Switch
-                  aria-label="Default automatic pull"
-                  mixed={mixedAutoPull}
-                  checked={mixedAutoPull ? false : settings.defaultAutoPull}
-                  onCheckedChange={(enabled) => updateSettings({ defaultAutoPull: enabled })}
+    <SettingsSection
+      id={
+        category === "teams"
+          ? "team-settings"
+          : category === "source-control"
+            ? "source-control-defaults"
+            : "project-defaults"
+      }
+      title={
+        category === "teams"
+          ? gt("Agent Teams")
+          : category === "source-control"
+            ? "Repositories"
+            : "New threads"
+      }
+    >
+      {category === "project" ? (
+        <>
+          {modelRow}
+          {fallbackRow}
+          {workspaceRow}
+          {workspaceRootsRow}
+          {permissionsRow}
+        </>
+      ) : category === "teams" ? (
+        <>
+          {agentTeamRow}
+          {!isProjectScope ? permissionsRow : null}
+        </>
+      ) : category === "general" ? (
+        <>
+          {modelRow}
+          {fallbackRow}
+          {workspaceRow}
+          {workspaceRootsRow}
+        </>
+      ) : (
+        <>
+          <SettingsRow
+            serverScoped
+            settingKeys={["defaultAutoPull"]}
+            mixed={mixedAutoPull}
+            id="automatic-pull"
+            title="Automatically pull"
+            description={
+              isProjectScope
+                ? "Keeps this project's default branch current when the checkout has no local changes or commits."
+                : "Keeps the default branch current when the checkout has no local changes or commits. Projects can override it."
+            }
+            resetAction={
+              settings.defaultAutoPull ? (
+                <SettingResetButton
+                  ariaLabel="default automatic pull"
+                  tooltip="Reset automatic pull to off"
+                  onClick={() => updateSettings({ defaultAutoPull: false })}
                 />
-              }
-            />
-            <SettingsRow
-              serverScoped
-              settingKeys={["removeAgentCreditsOnMerge"]}
-              mixed={mixedAgentCredits}
-              {...searchableSetting("remove-agent-credits-on-merge")}
-              description="Remove recognized agent credit lines from merge and squash messages on hosts that support it, keeping human co-authors. Includes auto-merge. Excludes merge queues, stack merges, and existing commits."
-              resetAction={
-                settings.removeAgentCreditsOnMerge ? (
-                  <SettingResetButton
-                    ariaLabel="agent credit removal"
-                    tooltip="Keep agent credits"
-                    onClick={() => updateSettings({ removeAgentCreditsOnMerge: false })}
-                  />
-                ) : null
-              }
-              control={
-                <Switch
-                  aria-label="Remove agent credits when merging"
-                  mixed={mixedAgentCredits}
-                  checked={mixedAgentCredits ? false : settings.removeAgentCreditsOnMerge}
-                  onCheckedChange={(enabled) =>
-                    updateSettings({ removeAgentCreditsOnMerge: enabled })
-                  }
+              ) : null
+            }
+            control={
+              <Switch
+                aria-label="Default automatic pull"
+                mixed={mixedAutoPull}
+                checked={mixedAutoPull ? false : settings.defaultAutoPull}
+                onCheckedChange={(enabled) => updateSettings({ defaultAutoPull: enabled })}
+              />
+            }
+          />
+          <SettingsRow
+            serverScoped
+            settingKeys={["removeAgentCreditsOnMerge"]}
+            mixed={mixedAgentCredits}
+            {...searchableSetting("remove-agent-credits-on-merge")}
+            description="Remove recognized agent credit lines from merge and squash messages on hosts that support it, keeping human co-authors. Includes auto-merge. Excludes merge queues, stack merges, and existing commits."
+            resetAction={
+              settings.removeAgentCreditsOnMerge ? (
+                <SettingResetButton
+                  ariaLabel="agent credit removal"
+                  tooltip="Keep agent credits"
+                  onClick={() => updateSettings({ removeAgentCreditsOnMerge: false })}
                 />
-              }
-            />
-            <SettingsRow
-              serverScoped
-              settingKeys={["pullRequestMergeMethod"]}
-              mixed={mixedMergeMethod}
-              {...searchableSetting("pull-request-merge-method")}
-              description={
-                isProjectScope
-                  ? "Pull requests in this project start with this method."
-                  : "Pull requests start with this method. Last selected reuses whatever you chose most recently on this device."
-              }
-              resetAction={
-                settings.pullRequestMergeMethod !== null ? (
-                  <SettingResetButton
-                    ariaLabel="default merge method"
-                    tooltip="Reset to last selected"
-                    onClick={() => updateSettings({ pullRequestMergeMethod: null })}
-                  />
-                ) : null
-              }
-              control={
-                <Select
-                  value={mixedMergeMethod ? null : (settings.pullRequestMergeMethod ?? "last")}
-                  onValueChange={(value) => {
-                    if (value === "last") updateSettings({ pullRequestMergeMethod: null });
-                    else if (value === "merge" || value === "squash" || value === "rebase")
-                      updateSettings({ pullRequestMergeMethod: value });
-                  }}
-                >
-                  <SelectTrigger size="sm" aria-label="Default pull request merge method">
-                    <SelectValue>
-                      {(value: string | null) =>
-                        value === "merge" || value === "squash" || value === "rebase"
-                          ? PULL_REQUEST_MERGE_METHOD_LABELS[value]
-                          : value === "last"
-                            ? "Last selected"
-                            : "Mixed"
-                      }
-                    </SelectValue>
-                  </SelectTrigger>
-                  <SelectPopup align="end" alignItemWithTrigger={false}>
-                    <SelectItem value="last">Last selected</SelectItem>
-                    <SelectItem value="merge">{PULL_REQUEST_MERGE_METHOD_LABELS.merge}</SelectItem>
-                    <SelectItem value="squash">
-                      {PULL_REQUEST_MERGE_METHOD_LABELS.squash}
-                    </SelectItem>
-                    <SelectItem value="rebase">
-                      {PULL_REQUEST_MERGE_METHOD_LABELS.rebase}
-                    </SelectItem>
-                  </SelectPopup>
-                </Select>
-              }
-            />
-          </>
-        )}
-      </SettingsSection>
-      {category === "source-control" && (scope.kind === "project" || scope.kind === "checkout") ? (
-        <ProjectSourceControlAccount members={scope.members} />
-      ) : null}
-    </>
+              ) : null
+            }
+            control={
+              <Switch
+                aria-label="Remove agent credits when merging"
+                mixed={mixedAgentCredits}
+                checked={mixedAgentCredits ? false : settings.removeAgentCreditsOnMerge}
+                onCheckedChange={(enabled) =>
+                  updateSettings({ removeAgentCreditsOnMerge: enabled })
+                }
+              />
+            }
+          />
+          <SettingsRow
+            serverScoped
+            settingKeys={["pullRequestMergeMethod"]}
+            mixed={mixedMergeMethod}
+            {...searchableSetting("pull-request-merge-method")}
+            description={
+              isProjectScope
+                ? "Pull requests in this project start with this method."
+                : "Pull requests start with this method. Last selected reuses whatever you chose most recently on this device."
+            }
+            resetAction={
+              settings.pullRequestMergeMethod !== null ? (
+                <SettingResetButton
+                  ariaLabel="default merge method"
+                  tooltip="Reset to last selected"
+                  onClick={() => updateSettings({ pullRequestMergeMethod: null })}
+                />
+              ) : null
+            }
+            control={
+              <Select
+                value={mixedMergeMethod ? null : (settings.pullRequestMergeMethod ?? "last")}
+                onValueChange={(value) => {
+                  if (value === "last") updateSettings({ pullRequestMergeMethod: null });
+                  else if (value === "merge" || value === "squash" || value === "rebase")
+                    updateSettings({ pullRequestMergeMethod: value });
+                }}
+              >
+                <SelectTrigger size="sm" aria-label="Default pull request merge method">
+                  <SelectValue>
+                    {(value: string | null) =>
+                      value === "merge" || value === "squash" || value === "rebase"
+                        ? PULL_REQUEST_MERGE_METHOD_LABELS[value]
+                        : value === "last"
+                          ? "Last selected"
+                          : "Mixed"
+                    }
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup align="end" alignItemWithTrigger={false}>
+                  <SelectItem value="last">Last selected</SelectItem>
+                  <SelectItem value="merge">{PULL_REQUEST_MERGE_METHOD_LABELS.merge}</SelectItem>
+                  <SelectItem value="squash">{PULL_REQUEST_MERGE_METHOD_LABELS.squash}</SelectItem>
+                  <SelectItem value="rebase">{PULL_REQUEST_MERGE_METHOD_LABELS.rebase}</SelectItem>
+                </SelectPopup>
+              </Select>
+            }
+          />
+        </>
+      )}
+    </SettingsSection>
   );
 }
 
