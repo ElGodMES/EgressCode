@@ -1,5 +1,10 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { ProjectId, SimMemoryError, simLegacyRecordKey } from "@egresscode/contracts";
+import {
+  ProjectId,
+  ProviderInstanceId,
+  SimMemoryError,
+  simLegacyRecordKey,
+} from "@egresscode/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -2261,5 +2266,191 @@ it.live(
       assert.equal(observed.id, legacyId);
       assert.equal(observed.revision, 1);
       assert.equal(observed.modelStats[0]?.passes, 1);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live(
+  "round-trips optional injectionPolicy through overlay, ledger present, revise, clear, and global scope",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { sim, sourceOverlay } = yield* makeFixture();
+      const sourceCaller = { ...operator, projectIds: [source] };
+      const initialPolicy = {
+        status: "active" as const,
+        providers: ["codex", "claude"],
+        evidence: ["test:SimMemoryRecovery.test.ts"],
+        lastVerified: "2026-12-01",
+        verifiedRevision: 1,
+      };
+      const created = yield* sim.create(sourceCaller, {
+        requestId: "policy-create",
+        scope: "project",
+        projectId: source,
+        fields: {
+          text: "Scoped policy lesson",
+          providerInstanceId: ProviderInstanceId.make("source-provider"),
+          domain: "coding",
+          paths: ["apps/server/src/ws.ts"],
+          injectionPolicy: initialPolicy,
+        },
+      });
+      assert.deepEqual(created.injectionPolicy, initialPolicy);
+      assert.equal(created.status, "active");
+      assert.equal(created.providerInstanceId, "source-provider");
+
+      const overlayRaw = yield* fs.readFileString(sourceOverlay);
+      const parsedOverlay = parseLessonsDocument(overlayRaw, false);
+      const stored = parsedOverlay.lessons.find((entry) => entry.entry.id === created.lessonId);
+      assert.isDefined(stored);
+      assert.deepEqual(stored?.rawMetadata?.injectionPolicy, initialPolicy);
+
+      const listed = yield* sim.list(sourceCaller, { projectIds: [source] });
+      const listedRecord = listed.records.find((record) => record.id === created.id);
+      assert.deepEqual(listedRecord?.injectionPolicy, initialPolicy);
+      assert.equal(listedRecord?.providerInstanceId, "source-provider");
+
+      const graduatedPolicy = {
+        status: "graduated" as const,
+        providers: ["codex"],
+        evidence: ["doc:promoted"],
+        lastVerified: "2026-12-02T12:30:00.000Z",
+        verifiedRevision: 2,
+      };
+      const revised = yield* sim.revise(sourceCaller, {
+        requestId: "policy-revise",
+        id: created.id,
+        expectedRevision: created.revision,
+        mode: "update_in_place",
+        fields: {
+          text: "Scoped policy lesson updated",
+          providerInstanceId: ProviderInstanceId.make("source-provider"),
+          domain: "coding",
+          paths: ["apps/server/src/ws.ts"],
+          injectionPolicy: graduatedPolicy,
+        },
+      });
+      assert.equal(revised.status, "revised");
+      assert.deepEqual(revised.injectionPolicy, graduatedPolicy);
+      assert.equal(revised.providerInstanceId, "source-provider");
+
+      const cleared = yield* sim.revise(sourceCaller, {
+        requestId: "policy-clear",
+        id: created.id,
+        expectedRevision: revised.revision,
+        mode: "update_in_place",
+        fields: {
+          text: "Scoped policy lesson cleared",
+          providerInstanceId: ProviderInstanceId.make("source-provider"),
+          domain: "coding",
+          paths: ["apps/server/src/ws.ts"],
+        },
+      });
+      assert.isUndefined(cleared.injectionPolicy);
+      const clearedOverlay = parseLessonsDocument(yield* fs.readFileString(sourceOverlay), false);
+      const clearedEntry = clearedOverlay.lessons.find(
+        (entry) => entry.entry.id === created.lessonId,
+      );
+      assert.isUndefined(clearedEntry?.rawMetadata?.injectionPolicy);
+
+      const globalRecord = yield* sim.create(operator, {
+        requestId: "policy-global",
+        scope: "global",
+        fields: {
+          text: "Global policy lesson",
+          providerInstanceId: ProviderInstanceId.make("origin-provider"),
+          domain: "testing",
+          injectionPolicy: {
+            status: "archived",
+            providers: ["antigravity"],
+            verifiedRevision: 1,
+          },
+        },
+      });
+      const globalListed = (yield* sim.list(operator, { projectIds: [source] })).records.find(
+        (record) => record.id === globalRecord.id,
+      );
+      assert.deepEqual(globalListed?.injectionPolicy, {
+        status: "archived",
+        providers: ["antigravity"],
+        verifiedRevision: 1,
+      });
+      assert.equal(globalListed?.providerInstanceId, "origin-provider");
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live(
+  "lists malformed injectionPolicy lessons with an invalid marker without raw policy leakage while failing closed on unfixed writes",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { seed, sim } = yield* makeFixture();
+      const sourceCaller = { ...operator, projectIds: [source] };
+      const badLessonId = "bad01234";
+      const nullPolicyLessonId = "bad05678";
+      const badSeed =
+        `${seeded}` +
+        `- [${badLessonId}] Lesson with malformed policy\n  <!-- ec_lesson: {"domain":"coding","injectionPolicy":{"status":"bogus-status-raw","evidence":["secret-bad-evidence"]}} -->\n` +
+        `- [${nullPolicyLessonId}] Lesson with null policy\n  <!-- ec_lesson: {"domain":"coding","injectionPolicy":null} -->\n`;
+      yield* fs.writeFileString(seed, badSeed);
+      const listed = yield* sim.list(sourceCaller, { projectIds: [source] });
+      const badRecord = listed.records.find((record) => record.lessonId === badLessonId);
+      const nullPolicyRecord = listed.records.find(
+        (record) => record.lessonId === nullPolicyLessonId,
+      );
+      assert.isDefined(badRecord);
+      assert.isUndefined(badRecord.injectionPolicy);
+      assert.equal(badRecord.injectionPolicyInvalid, true);
+      assert.notInclude(JSON.stringify(badRecord), "bogus-status-raw");
+      assert.notInclude(JSON.stringify(badRecord), "secret-bad-evidence");
+      assert.isDefined(nullPolicyRecord);
+      assert.isUndefined(nullPolicyRecord.injectionPolicy);
+      assert.equal(nullPolicyRecord.injectionPolicyInvalid, true);
+
+      const reviseFailure = yield* sim
+        .revise(sourceCaller, {
+          requestId: "bad-policy-revise",
+          id: simLegacyRecordKey(source, badLessonId),
+          expectedRevision: 1,
+          mode: "update_in_place",
+          fields: { text: "Attempt overwrite without fixing policy" },
+        })
+        .pipe(Effect.flip);
+      assert.equal(reviseFailure.reason, "invalid_input");
+
+      const statusFailure = yield* sim
+        .setStatus(sourceCaller, {
+          requestId: "bad-policy-retire",
+          id: simLegacyRecordKey(source, badLessonId),
+          expectedRevision: 1,
+          status: "retired",
+        })
+        .pipe(Effect.flip);
+      assert.equal(statusFailure.reason, "invalid_input");
+
+      const scopeFailure = yield* sim
+        .setScope(sourceCaller, {
+          requestId: "bad-policy-global",
+          id: simLegacyRecordKey(source, badLessonId),
+          expectedRevision: 1,
+          scope: "global",
+        })
+        .pipe(Effect.flip);
+      assert.equal(scopeFailure.reason, "invalid_input");
+      assert.equal(yield* fs.readFileString(seed), badSeed);
+
+      const repaired = yield* sim.revise(sourceCaller, {
+        requestId: "bad-policy-repair",
+        id: simLegacyRecordKey(source, badLessonId),
+        expectedRevision: 1,
+        mode: "update_in_place",
+        fields: {
+          text: "Lesson with repaired policy",
+          domain: "coding",
+          injectionPolicy: { status: "active" },
+        },
+      });
+      assert.deepEqual(repaired.injectionPolicy, { status: "active" });
+      assert.isUndefined(repaired.injectionPolicyInvalid);
     }).pipe(Effect.provide(NodeServices.layer)),
 );

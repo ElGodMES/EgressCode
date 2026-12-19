@@ -12,6 +12,7 @@ import {
   type OrchestratorMcpFailure,
   type OrchestratorMcpTaskTier,
   type ProjectId,
+  type ProviderInstanceId,
   type RunId,
   type ServerSettings as ServerSettingsData,
   type SimMemoryDomain,
@@ -1552,6 +1553,7 @@ const make = Effect.gen(function* () {
       readonly usageSaver?: UsageSaverSettings | undefined;
       readonly contextWindowTokens?: number | null | undefined;
       readonly inlineMaxBytes?: number | undefined;
+      readonly providerInstanceId?: ProviderInstanceId | undefined;
       readonly model?: string | undefined;
       readonly domain?: SimMemoryDomain | undefined;
       readonly pinnedLessonRootBinding?: OrchestrationV2Run["lessonRootBinding"];
@@ -1608,6 +1610,9 @@ const make = Effect.gen(function* () {
       root: pathService.value.isAbsolute(literalRoot) ? literalRoot : literalRoot.trim(),
       lessonRootBinding: effectiveBinding,
       activeChecklistItemId: options?.activeChecklistItemId,
+      ...(options?.providerInstanceId === undefined
+        ? {}
+        : { providerInstanceId: options.providerInstanceId }),
       model: options?.model,
       domain: options?.domain ?? inferSimMemoryDomain({ task: taskText, role: normalizedRole }),
       task: taskText,

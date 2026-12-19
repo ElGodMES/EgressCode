@@ -1,6 +1,7 @@
 import {
   PositiveInt,
   ProjectId,
+  SimInjectionPolicy,
   SimMemoryError,
   SimMemoryFields,
   SimMemoryScope,
@@ -134,6 +135,7 @@ export const SimMemoryWriteGate = Context.Reference<
 const Body = Schema.Struct({
   fields: SimMemoryFields,
   requestedModel: SimMemoryRecord.fields.requestedModel,
+  injectionPolicyInvalid: SimMemoryRecord.fields.injectionPolicyInvalid,
   date: Schema.String,
   occurrences: PositiveInt,
 });
@@ -241,6 +243,7 @@ type Intent = typeof Intent.Type;
 
 const decodeBody = Schema.decodeUnknownOption(Body);
 const decodeRequestedModel = Schema.decodeUnknownOption(SimMemoryRecord.fields.requestedModel);
+const decodeSimInjectionPolicy = Schema.decodeUnknownOption(SimInjectionPolicy);
 const IntentJson = Schema.fromJsonString(Intent);
 const decodeIntent = Schema.decodeUnknownResult(IntentJson);
 const encodeIntent = Schema.encodeEffect(IntentJson);
@@ -348,7 +351,18 @@ function recoverableIntent(row: Repository.SimMemoryRecordRow): Intent | SimMemo
   return coversEndpoints && validNext && validPatches ? intent : failure("storage_error");
 }
 
+function hasMalformedInjectionPolicy(rawMetadata: ParsedLesson["rawMetadata"]): boolean {
+  return (
+    rawMetadata !== undefined &&
+    Object.hasOwn(rawMetadata, "injectionPolicy") &&
+    rawMetadata.injectionPolicy !== undefined &&
+    Option.isNone(decodeSimInjectionPolicy(rawMetadata.injectionPolicy))
+  );
+}
+
 function bodyFromLesson(lesson: ParsedLesson): Option.Option<Body> {
+  // Preserve legacy/shadow availability without leaking malformed policy data into Body.
+  const injectionPolicyInvalid = hasMalformedInjectionPolicy(lesson.rawMetadata);
   const { text, paths, roles, severity, date, occurrences } = lesson.entry;
   const {
     status: _status,
@@ -370,6 +384,7 @@ function bodyFromLesson(lesson: ParsedLesson): Option.Option<Body> {
       ...(severity === undefined ? {} : { severity }),
     },
     ...(requestedModel === undefined ? {} : { requestedModel }),
+    ...(injectionPolicyInvalid ? { injectionPolicyInvalid: true as const } : {}),
     date,
     occurrences,
   });
@@ -472,6 +487,7 @@ function editOverlay(raw: string, edits: ReadonlyArray<Edit>): string {
             providerInstanceId: undefined,
             domain: undefined,
             problemGroup: undefined,
+            injectionPolicy: undefined,
             ...fields,
             ...(body.requestedModel === undefined ? {} : { requestedModel: body.requestedModel }),
             simId: id,
@@ -1306,6 +1322,7 @@ const make = Effect.gen(function* () {
       state.supersedesId === null ? Option.none() : yield* repo.getRecordById(state.supersedesId);
     return {
       ...state.body.fields,
+      ...(state.body.injectionPolicyInvalid === true ? { injectionPolicyInvalid: true } : {}),
       ...(state.body.requestedModel === undefined
         ? {}
         : { requestedModel: state.body.requestedModel }),
@@ -1961,6 +1978,12 @@ const make = Effect.gen(function* () {
               current.status === "superseded"
             ) {
               return yield* failure("revision_conflict");
+            }
+            if (
+              current.body.injectionPolicyInvalid === true &&
+              (mutation.kind !== "revise" || mutation.input.fields.injectionPolicy === undefined)
+            ) {
+              return yield* failure("invalid_input");
             }
             const updatedAt = yield* now;
             const supersede = mutation.kind === "revise" && mutation.input.mode === "supersede";

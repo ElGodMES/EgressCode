@@ -7,7 +7,14 @@ import {
   type OrchestrationV2Run,
   type OrchestrationV2ThreadScratchpadItem,
   type ProjectId,
+  type ProviderInstanceId,
+  parseSimMemoryMode,
+  SIM_DEFAULT_DOMAIN,
+  SIM_MEMORY_DEFAULT_MODE,
+  SIM_MEMORY_MODE_ENV,
+  SimInjectionPolicy,
   type SimMemoryDomain,
+  type SimMemoryMode,
   type SimMemoryRecord,
   simLegacyRecordKey,
   type UsageSaverSettings,
@@ -21,6 +28,8 @@ import {
   normalizeProjectPathForDispatch,
 } from "@egresscode/shared/path";
 import * as Cause from "effect/Cause";
+import * as Config from "effect/Config";
+import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -1411,9 +1420,56 @@ export interface SimMemoryContextSelectionInput {
   readonly role: LessonRole | undefined;
   readonly maxBytes: number;
   readonly maxEntries?: number | undefined;
+  readonly providerInstanceId?: ProviderInstanceId | undefined;
   readonly model?: string | undefined;
   readonly domain?: string | undefined;
+  readonly mode?: SimMemoryMode | undefined;
 }
+
+export type SimStrictFilterReason =
+  | "suppressed"
+  | "inactive_lifecycle"
+  | "role_mismatch"
+  | "invalid_policy"
+  | "inactive_policy"
+  | "stale_verified_revision"
+  | "provider_missing"
+  | "provider_mismatch"
+  | "domain_conflict"
+  | "path_missing"
+  | "path_mismatch"
+  | "domain_missing_or_mismatch";
+
+export interface SimMemoryShadowReport {
+  readonly event: "sim_memory.shadow_selection";
+  readonly mode: "shadow";
+  readonly totalCount: number;
+  readonly legacyEligibleCount: number;
+  readonly legacyKeptCount: number;
+  readonly strictEligibleCount: number;
+  readonly strictKeptCount: number;
+  readonly filteredCount: number;
+  readonly filteredByReason: Readonly<Partial<Record<SimStrictFilterReason, number>>>;
+  readonly overlapCount: number;
+  readonly legacyOnlyCount: number;
+  readonly strictOnlyCount: number;
+  readonly exactOrderMatch: boolean;
+  readonly exactSetMatch: boolean;
+  readonly hasProviderInstanceId: boolean;
+  readonly hasDomain: boolean;
+  readonly taskPathCount: number;
+  readonly hasRole: boolean;
+}
+
+const decodeSimInjectionPolicy = Schema.decodeUnknownOption(SimInjectionPolicy);
+const SIM_MEMORY_MODE_CONFIG = Config.option(Config.String(SIM_MEMORY_MODE_ENV));
+
+const resolveSimMemoryMode = Effect.fn("DelegatedRootContext.resolveSimMemoryMode")(function* () {
+  const configured = yield* SIM_MEMORY_MODE_CONFIG.pipe(
+    Effect.orElseSucceed(() => Option.none<string>()),
+  );
+  return parseSimMemoryMode(Option.getOrUndefined(configured));
+});
 
 export interface SimMemoryContextSelection {
   readonly text: string;
@@ -1981,7 +2037,7 @@ export function inferSimMemoryDomain(input: {
 export function selectSimMemoryContext(
   input: SimMemoryContextSelectionInput,
 ): SimMemoryContextSelection {
-  const { text, selected } = selectSimMemoryContextWithSpans(input);
+  const { text, selected } = selectSimMemoryContextWithSpans(input).selection;
   return { text, selected };
 }
 
@@ -1997,18 +2053,125 @@ function isEligibleLessonForRole(
   return lessonMatchesRole(lesson, role);
 }
 
-function selectSimMemoryContextWithSpans(
+function isSpecificDomain(domain: string | undefined): domain is string {
+  return domain !== undefined && domain !== SIM_DEFAULT_DOMAIN;
+}
+
+function strictEligibilityReason(
+  lesson: Pick<ParsedRootLesson, "extraMetadata" | "roles" | "paths">,
+  input: Pick<
+    SimMemoryContextSelectionInput,
+    "role" | "taskPaths" | "domain" | "providerInstanceId"
+  >,
+): SimStrictFilterReason | undefined {
+  const meta = lesson.extraMetadata;
+  if (meta?.suppressed === true) return "suppressed";
+  const status = metadataString(meta?.status);
+  if (status === "superseded" || status === "retired") return "inactive_lifecycle";
+  if (status !== undefined && status !== "active" && status !== "revised") {
+    return "inactive_lifecycle";
+  }
+  if (
+    lesson.roles !== undefined &&
+    lesson.roles.length > 0 &&
+    (input.role === undefined || !lesson.roles.includes(input.role))
+  ) {
+    return "role_mismatch";
+  }
+
+  // Keep ledger lifecycle/source providerInstanceId distinct from injectionPolicy rules.
+  if (meta?.injectionPolicyInvalid === true) return "invalid_policy";
+  if (
+    meta !== undefined &&
+    Object.hasOwn(meta, "injectionPolicy") &&
+    meta.injectionPolicy !== undefined
+  ) {
+    const decoded = decodeSimInjectionPolicy(meta.injectionPolicy);
+    if (Option.isNone(decoded)) return "invalid_policy";
+    const policy = decoded.value;
+    if (policy.status !== "active") return "inactive_policy";
+    if (policy.verifiedRevision !== undefined) {
+      const rawRevision = metadataNumber(meta.revision);
+      const effectiveRevision =
+        rawRevision !== undefined && Number.isSafeInteger(rawRevision) && rawRevision >= 1
+          ? rawRevision
+          : 1;
+      if (policy.verifiedRevision !== effectiveRevision) return "stale_verified_revision";
+    }
+    if (policy.providers !== undefined && policy.providers.length > 0) {
+      const currentProvider = metadataString(input.providerInstanceId);
+      if (currentProvider === undefined) return "provider_missing";
+      if (!policy.providers.includes(currentProvider)) return "provider_mismatch";
+    }
+  }
+
+  const lessonDomain = metadataString(meta?.domain)?.toLowerCase();
+  const currentDomain = metadataString(input.domain)?.toLowerCase();
+  if (
+    isSpecificDomain(lessonDomain) &&
+    isSpecificDomain(currentDomain) &&
+    lessonDomain !== currentDomain
+  ) {
+    return "domain_conflict";
+  }
+
+  if ((lesson.paths?.length ?? 0) > 0) {
+    if (input.taskPaths.size === 0) return "path_missing";
+    if (!lessonMatchesPaths(lesson, input.taskPaths)) return "path_mismatch";
+    return undefined;
+  }
+
+  if (
+    isSpecificDomain(lessonDomain) &&
+    isSpecificDomain(currentDomain) &&
+    lessonDomain === currentDomain
+  ) {
+    return undefined;
+  }
+  return "domain_missing_or_mismatch";
+}
+
+function lessonSelectionKey(lesson: ParsedRootLesson): string {
+  const recordId = metadataString(lesson.extraMetadata?.simId);
+  if (recordId !== undefined) return recordId;
+  if (lesson.id !== undefined && lesson.id.length > 0) return `lesson:${lesson.id}`;
+  return `idx:${lesson.index}`;
+}
+
+interface SimSelectionEvaluation {
+  readonly selection: LessonSectionSelection;
+  readonly eligibleCount: number;
+  readonly filteredByReason: Readonly<Partial<Record<SimStrictFilterReason, number>>>;
+  readonly selectedKeys: ReadonlyArray<string>;
+}
+
+function runSimMemorySelection(
   input: SimMemoryContextSelectionInput,
-): LessonSectionSelection {
+  mode: "legacy" | "strict",
+): SimSelectionEvaluation {
   const maxEntries = Math.max(1, input.maxEntries ?? DELEGATED_ROOT_LESSONS_MAX_ENTRIES);
-  const eligible = input.lessons.filter((lesson) => isEligibleLessonForRole(lesson, input.role));
+  const filteredByReason: Partial<Record<SimStrictFilterReason, number>> = {};
+  const eligible =
+    mode === "strict"
+      ? input.lessons.filter((lesson) => {
+          const reason = strictEligibilityReason(lesson, input);
+          if (reason === undefined) return true;
+          filteredByReason[reason] = (filteredByReason[reason] ?? 0) + 1;
+          return false;
+        })
+      : input.lessons.filter((lesson) => isEligibleLessonForRole(lesson, input.role));
   if (eligible.length === 0 || input.maxBytes <= 0) {
     return {
-      text: "",
-      selected: [],
-      spans: [],
-      truncatedBullet: false,
-      truncated: eligible.length > 0 && input.maxBytes <= 0,
+      selection: {
+        text: "",
+        selected: [],
+        spans: [],
+        truncatedBullet: false,
+        truncated: eligible.length > 0 && input.maxBytes <= 0,
+      },
+      eligibleCount: eligible.length,
+      filteredByReason,
+      selectedKeys: [],
     };
   }
 
@@ -2062,7 +2225,7 @@ function selectSimMemoryContextWithSpans(
   const positive = scored.filter(
     (item) => item.score > 0 || (item.applicable && item.lesson.severity === "high"),
   );
-  const ranked = (positive.length > 0 ? positive : scored).toSorted(
+  const ranked = (mode === "strict" ? positive : positive.length > 0 ? positive : scored).toSorted(
     (left, right) =>
       Number(right.applicable) - Number(left.applicable) ||
       right.severity - left.severity ||
@@ -2070,12 +2233,27 @@ function selectSimMemoryContextWithSpans(
       right.lesson.updatedAtMs - left.lesson.updatedAtMs ||
       right.lesson.index - left.lesson.index,
   );
+  if (mode === "strict" && ranked.length === 0) {
+    return {
+      selection: {
+        text: "",
+        selected: [],
+        spans: [],
+        truncatedBullet: false,
+        truncated: false,
+      },
+      eligibleCount: eligible.length,
+      filteredByReason,
+      selectedKeys: [],
+    };
+  }
 
   const totalCount = input.lessons.length;
   const headerFor = (shownCount: number) =>
     `### Lessons (.agents/lessons.md, showing ${shownCount} top-ranked of ${totalCount} total)`;
   const keptLines: Array<string> = [];
   const selected: Array<{ readonly id: string; readonly revision: number }> = [];
+  const selectedKeys: Array<string> = [];
   const refs: Array<SimMemoryInjectedRef | undefined> = [];
   let truncatedBullet = false;
   for (const candidate of ranked) {
@@ -2089,6 +2267,7 @@ function selectSimMemoryContextWithSpans(
       break;
     }
     keptLines.push(line);
+    selectedKeys.push(lessonSelectionKey(candidate.lesson));
     if (!isLosslessLessonBullet(candidate.lesson)) {
       truncatedBullet = true;
     }
@@ -2109,11 +2288,16 @@ function selectSimMemoryContextWithSpans(
   const lessonsTruncated = keptLines.length < ranked.length || truncatedBullet;
   if (keptLines.length === 0) {
     return {
-      text: utf8ByteLength(header) <= input.maxBytes ? header : "",
-      selected,
-      spans: [],
-      truncatedBullet: false,
-      truncated: lessonsTruncated,
+      selection: {
+        text: utf8ByteLength(header) <= input.maxBytes ? header : "",
+        selected,
+        spans: [],
+        truncatedBullet: false,
+        truncated: lessonsTruncated,
+      },
+      eligibleCount: eligible.length,
+      filteredByReason,
+      selectedKeys,
     };
   }
   let offset = header.length + 1;
@@ -2126,11 +2310,70 @@ function selectSimMemoryContextWithSpans(
     offset += line.length + 1;
   }
   return {
-    text: `${header}\n${keptLines.join("\n")}`,
-    selected,
-    spans,
-    truncatedBullet,
-    truncated: lessonsTruncated,
+    selection: {
+      text: `${header}\n${keptLines.join("\n")}`,
+      selected,
+      spans,
+      truncatedBullet,
+      truncated: lessonsTruncated,
+    },
+    eligibleCount: eligible.length,
+    filteredByReason,
+    selectedKeys,
+  };
+}
+
+function buildShadowReport(
+  input: SimMemoryContextSelectionInput,
+  legacy: SimSelectionEvaluation,
+  strict: SimSelectionEvaluation,
+): SimMemoryShadowReport {
+  const legacySet = new Set(legacy.selectedKeys);
+  const strictSet = new Set(strict.selectedKeys);
+  const overlapCount = strict.selectedKeys.filter((key) => legacySet.has(key)).length;
+  const legacyOnlyCount = legacy.selectedKeys.filter((key) => !strictSet.has(key)).length;
+  const strictOnlyCount = strict.selectedKeys.filter((key) => !legacySet.has(key)).length;
+  const exactOrderMatch =
+    legacy.selectedKeys.length === strict.selectedKeys.length &&
+    legacy.selectedKeys.every((key, index) => key === strict.selectedKeys[index]);
+  return {
+    event: "sim_memory.shadow_selection",
+    mode: "shadow",
+    totalCount: input.lessons.length,
+    legacyEligibleCount: legacy.eligibleCount,
+    legacyKeptCount: legacy.selection.selected.length,
+    strictEligibleCount: strict.eligibleCount,
+    strictKeptCount: strict.selection.selected.length,
+    filteredCount: input.lessons.length - strict.eligibleCount,
+    filteredByReason: strict.filteredByReason,
+    overlapCount,
+    legacyOnlyCount,
+    strictOnlyCount,
+    exactOrderMatch,
+    exactSetMatch: legacyOnlyCount === 0 && strictOnlyCount === 0,
+    hasProviderInstanceId: metadataString(input.providerInstanceId) !== undefined,
+    hasDomain: metadataString(input.domain) !== undefined,
+    taskPathCount: input.taskPaths.size,
+    hasRole: input.role !== undefined,
+  };
+}
+
+function selectSimMemoryContextWithSpans(input: SimMemoryContextSelectionInput): {
+  readonly selection: LessonSectionSelection;
+  readonly shadowReport?: SimMemoryShadowReport;
+} {
+  const mode = input.mode ?? SIM_MEMORY_DEFAULT_MODE;
+  if (mode === "strict") {
+    return { selection: runSimMemorySelection(input, "strict").selection };
+  }
+  const legacy = runSimMemorySelection(input, "legacy");
+  if (mode === "legacy") {
+    return { selection: legacy.selection };
+  }
+  const strict = runSimMemorySelection(input, "strict");
+  return {
+    selection: legacy.selection,
+    shadowReport: buildShadowReport(input, legacy, strict),
   };
 }
 
@@ -2702,6 +2945,69 @@ function buildContextPreinjectionSpanAttributes(
   };
 }
 
+const SIM_STRICT_FILTER_REASON_ALLOWLIST: Readonly<Record<SimStrictFilterReason, true>> = {
+  suppressed: true,
+  inactive_lifecycle: true,
+  role_mismatch: true,
+  invalid_policy: true,
+  inactive_policy: true,
+  stale_verified_revision: true,
+  provider_missing: true,
+  provider_mismatch: true,
+  domain_conflict: true,
+  path_missing: true,
+  path_mismatch: true,
+  domain_missing_or_mismatch: true,
+};
+
+const SIM_STRICT_FILTER_REASONS = Object.keys(
+  SIM_STRICT_FILTER_REASON_ALLOWLIST,
+) as ReadonlyArray<SimStrictFilterReason>;
+
+class SimMemoryShadowReportSink extends Context.Service<
+  SimMemoryShadowReportSink,
+  (report: SimMemoryShadowReport) => void
+>()("ec/mcp/delegatedRootContext/SimMemoryShadowReportSink") {}
+
+function sanitizeShadowFilteredByReason(
+  filteredByReason: Readonly<Partial<Record<SimStrictFilterReason, number>>>,
+  totalCount: number,
+): string {
+  const maxCount = Number.isFinite(totalCount) && totalCount > 0 ? Math.trunc(totalCount) : 0;
+  const safe: Partial<Record<SimStrictFilterReason, number>> = {};
+  for (const reason of SIM_STRICT_FILTER_REASONS) {
+    const raw = filteredByReason[reason];
+    if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+      const bounded = Math.min(Math.trunc(raw), maxCount);
+      if (bounded > 0) {
+        safe[reason] = bounded;
+      }
+    }
+  }
+  return JSON.stringify(safe);
+}
+
+function buildSimMemoryShadowSpanAttributes(
+  shadowReport: SimMemoryShadowReport,
+): Record<string, string | number | boolean> {
+  return {
+    simMemoryMode: shadowReport.mode,
+    simMemoryTotalCount: shadowReport.totalCount,
+    simMemoryLegacyKeptCount: shadowReport.legacyKeptCount,
+    simMemoryStrictKeptCount: shadowReport.strictKeptCount,
+    simMemoryFilteredCount: shadowReport.filteredCount,
+    simMemoryFilteredByReason: sanitizeShadowFilteredByReason(
+      shadowReport.filteredByReason,
+      shadowReport.totalCount,
+    ),
+    simMemoryExactSetMatch: shadowReport.exactSetMatch,
+    simMemoryHasRole: shadowReport.hasRole,
+    simMemoryHasDomain: shadowReport.hasDomain,
+    simMemoryHasProviderInstanceId: shadowReport.hasProviderInstanceId,
+    simMemoryTaskPathCount: shadowReport.taskPathCount,
+  };
+}
+
 function renderPreinjectedContext(
   root: string,
   snapshot: CachedRootSnapshot<ReadonlyArray<ParsedRootLesson>> & {
@@ -2712,14 +3018,19 @@ function renderPreinjectedContext(
     task,
     role,
     fallbackRoot,
+    providerInstanceId,
     model,
     domain,
+    simMemoryMode,
     delegatedRole: roleHint,
     solo,
     maxBytes,
     inlineMaxBytes,
   }: DelegatedRootContextLoadInput,
-): PreinjectedRootContextSelection {
+): {
+  readonly selection: PreinjectedRootContextSelection;
+  readonly shadowReport?: SimMemoryShadowReport;
+} {
   const readFailed = snapshot.readFailed === true;
   const openTag = `<preinjected_workspace_context root="${escapeXmlAttribute(root)}">\n`;
   const closeTag = "\n</preinjected_workspace_context>";
@@ -2754,12 +3065,14 @@ function renderPreinjectedContext(
       innerBudget <= utf8ByteLength(DELEGATED_ROOT_TRUNCATION_MARKER))
   ) {
     return {
-      text: undefined,
-      selectedSimMemory: [],
-      contextPreinjectionStatus: readFailed ? "failed" : hasAnySource ? "partial" : "missing",
-      inlineMaxBytes: effectiveMaxBytes,
-      caps: baseCaps,
-      bytes: 0,
+      selection: {
+        text: undefined,
+        selectedSimMemory: [],
+        contextPreinjectionStatus: readFailed ? "failed" : hasAnySource ? "partial" : "missing",
+        inlineMaxBytes: effectiveMaxBytes,
+        caps: baseCaps,
+        bytes: 0,
+      },
     };
   }
 
@@ -2816,12 +3129,13 @@ function renderPreinjectedContext(
       Math.max(0, lessonsMaxBytes - utf8ByteLength(skillsSection) - 2),
     );
   }
-  const lessons = selectSimMemoryContextWithSpans({
+  const { selection: lessons, shadowReport } = selectSimMemoryContextWithSpans({
     lessons: snapshot.lessons,
     taskSignals,
     taskPaths,
     role: effectiveRole,
     maxBytes: lessonsMaxBytes,
+    providerInstanceId,
     model,
     domain:
       domain ??
@@ -2830,6 +3144,7 @@ function renderPreinjectedContext(
         task,
         taskPaths,
       }),
+    mode: simMemoryMode,
   });
   const baseTailSections = [skillsSection, lessons.text].filter(
     (section): section is string => section !== null && section.length > 0,
@@ -2904,20 +3219,23 @@ function renderPreinjectedContext(
   );
   if (allSections.length === 0) {
     return {
-      text: undefined,
-      selectedSimMemory: [],
-      contextPreinjectionStatus: readFailed
-        ? "failed"
-        : hasAnySource ||
-            agentsTruncated ||
-            skillsResult.truncated ||
-            lessons.truncated ||
-            toolSignaturesOmitted
-          ? "partial"
-          : "missing",
-      inlineMaxBytes: effectiveMaxBytes,
-      caps: resolvedCaps,
-      bytes: 0,
+      selection: {
+        text: undefined,
+        selectedSimMemory: [],
+        contextPreinjectionStatus: readFailed
+          ? "failed"
+          : hasAnySource ||
+              agentsTruncated ||
+              skillsResult.truncated ||
+              lessons.truncated ||
+              toolSignaturesOmitted
+            ? "partial"
+            : "missing",
+        inlineMaxBytes: effectiveMaxBytes,
+        caps: resolvedCaps,
+        bytes: 0,
+      },
+      ...(shadowReport === undefined ? {} : { shadowReport }),
     };
   }
 
@@ -2947,27 +3265,31 @@ function renderPreinjectedContext(
   const contextPreinjectionStatus: ContextPreinjectionStatus =
     readFailed || truncated ? "partial" : "complete";
   return {
-    text,
-    selectedSimMemory: selectedSimMemorySpans.map(simRef),
-    selectedSimMemorySpans,
-    contextPreinjectionStatus,
-    inlineMaxBytes: effectiveMaxBytes,
-    caps: resolvedCaps,
-    bytes: utf8ByteLength(text),
-    ...(snapshot.lessonSignature !== undefined &&
-    lessons.selected.length > 0 &&
-    inner.includes(lessonBlock)
-      ? {
-          preinjectedLessons: {
-            canonicalRoot: snapshot.lessonCanonicalRoot ?? root,
-            signature: snapshot.lessonSignature,
-            role: effectiveRole,
-            lessonCount: lessons.selected.length,
-            truncated: lessons.selected.length < snapshot.lessons.length || lessons.truncatedBullet,
-            block: lessonBlock,
-          },
-        }
-      : {}),
+    selection: {
+      text,
+      selectedSimMemory: selectedSimMemorySpans.map(simRef),
+      selectedSimMemorySpans,
+      contextPreinjectionStatus,
+      inlineMaxBytes: effectiveMaxBytes,
+      caps: resolvedCaps,
+      bytes: utf8ByteLength(text),
+      ...(snapshot.lessonSignature !== undefined &&
+      lessons.selected.length > 0 &&
+      inner.includes(lessonBlock)
+        ? {
+            preinjectedLessons: {
+              canonicalRoot: snapshot.lessonCanonicalRoot ?? root,
+              signature: snapshot.lessonSignature,
+              role: effectiveRole,
+              lessonCount: lessons.selected.length,
+              truncated:
+                lessons.selected.length < snapshot.lessons.length || lessons.truncatedBullet,
+              block: lessonBlock,
+            },
+          }
+        : {}),
+    },
+    ...(shadowReport === undefined ? {} : { shadowReport }),
   };
 }
 
@@ -3022,8 +3344,10 @@ interface DelegatedRootContextLoadInput {
   readonly role?: string | undefined;
   readonly delegatedRole?: string | undefined;
   readonly projectId?: ProjectId | undefined;
+  readonly providerInstanceId?: ProviderInstanceId | undefined;
   readonly model?: string | undefined;
   readonly domain?: SimMemoryDomain | undefined;
+  readonly simMemoryMode?: SimMemoryMode | undefined;
   readonly solo?: boolean | undefined;
   readonly maxBytes?: number | undefined;
   readonly inlineMaxBytes?: number | undefined;
@@ -3469,16 +3793,26 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
   const explicitInlineMaxBytes =
     input.inlineMaxBytes === undefined ? undefined : Math.max(0, Math.floor(input.inlineMaxBytes));
   const workspaceInlineCap = resolveWorkspaceInlineMaxBytes(input.maxBytes, input.inlineMaxBytes);
+  let shadowReport: SimMemoryShadowReport | undefined;
   const selection: PreinjectedRootContextSelection =
     input.root === undefined
       ? {
           ...emptyRootContext,
           inlineMaxBytes: workspaceInlineCap,
         }
-      : yield* loader.loadWithSelection({ ...input, root: input.root });
+      : yield* loader.loadWithSelection({ ...input, root: input.root }).pipe(
+          Effect.provideService(SimMemoryShadowReportSink, (report) => {
+            shadowReport = report;
+          }),
+        );
+  const shadowSpanAttributes =
+    shadowReport === undefined ? {} : buildSimMemoryShadowSpanAttributes(shadowReport);
   const workspaceContext = selection.text;
   if (input.teamScope === undefined || input.solo === true) {
-    yield* Effect.annotateCurrentSpan(buildContextPreinjectionSpanAttributes(selection, false));
+    yield* Effect.annotateCurrentSpan({
+      ...buildContextPreinjectionSpanAttributes(selection, false),
+      ...shadowSpanAttributes,
+    });
     return selection;
   }
 
@@ -3493,9 +3827,10 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
       ...result,
       bytes,
     };
-    yield* Effect.annotateCurrentSpan(
-      buildContextPreinjectionSpanAttributes(enriched, hasTeamState),
-    );
+    yield* Effect.annotateCurrentSpan({
+      ...buildContextPreinjectionSpanAttributes(enriched, hasTeamState),
+      ...shadowSpanAttributes,
+    });
     if (input.skipTelemetry !== true && enriched.text !== undefined && enriched.text.length > 0) {
       const monitorOption = yield* Effect.serviceOption(
         ExecutionTelemetryMonitor.ExecutionTelemetryMonitor,
@@ -3896,6 +4231,11 @@ function simRecordToLesson(record: SimMemoryRecord): LessonEntry {
       model: record.model,
       domain: record.domain,
       modelStats: record.modelStats,
+      ...(record.providerInstanceId === undefined
+        ? {}
+        : { providerInstanceId: record.providerInstanceId }),
+      ...(record.injectionPolicy === undefined ? {} : { injectionPolicy: record.injectionPolicy }),
+      ...(record.injectionPolicyInvalid === true ? { injectionPolicyInvalid: true } : {}),
     },
   };
 }
@@ -4058,8 +4398,9 @@ export function createDelegatedRootContextLoader(options?: {
       yield* Effect.annotateCurrentSpan(buildContextPreinjectionSpanAttributes(missing, false));
       return missing;
     }
+    const mode = input.simMemoryMode ?? (yield* resolveSimMemoryMode());
     const fallback = input.solo === true ? undefined : input.fallbackRoot;
-    const result = yield* Effect.gen(function* () {
+    const { selection: result, shadowReport } = yield* Effect.gen(function* () {
       const primary = yield* loadSnapshot(root);
       const fallbackSnapshot =
         fallback && exactLessonRootPath(fallback, path.sep) !== exactLessonRootPath(root, path.sep)
@@ -4186,20 +4527,39 @@ export function createDelegatedRootContextLoader(options?: {
           lessonSignature: lessonSnapshot?.lessonSignature,
           lessons,
         },
-        input,
+        { ...input, simMemoryMode: mode },
       );
     }).pipe(
       catchNonInterruptCause(() =>
-        Effect.succeed<PreinjectedRootContextSelection>({
-          text: undefined,
-          selectedSimMemory: [],
-          contextPreinjectionStatus: "failed",
-          inlineMaxBytes: effectiveInlineMaxBytes,
-          bytes: 0,
+        Effect.succeed<{
+          readonly selection: PreinjectedRootContextSelection;
+          readonly shadowReport?: SimMemoryShadowReport;
+        }>({
+          selection: {
+            text: undefined,
+            selectedSimMemory: [],
+            contextPreinjectionStatus: "failed",
+            inlineMaxBytes: effectiveInlineMaxBytes,
+            bytes: 0,
+          },
         }),
       ),
     );
-    yield* Effect.annotateCurrentSpan(buildContextPreinjectionSpanAttributes(result, false));
+    const shadowSpanAttributes =
+      shadowReport === undefined ? {} : buildSimMemoryShadowSpanAttributes(shadowReport);
+    if (shadowReport !== undefined) {
+      const reportSink = yield* Effect.serviceOption(SimMemoryShadowReportSink);
+      if (Option.isSome(reportSink)) {
+        reportSink.value(shadowReport);
+      }
+    }
+    if (shadowReport !== undefined && shadowReport.totalCount > 0) {
+      yield* Effect.logInfo("sim_memory.shadow_selection", shadowReport);
+    }
+    yield* Effect.annotateCurrentSpan({
+      ...buildContextPreinjectionSpanAttributes(result, false),
+      ...shadowSpanAttributes,
+    });
     return result;
   });
 

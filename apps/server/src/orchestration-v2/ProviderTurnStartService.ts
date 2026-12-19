@@ -3041,6 +3041,7 @@ export const layer: Layer.Layer<
                     ? {
                         root: boundWorkspaceRoot,
                         lessonRootBinding: lessonRootBindingForRoot(boundWorkspaceRoot),
+                        providerInstanceId: run.providerInstanceId,
                         model: run.modelSelection.model,
                         domain: inferSimMemoryDomain({
                           task: effectiveMessageText,
@@ -3055,6 +3056,7 @@ export const layer: Layer.Layer<
                     : {
                         root: boundWorkspaceRoot,
                         lessonRootBinding: lessonRootBindingForRoot(boundWorkspaceRoot),
+                        providerInstanceId: run.providerInstanceId,
                         model: run.modelSelection.model,
                         domain: inferSimMemoryDomain({ task: effectiveMessageText }),
                         task: effectiveMessageText,
@@ -3162,6 +3164,7 @@ export const layer: Layer.Layer<
               loadSimContext({
                 root: entryInput.root,
                 lessonRootBinding: lessonRootBindingForRoot(entryInput.root),
+                providerInstanceId: run.providerInstanceId,
                 model: run.modelSelection.model,
                 domain: inferSimMemoryDomain({ task: entryInput.task, role: "orchestrator" }),
                 task: entryInput.task,
@@ -3239,6 +3242,7 @@ export const layer: Layer.Layer<
                   loadSimContext({
                     root: entryInput.root,
                     lessonRootBinding: lessonRootBindingForRoot(entryInput.root),
+                    providerInstanceId: run.providerInstanceId,
                     model: run.modelSelection.model,
                     domain: inferSimMemoryDomain({ task: entryInput.task, role: "orchestrator" }),
                     task: entryInput.task,
@@ -5140,6 +5144,7 @@ export const layer: Layer.Layer<
           activeChecklistItemId: taskContext?.checklistItemId,
           delegatedRole: resolvedDelegatedRole,
           lessonRootBinding: binding,
+          providerInstanceId: run.providerInstanceId,
           model: run.modelSelection.model,
           domain: inferSimMemoryDomain({ task: contextTask, role: resolvedDelegatedRole }),
           fallbackRoot: project?.workspaceRoot,

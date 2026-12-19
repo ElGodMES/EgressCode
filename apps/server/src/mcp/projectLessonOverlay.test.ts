@@ -6228,4 +6228,65 @@ describe("projectLessonOverlay shared storage primitives", () => {
         );
       }).pipe(Effect.provide(NodePath.layerWin32)),
   );
+
+  it("round-trips optional injectionPolicy metadata and omits invalid policies without conflating ledger status or source provider", () => {
+    const validDoc = [
+      "## 2026-12-01",
+      "",
+      "- [deadbeef] Scoped policy lesson",
+      '  <!-- ec_lesson: {"updatedAt":"2026-12-01T00:00:00.000Z","occurrences":2,"status":"revised","revision":3,"providerInstanceId":"claude","roles":["coder"],"paths":["apps/server/src/ws.ts"],"domain":"coding","injectionPolicy":{"status":"graduated","providers":["codex"," codex "],"evidence":["test:ws.test.ts"],"lastVerified":"2026-12-01","verifiedRevision":3}} -->',
+      "- [11112222] Invalid policy lesson",
+      '  <!-- ec_lesson: {"updatedAt":"2026-12-01T00:00:00.000Z","occurrences":1,"injectionPolicy":{"status":"active","lastVerified":"2026-02-30","verifiedRevision":1}} -->',
+      "- [33334444] Non-positive verifiedRevision lesson",
+      '  <!-- ec_lesson: {"updatedAt":"2026-12-01T00:00:00.000Z","occurrences":1,"injectionPolicy":{"status":"active","verifiedRevision":0}} -->',
+      "- [55556666] Invalid status lesson",
+      '  <!-- ec_lesson: {"updatedAt":"2026-12-01T00:00:00.000Z","occurrences":1,"injectionPolicy":{"status":"retired"}} -->',
+      "- [77778888] Blank provider lesson",
+      '  <!-- ec_lesson: {"updatedAt":"2026-12-01T00:00:00.000Z","occurrences":1,"injectionPolicy":{"status":"active","providers":["  "]}} -->',
+    ].join("\n");
+
+    const parsed = parseLessonsDocument(validDoc, false);
+    expect(parseLessonSimMetadata(parsed.lessons[0]?.rawMetadata)).toEqual({
+      status: "revised",
+      revision: 3,
+      providerInstanceId: "claude",
+      domain: "coding",
+      injectionPolicy: {
+        status: "graduated",
+        providers: ["codex"],
+        evidence: ["test:ws.test.ts"],
+        lastVerified: "2026-12-01",
+        verifiedRevision: 3,
+      },
+    });
+    expect(parsed.lessons[1]?.extraMetadata?.injectionPolicy).toEqual({
+      status: "active",
+      lastVerified: "2026-02-30",
+      verifiedRevision: 1,
+    });
+    expect(parseLessonSimMetadata(parsed.lessons[1]?.rawMetadata)).toEqual({});
+    expect(parseLessonSimMetadata(parsed.lessons[2]?.rawMetadata)).toEqual({});
+    expect(parseLessonSimMetadata(parsed.lessons[3]?.rawMetadata)).toEqual({});
+    expect(parseLessonSimMetadata(parsed.lessons[4]?.rawMetadata)).toEqual({});
+
+    const updated = applyLessonUpdate(parsed.lines, parsed.lessons[0]!, {
+      ...parsed.lessons[0]!.entry,
+      updatedAt: PINNED_ISO,
+      occurrences: 4,
+    });
+    const reparsed = parseLessonsDocument(updated, false);
+    expect(parseLessonSimMetadata(reparsed.lessons[0]?.rawMetadata)).toEqual({
+      status: "revised",
+      revision: 3,
+      providerInstanceId: "claude",
+      domain: "coding",
+      injectionPolicy: {
+        status: "graduated",
+        providers: ["codex"],
+        evidence: ["test:ws.test.ts"],
+        lastVerified: "2026-12-01",
+        verifiedRevision: 3,
+      },
+    });
+  });
 });

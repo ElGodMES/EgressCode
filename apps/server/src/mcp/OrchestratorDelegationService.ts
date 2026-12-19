@@ -5252,6 +5252,7 @@ const make = Effect.gen(function* () {
                         : undefined,
                     pinnedLessonRootBinding,
                     activeChecklistItemId: effectiveChecklistItemId,
+                    providerInstanceId: target.modelSelection.instanceId,
                     model: target.modelSelection.model,
                     role: delegateInput.role ?? effectiveOwnerRole,
                     delegatedRole: specialistRole ?? delegateInput.role ?? effectiveOwnerRole,

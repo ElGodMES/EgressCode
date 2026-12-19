@@ -1,11 +1,21 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { ProjectId, RunId, simLegacyRecordKey, ThreadId } from "@egresscode/contracts";
+import {
+  ProjectId,
+  ProviderInstanceId,
+  RunId,
+  SIM_MEMORY_MODE_ENV,
+  simLegacyRecordKey,
+  ThreadId,
+} from "@egresscode/contracts";
 import { it as effectIt } from "@effect/vitest";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Tracer from "effect/Tracer";
 import { describe, expect, it } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
@@ -564,4 +574,573 @@ describe("selectSimMemoryContext", () => {
       { id: "sim-untagged", revision: 1 },
     ]);
   });
+
+  it("enforces strict pre-score role, path, domain, provider, policy lifecycle, validity, and verifiedRevision without irrelevant fallback", () => {
+    const lessons = [
+      lesson(
+        "ok-path-no-policy",
+        "websocket path scoped legacy",
+        {
+          simId: "sim-ok-path",
+          revision: 1,
+          status: "active",
+        },
+        { roles: ["coder"], paths: ["apps/server/src/ws.ts"] },
+      ),
+      lesson(
+        "ok-domain-no-policy",
+        "websocket domain scoped legacy",
+        {
+          simId: "sim-ok-domain",
+          revision: 1,
+          status: "active",
+          domain: "coding",
+        },
+        { roles: ["coder"] },
+      ),
+      lesson(
+        "ok-policy-provider",
+        "websocket active policy matching provider",
+        {
+          simId: "sim-ok-policy",
+          revision: 2,
+          status: "revised",
+          providerInstanceId: "claude-origin",
+          injectionPolicy: {
+            status: "active",
+            providers: ["codex-runner"],
+            evidence: ["secret-evidence-token"],
+            lastVerified: "2026-12-01",
+            verifiedRevision: 2,
+          },
+        },
+        { roles: ["coder"], paths: ["apps/server/src/ws.ts"] },
+      ),
+      lesson(
+        "reject-role",
+        "websocket reviewer only",
+        {
+          simId: "sim-role",
+          revision: 1,
+          status: "active",
+        },
+        { roles: ["reviewer"], paths: ["apps/server/src/ws.ts"] },
+      ),
+      lesson(
+        "reject-path-mismatch",
+        "websocket wrong file",
+        {
+          simId: "sim-path-mismatch",
+          revision: 1,
+          status: "active",
+        },
+        { roles: ["coder"], paths: ["apps/web/src/App.tsx"] },
+      ),
+      lesson(
+        "reject-domain-conflict-with-path",
+        "websocket ui domain conflict",
+        {
+          simId: "sim-domain-conflict",
+          revision: 1,
+          status: "active",
+          domain: "ui",
+        },
+        { roles: ["coder"], paths: ["apps/server/src/ws.ts"] },
+      ),
+      lesson(
+        "reject-general-domain",
+        "websocket general unscoped",
+        {
+          simId: "sim-general",
+          revision: 1,
+          status: "active",
+          domain: "general",
+        },
+        { roles: ["coder"] },
+      ),
+      lesson(
+        "reject-unscoped",
+        "websocket completely unscoped high",
+        {
+          simId: "sim-unscoped",
+          revision: 1,
+          status: "active",
+        },
+        { roles: ["coder"], severity: "high" },
+      ),
+      lesson(
+        "reject-provider-mismatch",
+        "websocket restricted wrong provider",
+        {
+          simId: "sim-provider-mismatch",
+          revision: 1,
+          status: "active",
+          injectionPolicy: { status: "active", providers: ["claude-only"] },
+        },
+        { roles: ["coder"], paths: ["apps/server/src/ws.ts"] },
+      ),
+      lesson(
+        "reject-graduated",
+        "websocket graduated policy",
+        {
+          simId: "sim-graduated",
+          revision: 1,
+          status: "active",
+          injectionPolicy: { status: "graduated" },
+        },
+        { roles: ["coder"], paths: ["apps/server/src/ws.ts"] },
+      ),
+      lesson(
+        "reject-archived",
+        "websocket archived policy",
+        {
+          simId: "sim-archived",
+          revision: 1,
+          status: "active",
+          injectionPolicy: { status: "archived" },
+        },
+        { roles: ["coder"], paths: ["apps/server/src/ws.ts"] },
+      ),
+      lesson(
+        "reject-invalid-policy",
+        "websocket invalid policy",
+        {
+          simId: "sim-invalid-policy",
+          revision: 1,
+          status: "active",
+          injectionPolicy: { status: "active", verifiedRevision: 0 },
+        },
+        { roles: ["coder"], paths: ["apps/server/src/ws.ts"] },
+      ),
+      lesson(
+        "reject-stale-rev",
+        "websocket stale verified revision",
+        {
+          simId: "sim-stale-rev",
+          revision: 3,
+          status: "revised",
+          injectionPolicy: { status: "active", verifiedRevision: 2 },
+        },
+        { roles: ["coder"], paths: ["apps/server/src/ws.ts"] },
+      ),
+    ];
+
+    const strictResult = selectSimMemoryContext({
+      ...input(lessons),
+      providerInstanceId: ProviderInstanceId.make("codex-runner"),
+      mode: "strict",
+    });
+
+    expect(strictResult.selected.map((item) => item.id).toSorted()).toEqual([
+      "sim-ok-domain",
+      "sim-ok-path",
+      "sim-ok-policy",
+    ]);
+    expect(strictResult.text).not.toContain("injectionPolicy");
+    expect(strictResult.text).not.toContain("secret-evidence-token");
+    expect(strictResult.text).not.toContain("codex-runner");
+    expect(strictResult.text).not.toContain("claude-origin");
+
+    const missingProvider = selectSimMemoryContext({
+      ...input(lessons),
+      providerInstanceId: undefined,
+      mode: "strict",
+    });
+    expect(missingProvider.selected.map((item) => item.id).toSorted()).toEqual([
+      "sim-ok-domain",
+      "sim-ok-path",
+    ]);
+
+    const missingTaskPaths = selectSimMemoryContext({
+      ...input([lessons[0]!]),
+      taskPaths: new Set(),
+      mode: "strict",
+    });
+    expect(missingTaskPaths.selected).toEqual([]);
+    expect(missingTaskPaths.text).toBe("");
+
+    const regressedLesson = lesson("neg-score", "unrelated xyz", {
+      simId: "sim-neg",
+      revision: 1,
+      status: "active",
+      domain: "coding",
+      modelStats: [{ model: "gpt-5.4", transferStatus: "regressed" }],
+    });
+    const emptyIrrelevant = selectSimMemoryContext({
+      ...input([regressedLesson]),
+      taskSignals: signals("websocket"),
+      mode: "strict",
+    });
+    expect(emptyIrrelevant.selected).toEqual([]);
+    expect(emptyIrrelevant.text).toBe("");
+    const legacyFallback = selectSimMemoryContext({
+      ...input([regressedLesson]),
+      taskSignals: signals("websocket"),
+      mode: "legacy",
+    });
+    expect(legacyFallback.selected).toEqual([{ id: "sim-neg", revision: 1 }]);
+  });
 });
+
+effectIt.live(
+  "defaults ECCODE_SIM_MEMORY_MODE to shadow with exact legacy output and sanitized structured log, while supporting legacy and strict",
+  () =>
+    Effect.gen(function* () {
+      const { root, layer } = yield* fixture;
+      yield* Effect.gen(function* () {
+        const sim = yield* Sim.SimMemoryService;
+        const matching = yield* sim.create(operator, {
+          requestId: "mode-matching",
+          scope: "project",
+          projectId: projectA,
+          fields: {
+            text: "websocket keep-me-strict unique-keep-text",
+            roles: ["coder"],
+            paths: ["apps/server/src/ws.ts"],
+            domain: "coding",
+            providerInstanceId: ProviderInstanceId.make("source-origin-secret"),
+            injectionPolicy: {
+              status: "active",
+              providers: ["target-runner-secret"],
+              evidence: ["evidence-must-not-leak"],
+              lastVerified: "2026-12-01",
+              verifiedRevision: 1,
+            },
+          },
+        });
+        const filtered = yield* sim.create(operator, {
+          requestId: "mode-filtered",
+          scope: "project",
+          projectId: projectA,
+          fields: {
+            text: "websocket drop-me-strict unique-drop-text",
+            roles: ["coder"],
+            paths: ["apps/web/src/unmatched-secret.tsx"],
+            domain: "ui",
+          },
+        });
+
+        const loader = createDelegatedRootContextLoader();
+        const request = {
+          root,
+          task: "fix apps/server/src/ws.ts websocket retry",
+          projectId: projectA,
+          role: "coder",
+          domain: "coding",
+          providerInstanceId: ProviderInstanceId.make("target-runner-secret"),
+        } as const;
+
+        const runWithMode = (env: Readonly<Record<string, string>>) =>
+          Effect.gen(function* () {
+            const logs: Array<unknown> = [];
+            const spans: Array<Tracer.NativeSpan> = [];
+            const captureLogger = Logger.make(({ message }) => {
+              logs.push(message);
+            });
+            const tracer = Tracer.make({
+              span: (options) => {
+                const span = new Tracer.NativeSpan(options);
+                spans.push(span);
+                return span;
+              },
+            });
+            const selection = yield* loadPreinjectedRootContextWithSelection(loader, request).pipe(
+              Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
+              Effect.provide(Logger.layer([captureLogger], { mergeWithExisting: false })),
+              Effect.provideService(Tracer.Tracer, tracer),
+            );
+            return { selection, logs, spans };
+          });
+
+        const legacyRun = yield* runWithMode({ [SIM_MEMORY_MODE_ENV]: "legacy" });
+        const defaultShadowRun = yield* runWithMode({});
+        const invalidShadowRun = yield* runWithMode({ [SIM_MEMORY_MODE_ENV]: "bogus-mode" });
+        const strictRun = yield* runWithMode({ [SIM_MEMORY_MODE_ENV]: "strict" });
+
+        expect(legacyRun.logs).toEqual([]);
+        expect(strictRun.logs).toEqual([]);
+
+        expect(defaultShadowRun.selection.text).toBe(legacyRun.selection.text);
+        expect(defaultShadowRun.selection.selectedSimMemory).toEqual(
+          legacyRun.selection.selectedSimMemory,
+        );
+        expect(defaultShadowRun.selection.selectedSimMemorySpans).toEqual(
+          legacyRun.selection.selectedSimMemorySpans,
+        );
+        expect(defaultShadowRun.selection.preinjectedLessons).toEqual(
+          legacyRun.selection.preinjectedLessons,
+        );
+        expect(invalidShadowRun.selection.text).toBe(legacyRun.selection.text);
+
+        expect(defaultShadowRun.selection.text).not.toContain("injectionPolicy");
+        expect(defaultShadowRun.selection.text).not.toContain("evidence-must-not-leak");
+        expect(defaultShadowRun.selection.text).toContain("unique-drop-text");
+
+        expect(strictRun.selection.text).toContain("unique-keep-text");
+        expect(strictRun.selection.text).not.toContain("unique-drop-text");
+        expect(strictRun.selection.text).not.toContain("evidence-must-not-leak");
+        expect(strictRun.selection.selectedSimMemory).toEqual([
+          { recordId: matching.id, revision: matching.revision },
+        ]);
+        expect(strictRun.selection.selectedSimMemory).not.toContainEqual({
+          recordId: filtered.id,
+          revision: filtered.revision,
+        });
+
+        expect(defaultShadowRun.logs).toHaveLength(1);
+        expect(invalidShadowRun.logs).toHaveLength(1);
+        const rawEvent = defaultShadowRun.logs[0];
+        const serialized = JSON.stringify(rawEvent);
+        expect(serialized).toContain("sim_memory.shadow_selection");
+        expect(serialized).not.toContain("unique-keep-text");
+        expect(serialized).not.toContain("unique-drop-text");
+        expect(serialized).not.toContain("evidence-must-not-leak");
+        expect(serialized).not.toContain("apps/server/src/ws.ts");
+        expect(serialized).not.toContain("unmatched-secret.tsx");
+        expect(serialized).not.toContain("target-runner-secret");
+        expect(serialized).not.toContain("source-origin-secret");
+        expect(serialized).not.toContain(matching.id);
+        expect(serialized).not.toContain(filtered.id);
+        expect(serialized).not.toContain(projectA);
+
+        const shadowSpanKeys = [
+          "simMemoryMode",
+          "simMemoryTotalCount",
+          "simMemoryLegacyKeptCount",
+          "simMemoryStrictKeptCount",
+          "simMemoryFilteredCount",
+          "simMemoryFilteredByReason",
+          "simMemoryExactSetMatch",
+          "simMemoryHasRole",
+          "simMemoryHasDomain",
+          "simMemoryHasProviderInstanceId",
+          "simMemoryTaskPathCount",
+        ] as const;
+        const targetSpanNames = [
+          "DelegatedRootContext.loadPreinjectedRootContextWithSelection",
+          "DelegatedRootContext.loadWithSelection",
+        ] as const;
+        const forbiddenSubstrings = [
+          "unique-keep-text",
+          "unique-drop-text",
+          "evidence-must-not-leak",
+          "apps/server/src/ws.ts",
+          "unmatched-secret.tsx",
+          "target-runner-secret",
+          "source-origin-secret",
+          matching.id,
+          filtered.id,
+          projectA,
+          root,
+        ] as const;
+        const loggedReport = Array.isArray(rawEvent)
+          ? (rawEvent[1] as
+              | {
+                  readonly filteredByReason?: Record<string, number>;
+                  readonly taskPathCount?: number;
+                }
+              | undefined)
+          : undefined;
+        expect(loggedReport?.filteredByReason).toBeDefined();
+        expect(loggedReport?.taskPathCount).toBe(2);
+
+        for (const shadowRun of [defaultShadowRun, invalidShadowRun]) {
+          for (const spanName of targetSpanNames) {
+            const span = shadowRun.spans.find((candidate) => candidate.name === spanName);
+            expect(span).toBeDefined();
+            expect(span?.attributes.get("simMemoryMode")).toBe("shadow");
+            expect(span?.attributes.get("simMemoryTotalCount")).toBe(2);
+            expect(span?.attributes.get("simMemoryLegacyKeptCount")).toBe(2);
+            expect(span?.attributes.get("simMemoryStrictKeptCount")).toBe(1);
+            expect(span?.attributes.get("simMemoryFilteredCount")).toBe(1);
+            const rawReasons = span?.attributes.get("simMemoryFilteredByReason");
+            expect(typeof rawReasons).toBe("string");
+            expect(JSON.parse(String(rawReasons))).toEqual(loggedReport?.filteredByReason);
+            expect(span?.attributes.get("simMemoryExactSetMatch")).toBe(false);
+            expect(span?.attributes.get("simMemoryHasRole")).toBe(true);
+            expect(span?.attributes.get("simMemoryHasDomain")).toBe(true);
+            expect(span?.attributes.get("simMemoryHasProviderInstanceId")).toBe(true);
+            expect(span?.attributes.get("simMemoryTaskPathCount")).toBe(2);
+          }
+          for (const span of shadowRun.spans) {
+            for (const value of span.attributes.values()) {
+              for (const forbidden of forbiddenSubstrings) {
+                expect(String(value)).not.toContain(forbidden);
+              }
+            }
+          }
+        }
+
+        for (const nonShadowRun of [legacyRun, strictRun]) {
+          for (const spanName of targetSpanNames) {
+            const span = nonShadowRun.spans.find((candidate) => candidate.name === spanName);
+            expect(span).toBeDefined();
+            for (const key of shadowSpanKeys) {
+              expect(span?.attributes.has(key)).toBe(false);
+            }
+          }
+        }
+
+        yield* Effect.logInfo(`[shadow-event-sample] ${serialized}`);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+effectIt.live(
+  "rejects role-restricted lessons on solo/unknown-role turns only in strict mode while preserving legacy and shadow output",
+  () =>
+    Effect.gen(function* () {
+      const { root, layer } = yield* fixture;
+      yield* Effect.gen(function* () {
+        const sim = yield* Sim.SimMemoryService;
+        const reviewerOnly = yield* sim.create(operator, {
+          requestId: "solo-reviewer-only",
+          scope: "project",
+          projectId: projectA,
+          fields: {
+            text: "websocket reviewer-only-solo-text",
+            roles: ["reviewer"],
+            paths: ["apps/server/src/ws.ts"],
+            domain: "coding",
+          },
+        });
+        const unrestricted = yield* sim.create(operator, {
+          requestId: "solo-unrestricted",
+          scope: "project",
+          projectId: projectA,
+          fields: {
+            text: "websocket unrestricted-solo-text",
+            paths: ["apps/server/src/ws.ts"],
+            domain: "coding",
+          },
+        });
+
+        const loader = createDelegatedRootContextLoader();
+        const request = {
+          root,
+          task: "fix apps/server/src/ws.ts websocket retry",
+          projectId: projectA,
+          lessonRootBinding: { root, projectId: projectA },
+          solo: true,
+          domain: "coding",
+        } as const;
+
+        const runWithMode = (env: Readonly<Record<string, string>>) =>
+          Effect.gen(function* () {
+            const logs: Array<unknown> = [];
+            const captureLogger = Logger.make(({ message }) => {
+              logs.push(message);
+            });
+            const selection = yield* loadPreinjectedRootContextWithSelection(loader, request).pipe(
+              Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
+              Effect.provide(Logger.layer([captureLogger], { mergeWithExisting: false })),
+            );
+            return { selection, logs };
+          });
+
+        const legacyRun = yield* runWithMode({ [SIM_MEMORY_MODE_ENV]: "legacy" });
+        const shadowRun = yield* runWithMode({});
+        const strictRun = yield* runWithMode({ [SIM_MEMORY_MODE_ENV]: "strict" });
+
+        expect(legacyRun.selection.text).toContain("reviewer-only-solo-text");
+        expect(legacyRun.selection.text).toContain("unrestricted-solo-text");
+        expect(shadowRun.selection.text).toBe(legacyRun.selection.text);
+        expect(shadowRun.selection.selectedSimMemory).toEqual(
+          legacyRun.selection.selectedSimMemory,
+        );
+
+        expect(strictRun.selection.text).not.toContain("reviewer-only-solo-text");
+        expect(strictRun.selection.text).toContain("unrestricted-solo-text");
+        expect(strictRun.selection.selectedSimMemory).toEqual([
+          { recordId: unrestricted.id, revision: unrestricted.revision },
+        ]);
+        expect(strictRun.selection.selectedSimMemory).not.toContainEqual({
+          recordId: reviewerOnly.id,
+          revision: reviewerOnly.revision,
+        });
+
+        expect(shadowRun.logs).toHaveLength(1);
+        const serialized = JSON.stringify(shadowRun.logs[0]);
+        expect(serialized).toContain('"hasRole":false');
+        expect(serialized).toContain('"role_mismatch":1');
+        expect(serialized).not.toContain("reviewer-only-solo-text");
+        expect(serialized).not.toContain(reviewerOnly.id);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+effectIt.live(
+  "keeps malformed Markdown injectionPolicy lessons in legacy and shadow via ledger listing while excluding them as invalid_policy in strict",
+  () =>
+    Effect.gen(function* () {
+      const { fs, path, root, layer } = yield* fixture;
+      yield* fs.writeFileString(
+        path.join(root, ".agents", "lessons.md"),
+        [
+          "## 2026-12-01",
+          "",
+          "- [good1111] websocket valid-policy-lesson",
+          '  <!-- ec_lesson: {"domain":"coding","roles":["coder"],"paths":["apps/server/src/ws.ts"]} -->',
+          "- [bad22222] websocket malformed-policy-lesson",
+          '  <!-- ec_lesson: {"domain":"coding","roles":["coder"],"paths":["apps/server/src/ws.ts"],"injectionPolicy":{"status":"bogus-status-raw","evidence":["secret-bad-policy-evidence"]}} -->',
+          "",
+        ].join("\n"),
+      );
+      yield* Effect.gen(function* () {
+        const loader = createDelegatedRootContextLoader();
+        const request = {
+          root,
+          task: "fix apps/server/src/ws.ts websocket retry",
+          projectId: projectA,
+          role: "coder",
+          domain: "coding",
+        } as const;
+
+        const runWithMode = (env: Readonly<Record<string, string>>) =>
+          Effect.gen(function* () {
+            const logs: Array<unknown> = [];
+            const captureLogger = Logger.make(({ message }) => {
+              logs.push(message);
+            });
+            const selection = yield* loadPreinjectedRootContextWithSelection(loader, request).pipe(
+              Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
+              Effect.provide(Logger.layer([captureLogger], { mergeWithExisting: false })),
+            );
+            return { selection, logs };
+          });
+
+        const legacyRun = yield* runWithMode({ [SIM_MEMORY_MODE_ENV]: "legacy" });
+        const shadowRun = yield* runWithMode({});
+        const strictRun = yield* runWithMode({ [SIM_MEMORY_MODE_ENV]: "strict" });
+
+        expect(legacyRun.selection.text).toContain("valid-policy-lesson");
+        expect(legacyRun.selection.text).toContain("malformed-policy-lesson");
+        expect(legacyRun.selection.text).not.toContain("bogus-status-raw");
+        expect(legacyRun.selection.text).not.toContain("secret-bad-policy-evidence");
+        expect(shadowRun.selection.text).toBe(legacyRun.selection.text);
+        expect(shadowRun.selection.selectedSimMemory).toEqual(
+          legacyRun.selection.selectedSimMemory,
+        );
+        expect(shadowRun.selection.selectedSimMemorySpans).toEqual(
+          legacyRun.selection.selectedSimMemorySpans,
+        );
+        expect(shadowRun.selection.preinjectedLessons).toEqual(
+          legacyRun.selection.preinjectedLessons,
+        );
+
+        expect(strictRun.selection.text).toContain("valid-policy-lesson");
+        expect(strictRun.selection.text).not.toContain("malformed-policy-lesson");
+        expect(strictRun.selection.selectedSimMemory).toEqual([
+          { recordId: simLegacyRecordKey(projectA, "good1111"), revision: 1 },
+        ]);
+
+        expect(shadowRun.logs).toHaveLength(1);
+        const serialized = JSON.stringify(shadowRun.logs[0]);
+        expect(serialized).toContain('"invalid_policy":1');
+        expect(serialized).not.toContain("bogus-status-raw");
+        expect(serialized).not.toContain("secret-bad-policy-evidence");
+        expect(serialized).not.toContain("malformed-policy-lesson");
+        expect(serialized).not.toContain("bad22222");
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);

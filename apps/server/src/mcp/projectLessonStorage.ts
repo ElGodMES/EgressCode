@@ -7,6 +7,7 @@ import {
   type ProviderInstanceId,
   SIM_MEMORY_MAX_PATH_LENGTH,
   SIM_MEMORY_MAX_PATHS,
+  SimInjectionPolicy,
   SimMemoryStatus,
 } from "@egresscode/contracts";
 import {
@@ -50,11 +51,13 @@ export interface LessonSimMetadata {
   readonly supersedesId?: string;
   readonly simId?: string;
   readonly suppressed?: boolean;
+  readonly injectionPolicy?: SimInjectionPolicy;
 }
 
 export const isLessonRole = Schema.is(LessonRole);
 const isLessonSeverity = Schema.is(LessonSeverity);
 const isSimMemoryStatus = Schema.is(SimMemoryStatus);
+const decodeSimInjectionPolicy = Schema.decodeUnknownOption(SimInjectionPolicy);
 
 const CORE_LESSON_METADATA_KEYS = new Set([
   "updatedAt",
@@ -310,6 +313,27 @@ export function parseLessonSimMetadata(
   const supersedesId = optionalNonEmptyString(record.supersedesId);
   const simId = optionalNonEmptyString(record.simId);
   const suppressed = typeof record.suppressed === "boolean" ? record.suppressed : undefined;
+  const decodedPolicy =
+    record.injectionPolicy === undefined
+      ? Option.none()
+      : decodeSimInjectionPolicy(record.injectionPolicy);
+  const injectionPolicy: SimInjectionPolicy | undefined = Option.isSome(decodedPolicy)
+    ? {
+        status: decodedPolicy.value.status,
+        ...(decodedPolicy.value.providers !== undefined
+          ? { providers: decodedPolicy.value.providers }
+          : {}),
+        ...(decodedPolicy.value.evidence !== undefined
+          ? { evidence: decodedPolicy.value.evidence }
+          : {}),
+        ...(decodedPolicy.value.lastVerified !== undefined
+          ? { lastVerified: decodedPolicy.value.lastVerified }
+          : {}),
+        ...(decodedPolicy.value.verifiedRevision !== undefined
+          ? { verifiedRevision: decodedPolicy.value.verifiedRevision }
+          : {}),
+      }
+    : undefined;
   return {
     ...(rootCause !== undefined ? { rootCause } : {}),
     ...(rationale !== undefined ? { rationale } : {}),
@@ -324,6 +348,7 @@ export function parseLessonSimMetadata(
     ...(supersedesId !== undefined ? { supersedesId } : {}),
     ...(simId !== undefined ? { simId } : {}),
     ...(suppressed !== undefined ? { suppressed } : {}),
+    ...(injectionPolicy !== undefined ? { injectionPolicy } : {}),
   };
 }
 

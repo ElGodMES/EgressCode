@@ -22,6 +22,25 @@ export const SIM_TRANSFER_STATUSES = ["untested", "confirmed", "adapted", "regre
 export const SimTransferStatus = Schema.Literals(SIM_TRANSFER_STATUSES);
 export type SimTransferStatus = typeof SimTransferStatus.Type;
 
+const SIM_INJECTION_POLICY_STATUSES = ["active", "graduated", "archived"] as const;
+export const SimInjectionPolicyStatus = Schema.Literals(SIM_INJECTION_POLICY_STATUSES);
+export type SimInjectionPolicyStatus = typeof SimInjectionPolicyStatus.Type;
+
+const SIM_MEMORY_MODES = ["legacy", "shadow", "strict"] as const;
+export const SimMemoryMode = Schema.Literals(SIM_MEMORY_MODES);
+export type SimMemoryMode = typeof SimMemoryMode.Type;
+
+export const SIM_MEMORY_MODE_ENV = "ECCODE_SIM_MEMORY_MODE" as const;
+export const SIM_MEMORY_DEFAULT_MODE: SimMemoryMode = "shadow";
+
+export function parseSimMemoryMode(raw: string | undefined): SimMemoryMode {
+  const normalized = raw?.trim().toLowerCase();
+  if (normalized === "legacy" || normalized === "shadow" || normalized === "strict") {
+    return normalized;
+  }
+  return SIM_MEMORY_DEFAULT_MODE;
+}
+
 export const SIM_DEFAULT_DOMAIN = "general" as const;
 export const SIM_DEFAULT_STATUS = "active" as const;
 export const SIM_MEMORY_DOMAINS = [
@@ -43,6 +62,8 @@ export const SIM_MEMORY_MAX_ID_LENGTH = 1_024;
 export const SIM_MEMORY_MAX_REQUEST_ID_LENGTH = 128;
 export const SIM_MEMORY_MAX_PATHS = 20;
 export const SIM_MEMORY_MAX_PATH_LENGTH = 240;
+const SIM_INJECTION_POLICY_MAX_PROVIDERS = 20;
+const SIM_INJECTION_POLICY_MAX_EVIDENCE = 20;
 
 export const SIM_LESSON_ROLES = [
   "orchestrator",
@@ -61,6 +82,33 @@ export type LessonSeverity = typeof LessonSeverity.Type;
 
 const ABSOLUTE_OR_DRIVE_PREFIX_RE = /^(?:\/|[a-z]:)/i;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f\u2028\u2029]/u;
+const SIM_ISO_DATE_RE =
+  /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|[+-](\d{2}):(\d{2})))?$/;
+const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
+
+function isValidSimIsoDate(value: string): boolean {
+  const match = SIM_ISO_DATE_RE.exec(value);
+  if (match === null) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12) return false;
+  const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const maxDay = month === 2 && isLeap ? 29 : DAYS_IN_MONTH[month - 1]!;
+  if (day < 1 || day > maxDay) return false;
+  if (match[4] !== undefined) {
+    const hour = Number(match[4]);
+    const minute = Number(match[5]);
+    const second = Number(match[6]);
+    if (hour > 23 || minute > 59 || second > 59) return false;
+  }
+  if (match[7] !== undefined) {
+    const offHour = Number(match[7]);
+    const offMinute = Number(match[8]);
+    if (offHour > 23 || offMinute > 59) return false;
+  }
+  return true;
+}
 
 const SHA256_K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -339,6 +387,65 @@ export class SimMemoryError extends Schema.TaggedError<SimMemoryError>()("SimMem
   cause: Schema.optional(Schema.Defect()),
 }) {}
 
+const deduplicateTrimmedStrings = (values: readonly string[]): string[] => [
+  ...new Set(values.map(trimString)),
+];
+
+const trimmedStringArray = (maxItems: number, maxLength: number) => {
+  const RawItem = Schema.String.check(
+    Schema.makeFilter(
+      (value: string) => {
+        const trimmed = value.trim();
+        return trimmed.length >= 1 && trimmed.length <= maxLength;
+      },
+      { expected: `a non-blank string with trimmed length at most ${maxLength}` },
+    ),
+  );
+  const ValidArray = Schema.Array(RawItem).check(Schema.isMaxLength(maxItems));
+  return ValidArray.pipe(
+    Schema.decodeTo(
+      ValidArray,
+      SchemaTransformation.transform<readonly string[], readonly string[]>({
+        decode: deduplicateTrimmedStrings,
+        encode: deduplicateTrimmedStrings,
+      }),
+    ),
+  );
+};
+
+const ValidSimIsoDate = Schema.String.check(
+  Schema.makeFilter(
+    (value: string) => {
+      const trimmed = value.trim();
+      return trimmed.length <= 64 && isValidSimIsoDate(trimmed);
+    },
+    { expected: "an ISO-8601 date (YYYY-MM-DD) or timestamp" },
+  ),
+);
+
+const SimInjectionPolicyLastVerified = ValidSimIsoDate.pipe(
+  Schema.decodeTo(
+    ValidSimIsoDate,
+    SchemaTransformation.transform({
+      decode: trimString,
+      encode: trimString,
+    }),
+  ),
+);
+
+export const SimInjectionPolicy = Schema.Struct({
+  status: SimInjectionPolicyStatus,
+  providers: Schema.optional(
+    trimmedStringArray(SIM_INJECTION_POLICY_MAX_PROVIDERS, SIM_MEMORY_MAX_IDENTIFIER_LENGTH),
+  ),
+  evidence: Schema.optional(
+    trimmedStringArray(SIM_INJECTION_POLICY_MAX_EVIDENCE, SIM_MEMORY_MAX_TEXT_LENGTH),
+  ),
+  lastVerified: Schema.optional(SimInjectionPolicyLastVerified),
+  verifiedRevision: Schema.optional(PositiveInt),
+});
+export type SimInjectionPolicy = typeof SimInjectionPolicy.Type;
+
 export const SimMemoryFields = Schema.Struct({
   text: SimMemoryText,
   rootCause: Schema.optional(SimMemoryDetail),
@@ -352,6 +459,7 @@ export const SimMemoryFields = Schema.Struct({
   roles: Schema.optional(SimMemoryRoles),
   paths: Schema.optional(SimMemoryPaths),
   severity: Schema.optional(LessonSeverity),
+  injectionPolicy: Schema.optional(SimInjectionPolicy),
 });
 export type SimMemoryFields = typeof SimMemoryFields.Type;
 
@@ -377,6 +485,7 @@ const requireProjectIdForProjectScope = Schema.makeFilter(
 
 export const SimMemoryRecord = Schema.Struct({
   ...SimMemoryFields.fields,
+  injectionPolicyInvalid: Schema.optional(Schema.Literal(true)),
   requestedModel: Schema.optional(SimMemoryModel),
   id: SimMemoryId,
   lessonId: SimMemoryLessonId,
