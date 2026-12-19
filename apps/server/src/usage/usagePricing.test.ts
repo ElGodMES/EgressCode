@@ -4,10 +4,13 @@ import { cursorRateModel } from "@egresscode/provider-cursor/server/accountUsage
 import type { UsageSpeed } from "@egresscode/provider-core/server/usage";
 import {
   createOverrideRateTable,
+  getRateResolutionDiagnostics,
   isUnlistedUsageRecord,
   lookupRate,
+  lookupRateResolution,
   parseRateTable,
   priceUsage,
+  RATE_RESOLUTION_CACHE_LIMIT,
   resolveUsageRate,
 } from "./usagePricing.ts";
 
@@ -134,6 +137,7 @@ describe("usage pricing", () => {
           cacheWrite: 24.75,
           output: 24.75,
         },
+        categoryCostSource: "tokenWeighted",
         speedPremiumUsd: 0,
         cacheSavingsUsd: 0,
       });
@@ -180,6 +184,7 @@ describe("usage pricing", () => {
       costUsd: expect.closeTo(58.8),
       costSource: "modelPriced",
       categoryCostUsd: split(8, 0.8, 10, 40),
+      categoryCostSource: "rateWeighted",
       speedPremiumUsd: expect.closeTo(29.4),
       cacheSavingsUsd: expect.closeTo(7.2),
     });
@@ -187,6 +192,7 @@ describe("usage pricing", () => {
       costUsd: 29.4,
       costSource: "providerReported",
       categoryCostUsd: split(4, 0.4, 5, 20),
+      categoryCostSource: "rateWeighted",
       speedPremiumUsd: expect.closeTo(14.7),
       cacheSavingsUsd: expect.closeTo(7.2),
     });
@@ -198,6 +204,7 @@ describe("usage pricing", () => {
         cacheWrite: expect.closeTo(7.35),
         output: expect.closeTo(7.35),
       },
+      categoryCostSource: "tokenWeighted",
       speedPremiumUsd: 0,
       cacheSavingsUsd: 0,
     });
@@ -228,6 +235,7 @@ describe("usage pricing", () => {
         cacheWrite: 0,
         output: 0,
       },
+      categoryCostSource: "tokenWeighted",
       speedPremiumUsd: 0,
       cacheSavingsUsd: 2,
     });
@@ -249,6 +257,7 @@ describe("usage pricing", () => {
       costUsd: 5,
       costSource: "providerReported",
       categoryCostUsd: null,
+      categoryCostSource: "unavailable",
       speedPremiumUsd: 0,
       cacheSavingsUsd: 0,
     });
@@ -903,7 +912,281 @@ describe("usage pricing", () => {
     });
     const overridden = priceUsage(emptyTable, openAiRecord, overrides);
     expect(overridden.costSource).toBe("modelPriced");
+    expect(overridden.categoryCostSource).toBe("rateWeighted");
     // 1000*10e-6 + 4000*1e-6 + 7000*20e-6 + 250*50e-6 = 0.01 + 0.004 + 0.14 + 0.0125 = 0.1665
     expect(overridden.costUsd).toBeCloseTo(0.1665, 6);
+  });
+
+  it("resolves conservative verified provider prefix aliases without guessing tiers or matching resellers", () => {
+    const table = parseRateTable({
+      "gemini/gemini-2.5-pro": rate(1.25e-6, 1.25e-7),
+      "vertex_ai/gemini-2.5-pro": rate(1.5e-6, 1.5e-7),
+      "bedrock/anthropic.claude-sonnet-4-5": rate(3.3e-6, 3.3e-7),
+      "azure/gpt-5": rate(2e-6, 2e-7),
+      "azure_ai/gpt-5": rate(2.2e-6, 2.2e-7),
+      "fireworks_ai/accounts/fireworks/models/deepseek-v3": rate(9e-7, 9e-8),
+      "together_ai/deepseek-ai/deepseek-r1": rate(3e-6, 3e-7),
+    });
+
+    expect(lookupRateResolution(table, "google-gemini/gemini-2.5-pro[1m]")).toMatchObject({
+      match: "prefixAlias",
+      matchedKey: "gemini/gemini-2.5-pro",
+      aliasedPrefix: "gemini",
+      rate: { inputCostPerToken: 1.25e-6 },
+    });
+    expect(lookupRateResolution(table, "google-vertex/gemini-2.5-pro")).toMatchObject({
+      match: "prefixAlias",
+      matchedKey: "vertex_ai/gemini-2.5-pro",
+      aliasedPrefix: "vertex_ai",
+      rate: { inputCostPerToken: 1.5e-6 },
+    });
+    expect(lookupRateResolution(table, "vertex/gemini-2.5-pro")).toMatchObject({
+      match: "prefixAlias",
+      matchedKey: "vertex_ai/gemini-2.5-pro",
+      aliasedPrefix: "vertex_ai",
+      rate: { inputCostPerToken: 1.5e-6 },
+    });
+    expect(lookupRateResolution(table, "amazon-bedrock/anthropic.claude-sonnet-4-5")).toMatchObject(
+      {
+        match: "prefixAlias",
+        matchedKey: "bedrock/anthropic.claude-sonnet-4-5",
+        aliasedPrefix: "bedrock",
+        rate: { inputCostPerToken: 3.3e-6 },
+      },
+    );
+    expect(lookupRateResolution(table, "aws-bedrock/anthropic.claude-sonnet-4-5")).toMatchObject({
+      match: "prefixAlias",
+      matchedKey: "bedrock/anthropic.claude-sonnet-4-5",
+      aliasedPrefix: "bedrock",
+      rate: { inputCostPerToken: 3.3e-6 },
+    });
+    expect(lookupRateResolution(table, "azure-openai/gpt-5")).toMatchObject({
+      match: "prefixAlias",
+      matchedKey: "azure/gpt-5",
+      aliasedPrefix: "azure",
+      rate: { inputCostPerToken: 2e-6 },
+    });
+    expect(lookupRateResolution(table, "azure-ai/gpt-5")).toMatchObject({
+      match: "prefixAlias",
+      matchedKey: "azure_ai/gpt-5",
+      aliasedPrefix: "azure_ai",
+      rate: { inputCostPerToken: 2.2e-6 },
+    });
+    expect(
+      lookupRateResolution(table, "fireworks-ai/accounts/fireworks/models/deepseek-v3"),
+    ).toMatchObject({
+      match: "prefixAlias",
+      matchedKey: "fireworks_ai/accounts/fireworks/models/deepseek-v3",
+      aliasedPrefix: "fireworks_ai",
+      rate: { inputCostPerToken: 9e-7 },
+    });
+    expect(lookupRateResolution(table, "togetherai/deepseek-ai/deepseek-r1")).toMatchObject({
+      match: "prefixAlias",
+      matchedKey: "together_ai/deepseek-ai/deepseek-r1",
+      aliasedPrefix: "together_ai",
+      rate: { inputCostPerToken: 3e-6 },
+    });
+    expect(lookupRateResolution(table, "together-ai/deepseek-ai/deepseek-r1")).toMatchObject({
+      match: "prefixAlias",
+      matchedKey: "together_ai/deepseek-ai/deepseek-r1",
+      aliasedPrefix: "together_ai",
+      rate: { inputCostPerToken: 3e-6 },
+    });
+
+    // Regional Bedrock tiers, mismatched provider families, and arbitrary resellers must not guess.
+    expect(lookupRate(table, "amazon-bedrock/us.anthropic.claude-sonnet-4-5")).toBeNull();
+    expect(lookupRate(table, "google-vertex/claude-sonnet-4-5")).toBeNull();
+    expect(lookupRate(table, "openrouter/gemini/gemini-2.5-pro")).toBeNull();
+    expect(lookupRate(table, "custom-reseller/gpt-5")).toBeNull();
+
+    const geminiOnly = parseRateTable({ "gemini/gemini-2.5-pro": rate(1.25e-6, 1.25e-7) });
+    expect(lookupRate(geminiOnly, "google-vertex/gemini-2.5-pro")).toBeNull();
+    expect(lookupRate(geminiOnly, "vertex/gemini-2.5-pro")).toBeNull();
+  });
+
+  it("tracks bounded clean diagnostics on cached rate resolution without leaking secrets or unbounded state", () => {
+    const table = parseRateTable({
+      "claude-sonnet-4-5": rate(3e-6, 3e-7),
+      "gemini/gemini-2.5-pro": rate(1.25e-6, 1.25e-7),
+    });
+
+    expect(getRateResolutionDiagnostics(table)).toMatchObject({
+      cacheSize: 0,
+      maxCacheSize: RATE_RESOLUTION_CACHE_LIMIT,
+      cacheHits: 0,
+      cacheMisses: 0,
+      cacheEvictions: 0,
+      recentFallbacks: [],
+      recentUnmatched: [],
+    });
+
+    expect(lookupRateResolution(table, "claude-sonnet-4-5").match).toBe("exact");
+    expect(lookupRateResolution(table, "  CLAUDE-SONNET-4-5 ").match).toBe("exact");
+    expect(lookupRateResolution(table, "google/gemini-2.5-pro").match).toBe("prefixAlias");
+    expect(lookupRateResolution(table, "anthropic/claude-sonnet-4-5").match).toBe("firstPartyBare");
+    expect(lookupRateResolution(table, "<synthetic>").match).toBe("unpriceable");
+    expect(
+      lookupRateResolution(table, "dirty\n\tmodel sk-secret1234567890abcdef token=abc123").match,
+    ).toBe("unmatched");
+    expect(lookupRateResolution(table, `oversized-${"x".repeat(300)}`).match).toBe("unmatched");
+
+    const beforeSaturation = getRateResolutionDiagnostics(table);
+    expect(beforeSaturation.cacheHits).toBe(1);
+    expect(beforeSaturation.cacheMisses).toBe(6);
+    expect(beforeSaturation.countsByMatch).toEqual({
+      exact: 1,
+      prefixAlias: 1,
+      firstPartyBare: 1,
+      bedrockBase: 0,
+      firstPartyPrefix: 0,
+      unpriceable: 1,
+      unmatched: 2,
+    });
+    expect(beforeSaturation.recentFallbacks).toEqual([
+      {
+        model: "google/gemini-2.5-pro",
+        match: "prefixAlias",
+        matchedKey: "gemini/gemini-2.5-pro",
+        aliasedPrefix: "gemini",
+      },
+      {
+        model: "anthropic/claude-sonnet-4-5",
+        match: "firstPartyBare",
+        matchedKey: "claude-sonnet-4-5",
+        aliasedPrefix: null,
+      },
+    ]);
+    const sanitizedDirty = beforeSaturation.recentUnmatched[0] ?? "";
+    expect(sanitizedDirty).not.toContain("\n");
+    expect(sanitizedDirty).not.toContain("sk-secret1234567890abcdef");
+    expect(sanitizedDirty).not.toContain("abc123");
+    expect(sanitizedDirty).toContain("[redacted]");
+    const sanitizedOversized = beforeSaturation.recentUnmatched[1] ?? "";
+    expect(sanitizedOversized.length).toBeLessThanOrEqual(120);
+
+    for (let index = 0; index < RATE_RESOLUTION_CACHE_LIMIT + 40; index += 1) {
+      lookupRate(table, `unlisted-model-${index}`);
+    }
+    const afterSaturation = getRateResolutionDiagnostics(table);
+    expect(afterSaturation.cacheSize).toBeLessThanOrEqual(RATE_RESOLUTION_CACHE_LIMIT);
+    expect(afterSaturation.cacheEvictions).toBeGreaterThanOrEqual(40);
+    expect(afterSaturation.recentUnmatched.length).toBeLessThanOrEqual(32);
+  });
+
+  it("sanitizes and caps fallback matchedKey in diagnostics and dedupe keys without altering resolution", () => {
+    const sharedTail = "x".repeat(260);
+    const oversizedKeyA = `gemini/gemini-2.5-${sharedTail}-a`;
+    const oversizedKeyB = `gemini/gemini-2.5-${sharedTail}-b`;
+    const dirtyKey = `gemini/gemini-2.5-\n\tkey sk-secret1234567890abcdef token=abc123 ${"y".repeat(120)}`;
+    const table = parseRateTable({
+      [oversizedKeyA]: rate(1.25e-6, 1.25e-7),
+      [oversizedKeyB]: rate(2.5e-6, 2.5e-7),
+      [dirtyKey]: rate(3.75e-6, 3.75e-7),
+    });
+
+    const resolutionA = lookupRateResolution(table, `google/gemini-2.5-${sharedTail}-a`);
+    const resolutionB = lookupRateResolution(table, `google/gemini-2.5-${sharedTail}-b`);
+    const resolutionDirty = lookupRateResolution(
+      table,
+      `google/gemini-2.5-\n\tkey sk-secret1234567890abcdef token=abc123 ${"y".repeat(120)}`,
+    );
+
+    expect(resolutionA).toMatchObject({
+      match: "prefixAlias",
+      matchedKey: oversizedKeyA,
+      aliasedPrefix: "gemini",
+      rate: { inputCostPerToken: 1.25e-6 },
+    });
+    expect(resolutionB).toMatchObject({
+      match: "prefixAlias",
+      matchedKey: oversizedKeyB,
+      aliasedPrefix: "gemini",
+      rate: { inputCostPerToken: 2.5e-6 },
+    });
+    expect(resolutionDirty).toMatchObject({
+      match: "prefixAlias",
+      matchedKey: dirtyKey,
+      aliasedPrefix: "gemini",
+      rate: { inputCostPerToken: 3.75e-6 },
+    });
+
+    const diagnostics = getRateResolutionDiagnostics(table);
+    expect(diagnostics.countsByMatch.prefixAlias).toBe(3);
+    expect(diagnostics.recentFallbacks).toHaveLength(2);
+
+    const [oversizedSample, dirtySample] = diagnostics.recentFallbacks;
+    expect(oversizedSample).toBeDefined();
+    expect(oversizedSample!.match).toBe("prefixAlias");
+    expect(oversizedSample!.matchedKey.length).toBeLessThanOrEqual(120);
+    expect(oversizedSample!.matchedKey.endsWith("...")).toBe(true);
+    expect(oversizedSample!.model.length).toBeLessThanOrEqual(120);
+
+    expect(dirtySample).toBeDefined();
+    expect(dirtySample!.matchedKey.length).toBeLessThanOrEqual(120);
+    expect(dirtySample!.matchedKey.endsWith("...")).toBe(true);
+    expect(dirtySample!.matchedKey).not.toContain("\n");
+    expect(dirtySample!.matchedKey).not.toContain("\t");
+    expect(dirtySample!.matchedKey).not.toContain("sk-secret1234567890abcdef");
+    expect(dirtySample!.matchedKey).not.toContain("abc123");
+    expect(dirtySample!.matchedKey).toContain("[redacted]");
+  });
+
+  it("reports explicit categoryCostSource across rate-weighted, token-weighted, and unavailable paths while preserving reported zeros and overrides", () => {
+    const table = parseRateTable({ "claude-sonnet-4-5": rate(3e-6, 3e-7) });
+    const overrides = createOverrideRateTable({
+      "claude-sonnet-4-5": {
+        inputCostPerMillionTokens: 2,
+        outputCostPerMillionTokens: 8,
+      },
+    });
+    const zeroTotals = {
+      uncachedInputTokens: 0,
+      cachedInputTokens: 0,
+      cacheCreationTokens: 0,
+      outputTokens: 0,
+      reasoningTokens: 0,
+    };
+
+    const ratePriced = priceUsage(table, record("claude-sonnet-4-5", null));
+    expect(ratePriced.costSource).toBe("modelPriced");
+    expect(ratePriced.categoryCostSource).toBe("rateWeighted");
+
+    const rawZeroWithRate = priceUsage(table, record("claude-sonnet-4-5", 0));
+    expect(rawZeroWithRate.costUsd).toBe(0);
+    expect(rawZeroWithRate.costSource).toBe("providerReported");
+    expect(rawZeroWithRate.categoryCostSource).toBe("rateWeighted");
+
+    const overrideBeatsZero = priceUsage(table, record("claude-sonnet-4-5", 0), overrides);
+    expect(overrideBeatsZero.costUsd).toBe(14);
+    expect(overrideBeatsZero.costSource).toBe("modelPriced");
+    expect(overrideBeatsZero.categoryCostSource).toBe("rateWeighted");
+
+    const rawZeroUnlisted = priceUsage(table, record("unlisted-model", 0));
+    expect(rawZeroUnlisted.costUsd).toBe(0);
+    expect(rawZeroUnlisted.costSource).toBe("providerReported");
+    expect(rawZeroUnlisted.categoryCostSource).toBe("tokenWeighted");
+    expect(rawZeroUnlisted.categoryCostUsd).toEqual({
+      input: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 0,
+    });
+
+    const zeroTokensReported = priceUsage(table, {
+      model: "unlisted-model",
+      totals: zeroTotals,
+      reportedCostUsd: 0,
+      speed: "standard",
+    });
+    expect(zeroTokensReported.costUsd).toBe(0);
+    expect(zeroTokensReported.costSource).toBe("providerReported");
+    expect(zeroTokensReported.categoryCostUsd).toBeNull();
+    expect(zeroTokensReported.categoryCostSource).toBe("unavailable");
+
+    const unpriced = priceUsage(table, record("unlisted-model", null));
+    expect(unpriced.costUsd).toBe(0);
+    expect(unpriced.costSource).toBe("unpriced");
+    expect(unpriced.categoryCostUsd).toBeNull();
+    expect(unpriced.categoryCostSource).toBe("unavailable");
   });
 });

@@ -260,7 +260,36 @@ describe("UsageAggregator", () => {
     expect(result.buckets[0]?.costUsd).toBe(0);
     expect(result.buckets[0]?.costSource).toBe("unpriced");
     expect(result.buckets[0]?.unpricedRecords).toBe(1);
+    expect(result.buckets[0]?.unpricedTokens).toBe(1160);
     expect(result.buckets[0]?.totals.outputTokens).toBe(50);
+    expect(result.buckets[0]).not.toHaveProperty("categoryCostSource");
+  });
+
+  it("preserves raw provider zero and token-weighted fallback without exposing internal provenance on UsageBucket", () => {
+    const zeroResult = aggregate([record({ model: "kimi-k3", reportedCostUsd: 0 })]);
+    expect(zeroResult.buckets[0]).toMatchObject({
+      costUsd: 0,
+      costSource: "providerReported",
+      unpricedRecords: 0,
+      unpricedTokens: 0,
+      categoryCostUsd: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 },
+    });
+    expect(zeroResult.buckets[0]).not.toHaveProperty("categoryCostSource");
+
+    const fallbackResult = aggregate([record({ model: "kimi-k3", reportedCostUsd: 1.16 })]);
+    expect(fallbackResult.buckets[0]).toMatchObject({
+      costUsd: 1.16,
+      costSource: "providerReported",
+      unpricedRecords: 0,
+      unpricedTokens: 0,
+      categoryCostUsd: {
+        input: 0.1,
+        cacheRead: 1,
+        cacheWrite: 0.01,
+        output: 0.05,
+      },
+    });
+    expect(fallbackResult.buckets[0]).not.toHaveProperty("categoryCostSource");
   });
 
   it("prefers a reported cost over the rate table", () => {

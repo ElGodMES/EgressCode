@@ -106,6 +106,46 @@ describe("usageDedupe", () => {
         reasoningTokens: 10,
       },
     });
+
+    const withZeroCost = makeRecord({
+      provider: "grok",
+      model: "grok-4.5",
+      timestampMs: Date.parse("2026-08-07T05:00:00.000Z"),
+      sessionId: "session-later",
+      reportedCostUsd: 0,
+      totals: {
+        uncachedInputTokens: 120,
+        cachedInputTokens: 350,
+        cacheCreationTokens: 0,
+        outputTokens: 25,
+        reasoningTokens: 5,
+      },
+    });
+    const withNullCost = makeRecord({
+      provider: "grok",
+      model: "grok-4.5",
+      reportedCostUsd: null,
+      totals: {
+        uncachedInputTokens: 200,
+        cachedInputTokens: 450,
+        cacheCreationTokens: 10,
+        outputTokens: 40,
+        reasoningTokens: 15,
+      },
+    });
+    expect(smallestGrokCopy(withNullCost, withZeroCost)).toMatchObject({
+      timestampMs: withNullCost.timestampMs,
+      sessionId: withNullCost.sessionId,
+      reportedCostUsd: 0,
+      totals: {
+        uncachedInputTokens: 120,
+        cachedInputTokens: 350,
+        cacheCreationTokens: 0,
+        outputTokens: 25,
+        reasoningTokens: 5,
+      },
+    });
+    expect(smallestGrokCopy(withNullCost, withNullCost).reportedCostUsd).toBeNull();
   });
 
   it("finds cross-file shared sessions and numbers per-file repeated occurrences", () => {

@@ -78,6 +78,17 @@ tokens, `$2.50` per million cache write tokens, and `$10` per million output tok
 500,000 uncached input tokens, 1,000,000 cache read tokens, 200,000 cache write tokens, and 100,000
 output tokens estimates at `$2.70` (`$1.00 + $0.20 + $0.50 + $1.00`).
 
+When looking up automatic LiteLLM catalog rates, Egress Code matches exact model IDs and conservative
+verified provider-prefix aliases (such as `google/` or `google-gemini/` to `gemini/`, `google-vertex/`
+or `vertex-ai/` to `vertex_ai/`, `amazon-bedrock/` or `aws-bedrock/` to `bedrock/`, `azure-openai/`
+to `azure/`, `azure-ai/` to `azure_ai/`, `x-ai/` to `xai/`, and `opencode-go/` to `opencode_go/`).
+It does not guess regional pricing tiers or match arbitrary resellers when a catalog entry is absent.
+
+When splitting a provider-reported USD total across token categories, Egress Code weights the split
+using the model's rates when a rate applies and falls back to token-count weighting when no catalog
+rate applies (or when the list-rate total is zero). Reported USD amounts on zero-token records remain
+unsplit and contribute to **Other** once unsplit cost reaches `$0.005`.
+
 Estimated costs depend on the details each provider records. When history omits cache-write duration
 or service tier, estimates can differ from actual charges, and Devin history uses standard model
 rates when estimating costs. Execution budgets in

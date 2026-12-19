@@ -326,26 +326,210 @@ const UNPRICEABLE_MODELS = new Set([
   "fable",
 ]);
 
-// Immutable tables permit caching resolved rate lookups for reuse across records.
-const resolvedRates = new WeakMap<RateTable, Map<string, ModelRate | null>>();
+export const RATE_RESOLUTION_CACHE_LIMIT = 2_048;
+const MAX_RATE_DIAGNOSTIC_SAMPLES = 32;
+const MAX_DIAGNOSTIC_MODEL_LENGTH = 120;
+const MAX_CACHED_MODEL_KEY_LENGTH = 256;
+const DIAGNOSTIC_SECRET_PATTERN =
+  /(?:bearer\s+\S+|(?:api[_-]?key|token|secret)\s*[:=]\s*\S+|\bsk-[a-z0-9_-]{16,})/gi;
 
-export function lookupRate(table: RateTable, model: string): ModelRate | null {
-  let resolved = resolvedRates.get(table);
-  if (resolved === undefined) {
-    resolved = new Map();
-    resolvedRates.set(table, resolved);
-  }
-  let rate = resolved.get(model);
-  if (rate === undefined) {
-    rate = resolveRate(table, model);
-    resolved.set(model, rate);
-  }
-  return rate;
+export type RateResolutionMatch =
+  | "exact"
+  | "prefixAlias"
+  | "firstPartyBare"
+  | "bedrockBase"
+  | "firstPartyPrefix"
+  | "unpriceable"
+  | "unmatched";
+
+export interface RateResolution {
+  readonly rate: ModelRate | null;
+  readonly match: RateResolutionMatch;
+  readonly matchedKey: string | null;
+  readonly aliasedPrefix: string | null;
 }
 
+export interface RateResolutionFallbackDiagnostic {
+  readonly model: string;
+  readonly match: Exclude<RateResolutionMatch, "exact" | "unpriceable" | "unmatched">;
+  readonly matchedKey: string;
+  readonly aliasedPrefix: string | null;
+}
+
+export interface RateResolutionDiagnostics {
+  readonly cacheSize: number;
+  readonly maxCacheSize: number;
+  readonly cacheHits: number;
+  readonly cacheMisses: number;
+  readonly cacheEvictions: number;
+  readonly countsByMatch: Readonly<Record<RateResolutionMatch, number>>;
+  readonly recentFallbacks: readonly RateResolutionFallbackDiagnostic[];
+  readonly recentUnmatched: readonly string[];
+}
+
+interface RateResolutionCache {
+  readonly entries: Map<string, RateResolution>;
+  cacheHits: number;
+  cacheMisses: number;
+  cacheEvictions: number;
+  readonly countsByMatch: Record<RateResolutionMatch, number>;
+  readonly recentFallbacks: Map<string, RateResolutionFallbackDiagnostic>;
+  readonly recentUnmatched: Map<string, string>;
+}
+
+function emptyMatchCounts(): Record<RateResolutionMatch, number> {
+  return {
+    exact: 0,
+    prefixAlias: 0,
+    firstPartyBare: 0,
+    bedrockBase: 0,
+    firstPartyPrefix: 0,
+    unpriceable: 0,
+    unmatched: 0,
+  };
+}
+
+function stripControlChars(raw: string): string {
+  let result = "";
+  for (let index = 0; index < raw.length; index += 1) {
+    const code = raw.charCodeAt(index);
+    result += code <= 0x1f || code === 0x7f ? " " : raw[index]!;
+  }
+  return result;
+}
+
+function sanitizeDiagnosticModel(raw: string): string {
+  const cleaned = stripControlChars(raw)
+    .replace(DIAGNOSTIC_SECRET_PATTERN, "[redacted]")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length <= MAX_DIAGNOSTIC_MODEL_LENGTH) return cleaned;
+  return `${cleaned.slice(0, MAX_DIAGNOSTIC_MODEL_LENGTH - 3)}...`;
+}
+
+function recordBoundedMap<V>(map: Map<string, V>, key: string, value: V, limit: number): void {
+  if (map.has(key)) return;
+  if (map.size >= limit) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+// Immutable tables permit bounded caching of resolved rate lookups and clean diagnostics.
+const resolvedRates = new WeakMap<RateTable, RateResolutionCache>();
+
+function getOrCreateResolutionCache(table: RateTable): RateResolutionCache {
+  let cache = resolvedRates.get(table);
+  if (cache === undefined) {
+    cache = {
+      entries: new Map(),
+      cacheHits: 0,
+      cacheMisses: 0,
+      cacheEvictions: 0,
+      countsByMatch: emptyMatchCounts(),
+      recentFallbacks: new Map(),
+      recentUnmatched: new Map(),
+    };
+    resolvedRates.set(table, cache);
+  }
+  return cache;
+}
+
+export function lookupRateResolution(table: RateTable, model: string): RateResolution {
+  const cache = getOrCreateResolutionCache(table);
+  const cacheKey = normalizeRateKey(model);
+  if (cacheKey.length <= MAX_CACHED_MODEL_KEY_LENGTH) {
+    const cached = cache.entries.get(cacheKey);
+    if (cached !== undefined) {
+      cache.cacheHits += 1;
+      return cached;
+    }
+  }
+  cache.cacheMisses += 1;
+  const resolution = resolveRate(table, model);
+  cache.countsByMatch[resolution.match] += 1;
+  if (resolution.match === "unmatched") {
+    const sanitized = sanitizeDiagnosticModel(model);
+    if (sanitized.length > 0) {
+      recordBoundedMap(cache.recentUnmatched, sanitized, sanitized, MAX_RATE_DIAGNOSTIC_SAMPLES);
+    }
+  } else if (
+    resolution.match !== "exact" &&
+    resolution.match !== "unpriceable" &&
+    resolution.matchedKey !== null
+  ) {
+    const sanitized = sanitizeDiagnosticModel(model);
+    const sanitizedMatchedKey = sanitizeDiagnosticModel(resolution.matchedKey);
+    recordBoundedMap(
+      cache.recentFallbacks,
+      `${sanitized}\u0000${resolution.match}\u0000${sanitizedMatchedKey}`,
+      {
+        model: sanitized,
+        match: resolution.match,
+        matchedKey: sanitizedMatchedKey,
+        aliasedPrefix: resolution.aliasedPrefix,
+      },
+      MAX_RATE_DIAGNOSTIC_SAMPLES,
+    );
+  }
+  if (cacheKey.length <= MAX_CACHED_MODEL_KEY_LENGTH) {
+    if (cache.entries.size >= RATE_RESOLUTION_CACHE_LIMIT) {
+      const oldest = cache.entries.keys().next().value;
+      if (oldest !== undefined) {
+        cache.entries.delete(oldest);
+        cache.cacheEvictions += 1;
+      }
+    }
+    cache.entries.set(cacheKey, resolution);
+  }
+  return resolution;
+}
+
+export function lookupRate(table: RateTable, model: string): ModelRate | null {
+  return lookupRateResolution(table, model).rate;
+}
+
+export function getRateResolutionDiagnostics(table: RateTable): RateResolutionDiagnostics {
+  const cache = resolvedRates.get(table);
+  if (cache === undefined) {
+    return {
+      cacheSize: 0,
+      maxCacheSize: RATE_RESOLUTION_CACHE_LIMIT,
+      cacheHits: 0,
+      cacheMisses: 0,
+      cacheEvictions: 0,
+      countsByMatch: emptyMatchCounts(),
+      recentFallbacks: [],
+      recentUnmatched: [],
+    };
+  }
+  return {
+    cacheSize: cache.entries.size,
+    maxCacheSize: RATE_RESOLUTION_CACHE_LIMIT,
+    cacheHits: cache.cacheHits,
+    cacheMisses: cache.cacheMisses,
+    cacheEvictions: cache.cacheEvictions,
+    countsByMatch: { ...cache.countsByMatch },
+    recentFallbacks: [...cache.recentFallbacks.values()].map((entry) => ({ ...entry })),
+    recentUnmatched: [...cache.recentUnmatched.values()],
+  };
+}
+
+// Conservative 1-to-1 spellings for canonical LiteLLM provider prefixes; never alias arbitrary resellers.
 const PROVIDER_PREFIX_ALIASES = new Map<string, string>([
+  ["amazon-bedrock", "bedrock"],
+  ["aws-bedrock", "bedrock"],
+  ["azure-ai", "azure_ai"],
+  ["azure-openai", "azure"],
+  ["fireworks-ai", "fireworks_ai"],
   ["google", "gemini"],
+  ["google-gemini", "gemini"],
+  ["google-vertex", "vertex_ai"],
   ["opencode-go", "opencode_go"],
+  ["together-ai", "together_ai"],
+  ["togetherai", "together_ai"],
+  ["vertex", "vertex_ai"],
   ["vertex-ai", "vertex_ai"],
   ["x-ai", "xai"],
 ]);
@@ -379,11 +563,11 @@ function isPriceableModel(model: string): boolean {
   return bareName.length > 0 && !UNPRICEABLE_MODELS.has(bareName);
 }
 
-function bareFallbackRate(
+function bareFallbackRateWithKey(
   table: RateTable,
   bareName: string,
   allowedFirstParty: string | null,
-): ModelRate | null {
+): { readonly rate: ModelRate; readonly matchedKey: string } | null {
   const rate = table.get(bareName);
   if (rate !== undefined) {
     const synthesizedFrom = synthesizedBareSources.get(table)?.get(bareName);
@@ -391,30 +575,48 @@ function bareFallbackRate(
       synthesizedFrom === undefined ||
       (allowedFirstParty !== null && synthesizedFrom.has(allowedFirstParty))
     ) {
-      return rate;
+      return { rate, matchedKey: bareName };
     }
     return null;
   }
-  return allowedFirstParty !== null
-    ? (table.get(`${allowedFirstParty}/${bareName}`) ?? null)
-    : null;
+  if (allowedFirstParty !== null) {
+    const prefixedKey = `${allowedFirstParty}/${bareName}`;
+    const prefixed = table.get(prefixedKey);
+    if (prefixed !== undefined) return { rate: prefixed, matchedKey: prefixedKey };
+  }
+  return null;
 }
 
-function resolveRate(table: RateTable, model: string): ModelRate | null {
+function bareFallbackRate(
+  table: RateTable,
+  bareName: string,
+  allowedFirstParty: string | null,
+): ModelRate | null {
+  return bareFallbackRateWithKey(table, bareName, allowedFirstParty)?.rate ?? null;
+}
+
+function resolveRate(table: RateTable, model: string): RateResolution {
   const key = stripVariantSuffix(normalizeRateKey(model));
   const bareName = bareModelName(key);
-  if (bareName.length === 0 || UNPRICEABLE_MODELS.has(bareName)) return null;
+  if (bareName.length === 0 || UNPRICEABLE_MODELS.has(bareName)) {
+    return { rate: null, match: "unpriceable", matchedKey: null, aliasedPrefix: null };
+  }
   const exact = table.get(key);
-  if (exact !== undefined) return exact;
+  if (exact !== undefined) {
+    return { rate: exact, match: "exact", matchedKey: key, aliasedPrefix: null };
+  }
 
   const slash = key.indexOf("/");
   if (slash !== -1) {
     const prefix = key.slice(0, slash);
     const rest = key.slice(slash + 1);
-    const aliasedPrefix = PROVIDER_PREFIX_ALIASES.get(prefix);
-    if (aliasedPrefix !== undefined) {
-      const aliased = table.get(`${aliasedPrefix}/${rest}`);
-      if (aliased !== undefined) return aliased;
+    const aliasedPrefix = PROVIDER_PREFIX_ALIASES.get(prefix) ?? null;
+    if (aliasedPrefix !== null) {
+      const aliasedKey = `${aliasedPrefix}/${rest}`;
+      const aliased = table.get(aliasedKey);
+      if (aliased !== undefined) {
+        return { rate: aliased, match: "prefixAlias", matchedKey: aliasedKey, aliasedPrefix };
+      }
     }
     // Only strip a single-segment first-party prefix when it owns the model family
     // and the bare entry is explicit or synthesized from that same first party.
@@ -424,21 +626,50 @@ function resolveRate(table: RateTable, model: string): ModelRate | null {
         FIRST_PARTY_PROVIDERS.has(canonicalPrefix) &&
         firstPartyProviderForModel(bareName) === canonicalPrefix
       ) {
-        return bareFallbackRate(table, bareName, canonicalPrefix);
+        const bare = bareFallbackRateWithKey(table, bareName, canonicalPrefix);
+        if (bare !== null) {
+          return {
+            rate: bare.rate,
+            match: "firstPartyBare",
+            matchedKey: bare.matchedKey,
+            aliasedPrefix,
+          };
+        }
       }
     }
-    return null;
+    return { rate: null, match: "unmatched", matchedKey: null, aliasedPrefix };
   }
 
   const bedrockBase = bedrockBaseModelName(key);
   if (bedrockBase !== key) {
-    return bareFallbackRate(table, bedrockBase, firstPartyProviderForModel(bedrockBase));
+    const resolved = bareFallbackRateWithKey(
+      table,
+      bedrockBase,
+      firstPartyProviderForModel(bedrockBase),
+    );
+    return resolved !== null
+      ? {
+          rate: resolved.rate,
+          match: "bedrockBase",
+          matchedKey: resolved.matchedKey,
+          aliasedPrefix: null,
+        }
+      : { rate: null, match: "unmatched", matchedKey: null, aliasedPrefix: null };
   }
   const maker = firstPartyProviderForModel(key);
   if (maker !== null) {
-    return table.get(`${maker}/${key}`) ?? null;
+    const makerKey = `${maker}/${key}`;
+    const makerRate = table.get(makerKey);
+    if (makerRate !== undefined) {
+      return {
+        rate: makerRate,
+        match: "firstPartyPrefix",
+        matchedKey: makerKey,
+        aliasedPrefix: null,
+      };
+    }
   }
-  return null;
+  return { rate: null, match: "unmatched", matchedKey: null, aliasedPrefix: null };
 }
 
 export type PricedRecord = Pick<
@@ -504,10 +735,13 @@ export function isUnlistedUsageRecord(
   return priceable && resolveUsageRate(table, record) === null;
 }
 
+export type UsageCategoryCostSource = "rateWeighted" | "tokenWeighted" | "unavailable";
+
 export interface PricedUsage {
   readonly costUsd: number;
   readonly costSource: UsageCostSource;
   readonly categoryCostUsd: UsageCategoryCost | null;
+  readonly categoryCostSource: UsageCategoryCostSource;
   readonly speedPremiumUsd: number;
   readonly cacheSavingsUsd: number;
 }
@@ -521,6 +755,7 @@ function unsplitUsage(
     costUsd,
     costSource,
     categoryCostUsd: null,
+    categoryCostSource: "unavailable",
     speedPremiumUsd: 0,
     cacheSavingsUsd,
   };
@@ -585,6 +820,7 @@ export function priceUsage(
         costUsd,
         costSource: "modelPriced",
         categoryCostUsd: category,
+        categoryCostSource: "rateWeighted",
         speedPremiumUsd: 0,
         cacheSavingsUsd:
           record.estimatedCacheSavingsUsd !== undefined &&
@@ -597,10 +833,12 @@ export function priceUsage(
   const rate = override ?? resolveUsageRate(table, record);
   if (rate === null) {
     if (reported === null) return unsplitUsage(0, "unpriced");
+    const categoryCostUsd = tokenWeightedCategoryCost(totals, reported);
     return {
       costUsd: reported,
       costSource: "providerReported",
-      categoryCostUsd: tokenWeightedCategoryCost(totals, reported),
+      categoryCostUsd,
+      categoryCostSource: categoryCostUsd === null ? "unavailable" : "tokenWeighted",
       speedPremiumUsd: 0,
       cacheSavingsUsd: 0,
     };
@@ -612,10 +850,12 @@ export function priceUsage(
   const listCost = costByCategory(record, rates);
   const listCostUsd = sumCategories(listCost);
   if (reported !== null && listCostUsd <= 0) {
+    const categoryCostUsd = tokenWeightedCategoryCost(totals, reported);
     return {
       costUsd: reported,
       costSource: "providerReported",
-      categoryCostUsd: tokenWeightedCategoryCost(totals, reported),
+      categoryCostUsd,
+      categoryCostSource: categoryCostUsd === null ? "unavailable" : "tokenWeighted",
       speedPremiumUsd: 0,
       cacheSavingsUsd,
     };
@@ -634,6 +874,7 @@ export function priceUsage(
       cacheWrite: listCost.cacheWrite * scale,
       output: listCost.output * scale,
     },
+    categoryCostSource: "rateWeighted",
     speedPremiumUsd: premiumUsd * scale,
     cacheSavingsUsd,
   };
