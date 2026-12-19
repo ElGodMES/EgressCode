@@ -103,7 +103,7 @@ export const WorkspaceToolkit = Toolkit.make(
   }),
   workspaceTool("ec_ws_search", {
     title: "Search workspace",
-    description: "Text regex/literal; files_only: count.",
+    description: "Regex/literal;files_only:count",
     parameters: {
       files_only: Schema.optional(Schema.Boolean),
       query: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500))),
@@ -130,7 +130,7 @@ export const WorkspaceToolkit = Toolkit.make(
   }).annotate(UnadvertisedAliases, new Set(["pattern", "caseSensitive", "contextLines"])),
   workspaceTool("ec_ws_symbols", {
     title: "Workspace symbols",
-    description: "TS/Rust defs/refs. exact: name + aliases.",
+    description: "TS/Rust defs/refs;exact:name+aliases",
     parameters: {
       name: Schema.optional(Schema.String.check(Schema.isMaxLength(256))),
       root: WorkspaceRoot,
@@ -145,7 +145,7 @@ export const WorkspaceToolkit = Toolkit.make(
   }).annotate(UnadvertisedAliases, new Set(["include_diagnostics", "includeDiagnostics"])),
   workspaceTool("ec_ws_read", {
     title: "Read slices",
-    description: "Text 1-based(<=12 reads,<=1500/slice,200 def,<=4500 batch);no img/bin,fail fast",
+    description: "1-based,def200;no img/bin;omit `<line>| ` in ec_ws_replace",
     parameters: {
       root: WorkspaceRoot,
       path: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000))),
@@ -183,7 +183,7 @@ export const WorkspaceToolkit = Toolkit.make(
     title: "Replace text",
     mutation: true,
     description:
-      "Text(no bin); empty old: create-only,existing parent. Echoes exact hunk(<=60,+/-3); do not call ec_ws_read/ec_diff to re-verify echoed lines; use ec_diff(statOnly:true) for final scope.",
+      "No bin;empty old:create(parent);echo exact<=60,+/-3;no reread/diff;final:ec_diff(statOnly:true)",
     parameters: {
       root: WorkspaceRoot,
       path: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000)),
@@ -214,7 +214,7 @@ export const WorkspaceToolkit = Toolkit.make(
   }),
   workspaceTool("ec_diff", {
     title: "Git diff",
-    description: "Git required; diff/receiptId(non-git: auth native)",
+    description: "Git;diff/receiptId(non-git:auth native)",
     parameters: {
       root: WorkspaceRoot,
       paths: Schema.optional(
