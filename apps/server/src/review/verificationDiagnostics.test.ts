@@ -9,6 +9,7 @@ import { describe, expect, it } from "@effect/vitest";
 
 import {
   MAX_VERIFY_DIAGNOSTICS,
+  isDocsOrTestOnlyFile,
   normalizeDiagnosticFilePath,
   parseCargoVerifyDiagnostics,
   parseOxlintVerifyDiagnostics,
@@ -667,5 +668,25 @@ describe("stripTypeScriptSuggestionLines", () => {
 
     const clean = "src/ok.ts(1,1): error TS2322: keep\r\nline 2";
     expect(stripTypeScriptSuggestionLines(clean)).toBe(clean);
+  });
+});
+
+describe("isDocsOrTestOnlyFile", () => {
+  it("matches only markdown docs and test/spec files", () => {
+    expect(isDocsOrTestOnlyFile("docs/guide.md")).toBe(true);
+    expect(isDocsOrTestOnlyFile("apps/server/README.mdx")).toBe(true);
+    expect(isDocsOrTestOnlyFile("apps/server/src/foo.test.ts")).toBe(true);
+    expect(isDocsOrTestOnlyFile("apps/web/src/foo.browser.test.tsx")).toBe(true);
+    expect(isDocsOrTestOnlyFile("apps/server/src/foo.logic.test.ts")).toBe(true);
+    expect(isDocsOrTestOnlyFile("apps/server/src/foo.spec.ts")).toBe(true);
+    expect(isDocsOrTestOnlyFile(".github/scripts/util.test.cjs")).toBe(true);
+
+    expect(isDocsOrTestOnlyFile("apps/server/src/foo.ts")).toBe(false);
+    expect(isDocsOrTestOnlyFile("apps/server/src/foo.testkit.ts")).toBe(false);
+    expect(isDocsOrTestOnlyFile("apps/server/package.json")).toBe(false);
+    expect(isDocsOrTestOnlyFile("apps/server/tsconfig.json")).toBe(false);
+    expect(isDocsOrTestOnlyFile("apps/server/src/review/")).toBe(false);
+    expect(isDocsOrTestOnlyFile("native/crate/src/lib.rs")).toBe(false);
+    expect(isDocsOrTestOnlyFile("mystery.bin")).toBe(false);
   });
 });

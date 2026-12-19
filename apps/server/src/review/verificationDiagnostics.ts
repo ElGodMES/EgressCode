@@ -839,6 +839,20 @@ const readWorkspacePackages = (workspaceRoot: string): ReadonlyArray<WorkspacePa
   return readWorkspaceFallback(workspaceRoot);
 };
 
+const SAFELY_SCOPED_DOCS_FILE = /\.mdx?$/i;
+const SAFELY_SCOPED_TEST_FILE =
+  /(?:^|\/)[^/]+\.(?:(?:browser|logic)\.)?(?:test|spec)\.[cm]?[jt]sx?$/;
+
+/**
+ * Matches markdown docs and unit/spec test files whose typecheck impact stays
+ * inside their direct owning package (or none for docs).
+ */
+export const isDocsOrTestOnlyFile = (file: string): boolean => {
+  const normalized = toPosix(file.trim());
+  if (normalized === "" || normalized.endsWith("/")) return false;
+  return SAFELY_SCOPED_DOCS_FILE.test(normalized) || SAFELY_SCOPED_TEST_FILE.test(normalized);
+};
+
 /**
  * Resolves only the direct owning workspace package directories for scoped
  * typecheck (no reverse-dependent fan-out); returns `[]` for inert files.

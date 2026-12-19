@@ -1401,7 +1401,11 @@ it.effect("routing verifies the current account on the requested host without ca
       providers: [
         fakePullRequestProvider(SourceControlProviderKind.make("github"), {
           getRoutingIdentity: (input) => {
-            assert.deepStrictEqual(input, { cwd: "/a", host: "github.example.test" });
+            assert.deepStrictEqual(input, {
+              cwd: "/a",
+              host: "github.example.test",
+              repository: "acme/web",
+            });
             return Effect.succeed({
               viewer,
               accountId: viewer === "first-account" ? "123" : "456",
@@ -3376,6 +3380,339 @@ it.effect("asks on its own for a repository a search could not vouch for", () =>
     );
   }),
 );
+it.effect("carries a viewer per row through list, filters, pagination, and fallback", () =>
+  Effect.gen(function* () {
+    const aliceAuthor = { login: "alice", name: null, avatarUrl: null };
+    const bobAuthor = { login: "bob", name: null, avatarUrl: null };
+    const row = (overrides: {
+      number: number;
+      repository: string;
+      updatedAt: string;
+      author: { login: string; name: null; avatarUrl: null };
+      reviewRequestLogins?: ReadonlyArray<string>;
+      viewer?: string;
+    }) => ({
+      ...batchedChangeRequest(overrides.number, overrides.repository, overrides.updatedAt),
+      author: overrides.author,
+      reviewRequestLogins: [...(overrides.reviewRequestLogins ?? [])],
+      ...(overrides.viewer === undefined ? {} : { viewer: overrides.viewer }),
+    });
+    const service = yield* makeService({
+      projects: [
+        project({ id: "p1", title: "repo-a", workspaceRoot: "/a", repository: "org-a/repo-a" }),
+        project({ id: "p2", title: "repo-b", workspaceRoot: "/b", repository: "org-b/repo-b" }),
+      ],
+      providers: [
+        fakePullRequestProvider(SourceControlProviderKind.make("github"), {
+          getViewer: () => Effect.succeed("alice"),
+          listChangeRequestsAcross: (input) =>
+            Effect.succeed({
+              items:
+                input.cursor === undefined
+                  ? [
+                      row({
+                        number: 1,
+                        repository: "org-a/repo-a",
+                        updatedAt: "2026-07-04T00:00:00Z",
+                        author: aliceAuthor,
+                        viewer: "alice",
+                      }),
+                      row({
+                        number: 2,
+                        repository: "org-b/repo-b",
+                        updatedAt: "2026-07-03T00:00:00Z",
+                        author: aliceAuthor,
+                        reviewRequestLogins: ["bob"],
+                        viewer: "bob",
+                      }),
+                      row({
+                        number: 3,
+                        repository: "org-b/repo-b",
+                        updatedAt: "2026-07-02T00:00:00Z",
+                        author: bobAuthor,
+                        viewer: "bob",
+                      }),
+                    ]
+                  : [
+                      row({
+                        number: 4,
+                        repository: "org-b/repo-b",
+                        updatedAt: "2026-07-01T00:00:00Z",
+                        author: bobAuthor,
+                        viewer: "bob",
+                      }),
+                    ],
+              truncated: input.cursor === undefined,
+            }),
+        }),
+      ],
+    });
+
+    const page1 = yield* service.list({ state: "open" });
+    assert.deepStrictEqual(
+      page1.entries.map((entry) => [entry.number, entry.viewer, entry.viewerReviewRequested]),
+      [
+        [1, "alice", false],
+        [2, "bob", true],
+        [3, "bob", false],
+      ],
+    );
+
+    const authored = yield* service.list({ state: "open", filters: { author: "@me" } });
+    assert.deepStrictEqual(
+      authored.entries.map((entry) => [entry.number, entry.viewer]),
+      [
+        [1, "alice"],
+        [3, "bob"],
+      ],
+    );
+
+    const page2 = yield* service.list({
+      state: "open",
+      cursors: page1.nextCursors,
+    });
+    assert.deepStrictEqual(
+      page2.entries.map((entry) => [entry.number, entry.viewer]),
+      [[4, "bob"]],
+    );
+
+    // Fallback single-repo read preserves page.viewer and defaults to host viewer when omitted.
+    const fallback = yield* makeService({
+      projects: [
+        project({ id: "p1", title: "repo-a", workspaceRoot: "/a", repository: "org-a/repo-a" }),
+        project({ id: "p2", title: "repo-b", workspaceRoot: "/b", repository: "org-b/repo-b" }),
+      ],
+      providers: [
+        fakePullRequestProvider(SourceControlProviderKind.make("github"), {
+          getViewer: () => Effect.succeed("alice"),
+          listChangeRequests: ({ repository }) =>
+            repository === "org-b/repo-b"
+              ? Effect.succeed({
+                  viewer: "bob",
+                  items: [
+                    {
+                      ...changeRequest(10, "2026-07-03T00:00:00Z"),
+                      author: aliceAuthor,
+                      reviewRequestLogins: ["bob"],
+                    },
+                  ],
+                  truncated: false,
+                  continues: true,
+                })
+              : Effect.succeed({
+                  items: [
+                    {
+                      ...changeRequest(11, "2026-07-04T00:00:00Z"),
+                      author: bobAuthor,
+                      reviewRequestLogins: ["alice"],
+                    },
+                  ],
+                  truncated: false,
+                  continues: true,
+                }),
+        }),
+      ],
+    });
+    const separate = yield* fallback.list({ state: "open" });
+    assert.deepStrictEqual(
+      separate.entries.map((entry) => [entry.number, entry.viewer, entry.viewerReviewRequested]),
+      [
+        [11, "alice", true],
+        [10, "bob", true],
+      ],
+    );
+  }),
+);
+it.effect(
+  "recovers per-repository overrides when a multi-repo host viewer lookup fails without bleeding host viewer",
+  () =>
+    Effect.gen(function* () {
+      const viewerCalls: Array<string | null> = [];
+      const acrossCalls: Array<{ repos: ReadonlyArray<string>; viewer: string }> = [];
+      const notSignedIn = new PullRequestProviderError({
+        provider: SourceControlProviderKind.make("github"),
+        operation: "getViewer",
+        reason: "unauthenticated",
+        detail: "Host default login is signed out.",
+      });
+      const rateLimited = new PullRequestProviderError({
+        provider: SourceControlProviderKind.make("github"),
+        operation: "getViewer",
+        reason: "rate-limited",
+        detail: "Paused.",
+      });
+      let hostError = notSignedIn;
+      const service = yield* makeService({
+        projects: [
+          project({ id: "p1", title: "broken", workspaceRoot: "/a", repository: "org-a/broken" }),
+          project({ id: "p2", title: "one", workspaceRoot: "/b1", repository: "org-b/one" }),
+          project({ id: "p3", title: "two", workspaceRoot: "/b2", repository: "org-b/two" }),
+          project({ id: "p4", title: "carol", workspaceRoot: "/c", repository: "org-c/valid" }),
+        ],
+        providers: [
+          fakePullRequestProvider(SourceControlProviderKind.make("github"), {
+            getViewer: (input) => {
+              viewerCalls.push(input.repository ?? null);
+              if (input.repository === "org-b/one" || input.repository === "org-b/two") {
+                return Effect.succeed("bob");
+              }
+              if (input.repository === "org-c/valid") return Effect.succeed("carol");
+              return Effect.fail(hostError);
+            },
+            listChangeRequestsAcross: (input) => {
+              acrossCalls.push({ repos: input.repositories, viewer: input.viewer });
+              return Effect.succeed({
+                items: input.repositories.flatMap((repository, index) =>
+                  repository === "org-b/one"
+                    ? [
+                        {
+                          ...batchedChangeRequest(1, repository, "2026-07-05T00:00:00Z"),
+                          author: { login: "alice", name: null, avatarUrl: null },
+                          reviewRequestLogins: ["bob"],
+                        },
+                        {
+                          ...batchedChangeRequest(2, repository, "2026-07-04T00:00:00Z"),
+                          author: { login: "bob", name: null, avatarUrl: null },
+                        },
+                      ]
+                    : [
+                        {
+                          ...batchedChangeRequest(
+                            10 + index,
+                            repository,
+                            repository === "org-b/two"
+                              ? "2026-07-03T00:00:00Z"
+                              : "2026-07-02T00:00:00Z",
+                          ),
+                          author: {
+                            login: repository === "org-c/valid" ? "carol" : "alice",
+                            name: null,
+                            avatarUrl: null,
+                          },
+                          reviewRequestLogins: repository === "org-c/valid" ? [] : ["bob"],
+                        },
+                      ],
+                ),
+                truncated: false,
+              });
+            },
+          }),
+        ],
+      });
+
+      const result = yield* service.list({ state: "open" });
+
+      assert.deepStrictEqual(viewerCalls.slice(0, 4), [null, null, null, null]);
+      assert.deepStrictEqual(viewerCalls.slice(4).toSorted(), [
+        "org-a/broken",
+        "org-b/one",
+        "org-b/two",
+        "org-c/valid",
+      ]);
+      assert.deepStrictEqual(result.viewers, {});
+      assert.deepStrictEqual(
+        result.providers.map(({ host, configured }) => ({ host, configured })),
+        [{ host: "github.com", configured: true }],
+      );
+      assert.deepStrictEqual(
+        acrossCalls.toSorted((left, right) => left.viewer.localeCompare(right.viewer)),
+        [
+          { repos: ["org-b/one", "org-b/two"], viewer: "bob" },
+          { repos: ["org-c/valid"], viewer: "carol" },
+        ],
+      );
+      assert.deepStrictEqual(
+        result.entries.map((entry) => [
+          entry.repository,
+          entry.number,
+          entry.viewer,
+          entry.viewerReviewRequested,
+        ]),
+        [
+          ["org-b/one", 1, "bob", true],
+          ["org-b/one", 2, "bob", false],
+          ["org-b/two", 11, "bob", true],
+          ["org-c/valid", 10, "carol", false],
+        ],
+      );
+      assert.deepStrictEqual(result.errors, [
+        {
+          projectId: "p1" as ProjectId,
+          projectTitle: "broken",
+          message: "org-a/broken could not be read.",
+        },
+      ]);
+
+      hostError = rateLimited;
+      viewerCalls.length = 0;
+      const pausedService = yield* makeService({
+        projects: [
+          project({ id: "p1", title: "broken", workspaceRoot: "/a", repository: "org-a/broken" }),
+          project({ id: "p2", title: "one", workspaceRoot: "/b1", repository: "org-b/one" }),
+        ],
+        providers: [
+          fakePullRequestProvider(SourceControlProviderKind.make("github"), {
+            getViewer: (input) => {
+              viewerCalls.push(input.repository ?? null);
+              return Effect.fail(hostError);
+            },
+          }),
+        ],
+      });
+      const pausedExit = yield* pausedService.list({ state: "open" }).pipe(Effect.exit);
+      assert.strictEqual(Exit.isFailure(pausedExit), true);
+      assert.deepStrictEqual(viewerCalls, [null, null]);
+    }),
+);
+
+it.effect("carries a viewer when unresolved fallback uses listChangeRequests", () =>
+  Effect.gen(function* () {
+    const service = yield* makeService({
+      projects: [
+        project({ id: "p1", title: "repo-a", workspaceRoot: "/a", repository: "org-a/repo-a" }),
+        project({ id: "p2", title: "repo-b", workspaceRoot: "/b", repository: "org-b/repo-b" }),
+      ],
+      providers: [
+        fakePullRequestProvider(SourceControlProviderKind.make("github"), {
+          getViewer: () => Effect.succeed("alice"),
+          listChangeRequestsAcross: () =>
+            Effect.succeed({
+              items: [
+                {
+                  ...batchedChangeRequest(1, "org-a/repo-a", "2026-07-03T00:00:00Z"),
+                  viewer: "alice",
+                },
+              ],
+              truncated: false,
+              unresolved: ["org-b/repo-b"],
+            }),
+          listChangeRequests: () =>
+            Effect.succeed({
+              viewer: "bob",
+              items: [
+                {
+                  ...changeRequest(2, "2026-07-02T00:00:00Z"),
+                  author: { login: "alice", name: null, avatarUrl: null },
+                  reviewRequestLogins: ["bob"],
+                },
+              ],
+              truncated: false,
+              continues: true,
+            }),
+        }),
+      ],
+    });
+    const result = yield* service.list({ state: "open" });
+    assert.deepStrictEqual(
+      result.entries.map((entry) => [entry.number, entry.viewer, entry.viewerReviewRequested]),
+      [
+        [1, "alice", false],
+        [2, "bob", true],
+      ],
+    );
+  }),
+);
+
 it.effect("believes a search's silence about a repository it vouches for", () =>
   Effect.gen(function* () {
     const separately: string[] = [];
@@ -5496,4 +5833,169 @@ it.effect.each(["expiry", "commit expiry", "cache hit", "commit cache hit", "ref
       assert.strictEqual(error.reason, "not-found");
       assert.strictEqual(diffReads, 2);
     }),
+);
+
+it.effect("isolates repository viewers across detail, viewed files, and routing on one host", () =>
+  Effect.gen(function* () {
+    const viewerCalls: Array<{ cwd: string; host?: string; repository?: string }> = [];
+    const routingCalls: Array<{ cwd: string; host: string; repository?: string }> = [];
+    const service = yield* makeService({
+      projects: [
+        project({
+          id: "p1",
+          title: "alpha",
+          workspaceRoot: "/a",
+          repository: "org-a/repo-a",
+          host: "github.example.test",
+        }),
+        project({
+          id: "p2",
+          title: "beta",
+          workspaceRoot: "/b",
+          repository: "org-b/repo-b",
+          host: "github.example.test",
+        }),
+      ],
+      providers: [
+        fakePullRequestProvider(SourceControlProviderKind.make("github"), {
+          getViewer: (input) => {
+            viewerCalls.push(input);
+            return Effect.succeed(input.repository === "org-b/repo-b" ? "bob" : "alice");
+          },
+          getRoutingIdentity: (input) => {
+            routingCalls.push(input);
+            return Effect.succeed(
+              input.repository === "org-b/repo-b"
+                ? { accountId: "202", viewer: "bob" }
+                : { accountId: "101", viewer: "alice" },
+            );
+          },
+          withVerifiedCredential: (input, use) =>
+            use(
+              input.repository === "org-b/repo-b"
+                ? { accountId: "202", viewer: "bob-verified", credentialFingerprint: "fp:bob" }
+                : { accountId: "101", viewer: "alice-verified", credentialFingerprint: "fp:alice" },
+            ),
+          getChangeRequest: () => Effect.succeed(hostedChangeRequest("Body")),
+        }),
+      ],
+    });
+    const refA = {
+      projectId: "p1" as ProjectId,
+      host: "github.example.test",
+      repository: "org-a/repo-a",
+      number: 1,
+    };
+    const refB = {
+      projectId: "p2" as ProjectId,
+      host: "github.example.test",
+      repository: "org-b/repo-b",
+      number: 1,
+    };
+
+    yield* service.list({ state: "open" });
+    const detailB = yield* service.detail(refB);
+    const detailA = yield* service.detail(refA);
+    assert.strictEqual(detailB.viewer, "bob");
+    assert.strictEqual(detailA.viewer, "alice");
+
+    const routingB = yield* service.routing(refB);
+    const routingA = yield* service.routing(refA);
+    assert.strictEqual(routingB.viewer, "bob");
+    assert.strictEqual(routingB.accountId, "202");
+    assert.strictEqual(routingA.viewer, "alice");
+    assert.strictEqual(routingA.accountId, "101");
+    assert.deepStrictEqual(routingCalls, [
+      { cwd: "/b", host: "github.example.test", repository: "org-b/repo-b" },
+      { cwd: "/a", host: "github.example.test", repository: "org-a/repo-a" },
+    ]);
+
+    const verifiedCallsBefore = viewerCalls.length;
+    const verifiedDetailB = yield* service.withRoutingCredential(
+      { ...refB, expectedAccountId: "202" },
+      service.detail({ ...refB, expectedAccountId: "202" }),
+    );
+    assert.strictEqual(verifiedDetailB.viewer, "bob-verified");
+    assert.strictEqual(viewerCalls.length, verifiedCallsBefore);
+    assert.isTrue(
+      viewerCalls.some((call) => call.repository === "org-b/repo-b"),
+      "detail must pass repository to getViewer",
+    );
+    assert.isTrue(
+      viewerCalls.some((call) => call.repository === undefined),
+      "host-level list must remain compatible with providers expecting no repository",
+    );
+  }),
+);
+
+it.effect("isolates repository viewers for environment-backed viewed files on one host", () =>
+  Effect.gen(function* () {
+    const revisions = new Map([["src/a.ts", "blob-a"]]);
+    const viewerCalls: Array<string | undefined> = [];
+    const base = environmentViewedProvider(revisions, []);
+    const service = yield* makeService({
+      projects: [
+        project({
+          id: "p1",
+          title: "alpha",
+          workspaceRoot: "/a",
+          repository: "org-a/repo-a",
+          provider: SourceControlProviderKind.make("gitlab"),
+          host: "gitlab.example.test",
+        }),
+        project({
+          id: "p2",
+          title: "beta",
+          workspaceRoot: "/b",
+          repository: "org-b/repo-b",
+          provider: SourceControlProviderKind.make("gitlab"),
+          host: "gitlab.example.test",
+        }),
+      ],
+      providers: [
+        {
+          ...base,
+          getViewer: (input) => {
+            viewerCalls.push(input.repository);
+            return Effect.succeed(input.repository === "org-b/repo-b" ? "bob" : "alice");
+          },
+          withVerifiedCredential: (input, use) =>
+            use(
+              input.repository === "org-b/repo-b"
+                ? { accountId: "202", viewer: "bob", credentialFingerprint: "fp:bob" }
+                : { accountId: "101", viewer: "alice", credentialFingerprint: "fp:alice" },
+            ),
+        },
+      ],
+    });
+    const refA = {
+      projectId: "p1" as ProjectId,
+      host: "gitlab.example.test",
+      repository: "org-a/repo-a",
+      number: 1,
+    };
+    const refB = {
+      projectId: "p2" as ProjectId,
+      host: "gitlab.example.test",
+      repository: "org-b/repo-b",
+      number: 1,
+    };
+
+    // Seed host-level viewer cache as alice before touching repo B.
+    yield* service.list({ state: "open" });
+    yield* service.setFilesViewed({
+      ...refB,
+      files: [{ path: "src/a.ts", viewed: true }],
+    });
+    // Reading repo B under its verified credential must match the mark saved under bob.
+    const verifiedMarks = yield* service.withRoutingCredential(
+      { ...refB, expectedAccountId: "202" },
+      service.filesViewed({ ...refB, expectedAccountId: "202" }),
+    );
+    assert.deepStrictEqual(verifiedMarks.files, [{ path: "src/a.ts", state: "viewed" }]);
+    const marksA = yield* service.filesViewed(refA);
+    assert.deepStrictEqual(marksA.files, []);
+    assert.include(viewerCalls, "org-b/repo-b");
+    assert.include(viewerCalls, "org-a/repo-a");
+  }),
 );

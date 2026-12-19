@@ -119,6 +119,7 @@ import {
   validateScopedVerifyFiles,
 } from "./scopedVerify.ts";
 import {
+  isDocsOrTestOnlyFile,
   MAX_VERIFY_DIAGNOSTICS,
   normalizeDiagnosticFilePath,
   parseCargoVerifyDiagnostics,
@@ -1567,7 +1568,11 @@ function planCandidateStages(
   ];
 }
 
-function parseCandidateStageDiagnostics(stageId: string, output: Uint8Array, guestRoot: string) {
+function parseCandidateStageDiagnostics(
+  stageId: string,
+  output: Uint8Array | string,
+  guestRoot: string,
+) {
   const input = { output, workspaceRoot: guestRoot };
   switch (stageId) {
     case "typecheck":
@@ -1581,6 +1586,40 @@ function parseCandidateStageDiagnostics(stageId: string, output: Uint8Array, gue
     default:
       return undefined;
   }
+}
+
+function combineCandidateStreamText(stdout: Uint8Array, stderr: Uint8Array): string {
+  const stdoutText = stdout.byteLength > 0 ? normalizeUtf8ProcessOutput(stdout) : "";
+  const stderrText = stderr.byteLength > 0 ? normalizeUtf8ProcessOutput(stderr) : "";
+  if (stdoutText.length === 0) return stderrText;
+  if (stderrText.length === 0) return stdoutText;
+  return stdoutText.endsWith("\n") ? stdoutText + stderrText : `${stdoutText}\n${stderrText}`;
+}
+
+export function parseAndPreviewCandidateStageOutput(params: {
+  readonly stageId: string;
+  readonly stdout: Uint8Array;
+  readonly stderr: Uint8Array;
+  readonly guestRoot: string;
+}) {
+  const isLineOriented = params.stageId === "typecheck" || params.stageId === "verify_cmd";
+  const lineOutput = isLineOriented
+    ? combineCandidateStreamText(params.stdout, params.stderr)
+    : undefined;
+  const rawOutput =
+    lineOutput === undefined ? Buffer.concat([params.stdout, params.stderr]) : undefined;
+  const parsed = parseCandidateStageDiagnostics(
+    params.stageId,
+    lineOutput ?? rawOutput!,
+    params.guestRoot,
+  );
+  const logTail = suffixByCodeUnits(
+    lineOutput !== undefined
+      ? stripTypeScriptSuggestionLines(stripAnsi(lineOutput))
+      : stripAnsi(normalizeUtf8ProcessOutput(rawOutput!)),
+    MAX_LOG_TAIL_CHARS,
+  );
+  return { parsed, logTail };
 }
 
 function candidateStageSource(stageId: string): ReviewDiagnosticSource {
@@ -1749,8 +1788,12 @@ const runCandidateGate = Effect.fn("CandidateVerification.runGate")(function* (p
         continue;
       }
       const report = outcome.success;
-      const output = Buffer.concat([report.stdout.bytes, report.stderr.bytes]);
-      const parsed = parseCandidateStageDiagnostics(stage.id, output, snapshot.guestRoot);
+      const { logTail, parsed } = parseAndPreviewCandidateStageOutput({
+        stageId: stage.id,
+        stdout: report.stdout.bytes,
+        stderr: report.stderr.bytes,
+        guestRoot: snapshot.guestRoot,
+      });
       const errorCount = parsed?.errorCount ?? (report.exitCode === 0 ? 0 : 1);
       const status: CandidateCheckStatus =
         report.exitCode === 0 && (parsed?.errorCount ?? 0) === 0 ? "passed" : "failed";
@@ -1807,12 +1850,7 @@ const runCandidateGate = Effect.fn("CandidateVerification.runGate")(function* (p
           durationMs,
           errorCount: stored ? errorCount : errorCount + 1,
           warningCount: parsed?.warningCount ?? 0,
-          logTail: suffixByCodeUnits(
-            stage.id === "typecheck" || stage.id === "verify_cmd"
-              ? stripTypeScriptSuggestionLines(stripAnsi(normalizeUtf8ProcessOutput(output)))
-              : stripAnsi(normalizeUtf8ProcessOutput(output)),
-            MAX_LOG_TAIL_CHARS,
-          ),
+          logTail,
         });
       }
     }
@@ -3415,13 +3453,11 @@ export const make = Effect.gen(function* () {
     let diagnosticsTruncated = false;
     // The display cap must not hide the non-typecheck error that keys a strike signature.
     let firstNonTypecheckError: ReviewDiagnosticItem | undefined;
-    let currentSource: ReviewDiagnosticSource | null = null;
     let cancelAttempt: Effect.Effect<void, ReviewVerificationError> = Effect.void;
     let mergeParallelStageResults: (cancelledNowMs?: number) => void = () => {};
     const cancelledRef = yield* Ref.make(false);
     const publishGate = yield* Semaphore.make(1);
     const runStateRef = yield* Ref.make<VerificationRunState>("running");
-    let currentStepStartMs = 0;
 
     const appendDiagnostics = (
       items: ReadonlyArray<ReviewDiagnosticItem>,
@@ -3515,14 +3551,6 @@ export const make = Effect.gen(function* () {
       };
     };
 
-    const finalizeParsedGate = (
-      params: Parameters<typeof buildParsedGate>[0],
-    ): ReviewVerifyCheckResult => {
-      const built = buildParsedGate(params);
-      appendDiagnostics(built.diagnostics, built.stepTruncated);
-      return built.check;
-    };
-
     const runWorkflow = Effect.gen(function* () {
       const protocolContext = yield* resolveChecklistProtocolContext(
         options,
@@ -3530,8 +3558,17 @@ export const make = Effect.gen(function* () {
         input.checklistItemId,
       );
       const linkedItem = protocolContext.linkedItem;
+      // Typecheck errors outside the item's files are baseline noise: they never key the strike
+      // signature, and a run whose only failure is such noise or unparsed output is no strike.
+      const checklistScope =
+        linkedItem?.files !== undefined && linkedItem.files.length > 0
+          ? linkedItem.files
+          : undefined;
       const explicitPaths = normalizedPaths;
       const hasExplicitPaths = normalizedPaths !== undefined;
+      const optOutFullDirtyDiff = !hasExplicitPaths && input.scopedOnly === false;
+      const usesLinkedScope =
+        checklistScope !== undefined && !hasExplicitPaths && !optOutFullDirtyDiff;
       // Only a full diff run can record a checklist attempt or SIM outcome.
       const isPartialRun = hasExplicitPaths || input.scopedOnly === true;
       const { storedItem, teamScope, callerThreadId } = protocolContext;
@@ -3670,31 +3707,38 @@ export const make = Effect.gen(function* () {
               const rel = toWorkspaceRelativePosixPath(effectiveRoot, entry);
               return rel === undefined || rel === "" ? [] : [rel];
             })
-          : diffWorkspace.planningFiles.filter(
-              (file) =>
-                !unchanged?.has(file) ||
-                isChangedFileInChecklistScope(
-                  file,
-                  linkedItem?.files ?? [],
-                  effectiveRoot,
-                  platform,
-                ),
-            );
+          : usesLinkedScope
+            ? diffWorkspace.planningFiles.filter((file) =>
+                isChangedFileInChecklistScope(file, checklistScope, effectiveRoot, platform),
+              )
+            : optOutFullDirtyDiff
+              ? diffWorkspace.planningFiles
+              : diffWorkspace.planningFiles.filter(
+                  (file) =>
+                    !unchanged?.has(file) ||
+                    isChangedFileInChecklistScope(
+                      file,
+                      linkedItem?.files ?? [],
+                      effectiveRoot,
+                      platform,
+                    ),
+                );
       const useScopedDiagnostics = input.scopedOnly ?? hasExplicitPaths;
       const scopedFiles = useScopedDiagnostics ? targetFiles : undefined;
       const fallbackFile = targetFiles[0] ?? "";
 
       const plan = resolveAffectedVerificationPlan(effectiveRoot, targetFiles);
+      const effectiveTypecheckDirs =
+        input.scopedOnly !== false &&
+        (hasExplicitPaths || input.scopedOnly === true || usesLinkedScope) &&
+        targetFiles.length > 0 &&
+        targetFiles.every(isDocsOrTestOnlyFile)
+          ? resolveDirectTypecheckDirs(effectiveRoot, targetFiles)
+          : plan.typecheckDirs;
       const hostEnv = yield* HostProcess.Environment;
       const sanitizedEnv = buildSanitizedVerificationEnv(hostEnv);
-      // Typecheck errors outside the item's files are baseline noise: they never key the strike
-      // signature, and a run whose only failure is such noise or unparsed output is no strike.
-      const checklistScope =
-        linkedItem?.files !== undefined && linkedItem.files.length > 0
-          ? linkedItem.files
-          : undefined;
 
-      type ParallelVerifySource = "typecheck" | "lint" | "test";
+      type ParallelVerifySource = "typecheck" | "lint" | "test" | "cargo" | "verify_cmd";
       interface ParallelStageOutcome {
         readonly check: ReviewVerifyCheckResult;
         readonly diagnostics: ReadonlyArray<ReviewDiagnosticItem>;
@@ -3706,6 +3750,8 @@ export const make = Effect.gen(function* () {
         "typecheck",
         "lint",
         "test",
+        "cargo",
+        "verify_cmd",
       ];
       const parallelStageStarts = new Map<ParallelVerifySource, number>();
       const parallelStageResults = new Map<ParallelVerifySource, ParallelStageOutcome>();
@@ -3789,7 +3835,11 @@ export const make = Effect.gen(function* () {
         const typecheckCommands =
           targetFiles.length === 0
             ? []
-            : yield* resolveTypecheckCommands(effectiveRoot, plan.typecheckDirs, plan.lintFiles);
+            : yield* resolveTypecheckCommands(
+                effectiveRoot,
+                effectiveTypecheckDirs,
+                plan.lintFiles,
+              );
         if (typecheckCommands.length === 0) {
           return skippedStageOutcome("typecheck");
         }
@@ -4047,21 +4097,10 @@ export const make = Effect.gen(function* () {
         );
       });
 
-      // Nonzero exits are check results. Execution errors must interrupt stuck siblings.
-      yield* Effect.all(
-        [
-          runParallelStage("typecheck", runTypecheckStage),
-          runParallelStage("lint", runLintStage),
-          runParallelStage("test", runTestStage),
-        ],
-        { concurrency: 3, discard: true },
-      );
-      mergeParallelStageResults();
-
       const cargoDirs = yield* resolveCargoDirectories(effectiveRoot, targetFiles);
-      if (cargoDirs.length > 0) {
-        currentSource = "cargo";
-        currentStepStartMs = yield* Clock.currentTimeMillis;
+      const runCargoStage = Effect.fn("runCargoStage")(function* (
+        stageStartMs: number,
+      ): Effect.fn.Return<ParallelStageOutcome, ReviewVerificationError> {
         const cargoOutputs: Array<string> = [];
         const stdoutLogs: Array<string> = [];
         const stderrLogs: Array<string> = [];
@@ -4086,25 +4125,22 @@ export const make = Effect.gen(function* () {
           cargoOutputs.push(rewriteCargoSubdirPaths(path, effectiveRoot, cargoDir, combined));
         }
 
-        const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - currentStepStartMs);
+        const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - stageStartMs);
         const parsed = parseCargoVerifyDiagnostics({
           output: cargoOutputs.join("\n"),
           workspaceRoot: effectiveRoot,
           ...(scopedFiles !== undefined ? { scopedFiles } : {}),
         });
-        completedChecks.push(
-          finalizeParsedGate({
-            source: "cargo",
-            exitCode: worstExitCode,
-            durationMs,
-            parsed,
-            useScopedDiagnostics,
-            logTail: extractLogTail(stdoutLogs.join("\n"), stderrLogs.join("\n")),
-            fallbackFile,
-          }),
-        );
-        currentSource = null;
-      }
+        return buildParsedGate({
+          source: "cargo",
+          exitCode: worstExitCode,
+          durationMs,
+          parsed,
+          useScopedDiagnostics,
+          logTail: extractLogTail(stdoutLogs.join("\n"), stderrLogs.join("\n")),
+          fallbackFile,
+        });
+      });
 
       const checklistCommand = storedItem?.verifyCmd ?? options?.checklistVerifyCmd;
       const verifyCmd = input.verifyCmd ?? checklistCommand;
@@ -4119,100 +4155,129 @@ export const make = Effect.gen(function* () {
         : verifyCmd !== undefined
           ? normalizeVerifyCmdForShell(verifyCmd)
           : undefined;
-      if (normalizedVerifyCmd?.kind === "skip") {
-        completedChecks.push({
-          source: "verify_cmd",
-          status: "skipped",
-          exitCode: null,
-          durationMs: 0,
-          errorCount: 0,
-          warningCount: 0,
-          logTail: normalizedVerifyCmd.reason,
-        });
-      } else if (normalizedVerifyCmd?.kind === "run") {
-        const command = normalizedVerifyCmd.command;
-        currentSource = "verify_cmd";
-        currentStepStartMs = yield* Clock.currentTimeMillis;
-        const isWin32 = (yield* HostProcess.Platform) === "win32";
-        let verifyCmdEnv = sanitizedEnv;
-        if (isWin32) {
-          let current = effectiveRoot;
-          while (current.length > 0) {
-            const binDir = path.join(current, "node_modules", ".bin");
-            if (
-              !binDir.includes(";") &&
-              (yield* fileSystem
-                .exists(path.join(binDir, "vp.cmd"))
-                .pipe(Effect.orElseSucceed(() => false)))
-            ) {
-              verifyCmdEnv = prependWindowsPathEntry(sanitizedEnv, binDir);
-              break;
+
+      const runVerifyCmdStage = (command: string) =>
+        Effect.fn("runVerifyCmdStage")(function* (
+          stageStartMs: number,
+        ): Effect.fn.Return<ParallelStageOutcome, ReviewVerificationError> {
+          const isWin32 = platform === "win32";
+          let verifyCmdEnv = sanitizedEnv;
+          if (isWin32) {
+            let current = effectiveRoot;
+            while (current.length > 0) {
+              const binDir = path.join(current, "node_modules", ".bin");
+              if (
+                !binDir.includes(";") &&
+                (yield* fileSystem
+                  .exists(path.join(binDir, "vp.cmd"))
+                  .pipe(Effect.orElseSucceed(() => false)))
+              ) {
+                verifyCmdEnv = prependWindowsPathEntry(sanitizedEnv, binDir);
+                break;
+              }
+              const parent = path.dirname(current);
+              if (parent === current || !(yield* isAllowedWorkspacePath(parent))) break;
+              current = parent;
             }
-            const parent = path.dirname(current);
-            if (parent === current || !(yield* isAllowedWorkspacePath(parent))) break;
-            current = parent;
           }
-        }
-        const shellStep = isWin32
-          ? usesWindowsCmdChainShell(command)
-            ? yield* runSpawnedStep({
-                source: "verify_cmd",
-                command: `chcp 65001 >nul 2>nul & ${command}`,
-                args: [],
-                cwd: effectiveRoot,
-                env: verifyCmdEnv,
-                verbatimWindowsShell: true,
-              })
+          const shellStep = isWin32
+            ? usesWindowsCmdChainShell(command)
+              ? yield* runSpawnedStep({
+                  source: "verify_cmd",
+                  command: `chcp 65001 >nul 2>nul & ${command}`,
+                  args: [],
+                  cwd: effectiveRoot,
+                  env: verifyCmdEnv,
+                  verbatimWindowsShell: true,
+                })
+              : yield* runSpawnedStep({
+                  source: "verify_cmd",
+                  command: "powershell.exe",
+                  args: [
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    `${WINDOWS_POWERSHELL_UTF8_PREFIX}${command}`,
+                  ],
+                  cwd: effectiveRoot,
+                  env: verifyCmdEnv,
+                })
             : yield* runSpawnedStep({
                 source: "verify_cmd",
-                command: "powershell.exe",
-                args: [
-                  "-NoLogo",
-                  "-NoProfile",
-                  "-NonInteractive",
-                  "-Command",
-                  `${WINDOWS_POWERSHELL_UTF8_PREFIX}${command}`,
-                ],
+                command: "/bin/sh",
+                args: ["-c", command],
                 cwd: effectiveRoot,
-                env: verifyCmdEnv,
-              })
-          : yield* runSpawnedStep({
+                env: sanitizedEnv,
+              });
+          const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - stageStartMs);
+          const logTail = extractLogTail(shellStep.stdoutText, shellStep.stderrText);
+          if (shellStep.exitCode === 0) {
+            return {
+              check: {
+                source: "verify_cmd",
+                status: "passed",
+                exitCode: 0,
+                durationMs,
+                errorCount: 0,
+                warningCount: 0,
+                ...(logTail !== undefined ? { logTail } : {}),
+              },
+              diagnostics: [],
+              stepTruncated: false,
+            };
+          }
+          const message = summarizeCommandFailure("verify_cmd", shellStep.exitCode, logTail);
+          return {
+            check: {
               source: "verify_cmd",
-              command: "/bin/sh",
-              args: ["-c", command],
-              cwd: effectiveRoot,
-              env: sanitizedEnv,
-            });
-        const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - currentStepStartMs);
-        const logTail = extractLogTail(shellStep.stdoutText, shellStep.stderrText);
-        if (shellStep.exitCode === 0) {
-          completedChecks.push({
+              status: "failed",
+              exitCode: shellStep.exitCode,
+              durationMs,
+              errorCount: 1,
+              warningCount: 0,
+              ...(logTail !== undefined ? { logTail } : {}),
+            },
+            diagnostics: [syntheticFailureDiagnostic("verify_cmd", fallbackFile, message)],
+            stepTruncated: false,
+          };
+        });
+
+      const parallelStages: Array<Effect.Effect<ParallelStageOutcome, ReviewVerificationError>> = [
+        runParallelStage("typecheck", runTypecheckStage),
+        runParallelStage("lint", runLintStage),
+        runParallelStage("test", runTestStage),
+      ];
+      if (cargoDirs.length > 0) {
+        parallelStages.push(runParallelStage("cargo", runCargoStage));
+      }
+      if (normalizedVerifyCmd?.kind === "skip") {
+        parallelStageResults.set("verify_cmd", {
+          check: {
             source: "verify_cmd",
-            status: "passed",
-            exitCode: 0,
-            durationMs,
+            status: "skipped",
+            exitCode: null,
+            durationMs: 0,
             errorCount: 0,
             warningCount: 0,
-            ...(logTail !== undefined ? { logTail } : {}),
-          });
-        } else {
-          const message = summarizeCommandFailure("verify_cmd", shellStep.exitCode, logTail);
-          appendDiagnostics(
-            [syntheticFailureDiagnostic("verify_cmd", fallbackFile, message)],
-            false,
-          );
-          completedChecks.push({
-            source: "verify_cmd",
-            status: "failed",
-            exitCode: shellStep.exitCode,
-            durationMs,
-            errorCount: 1,
-            warningCount: 0,
-            ...(logTail !== undefined ? { logTail } : {}),
-          });
-        }
-        currentSource = null;
+            logTail: normalizedVerifyCmd.reason,
+          },
+          diagnostics: [],
+          stepTruncated: false,
+        });
+      } else if (normalizedVerifyCmd?.kind === "run") {
+        parallelStages.push(
+          runParallelStage("verify_cmd", runVerifyCmdStage(normalizedVerifyCmd.command)),
+        );
       }
+
+      // Nonzero exits are check results. Execution errors must interrupt stuck siblings.
+      // cargo and verify_cmd run outside verifyConcurrencyGate so they do not wait on host lanes.
+      yield* Effect.all(parallelStages, {
+        concurrency: parallelStages.length,
+        discard: true,
+      });
+      mergeParallelStageResults();
 
       const forbiddenViolations = yield* scanDiffEvidence({
         ...diffWorkspace,
@@ -4289,7 +4354,6 @@ export const make = Effect.gen(function* () {
               : completedChecks,
           )
         : "";
-      currentSource = null;
       const activeBeforeSim = checkoutAttempt === undefined || (yield* checkoutAttempt.isActive);
       if (
         activeBeforeSim &&
@@ -4517,16 +4581,6 @@ export const make = Effect.gen(function* () {
       yield* cancelAttempt;
       const nowMs = yield* Clock.currentTimeMillis;
       mergeParallelStageResults(nowMs);
-      if (currentSource !== null) {
-        completedChecks.push({
-          source: currentSource,
-          status: "cancelled",
-          exitCode: null,
-          durationMs: Math.max(0, nowMs - currentStepStartMs),
-          errorCount: 0,
-          warningCount: 0,
-        });
-      }
       const completedAt = DateTime.formatIso(yield* DateTime.now);
       return {
         runId: input.runId,
@@ -5127,8 +5181,8 @@ export const make = Effect.gen(function* () {
       const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - startMs);
       const parsed = parseScopedTypecheckOutput({
         output: rewrittenChunks.join("\n"),
-        stdout: stdoutLogs.join("\n"),
-        stderr: stderrLogs.join("\n"),
+        stdout: stripTypeScriptSuggestionLines(stdoutLogs.join("\n")),
+        stderr: stripTypeScriptSuggestionLines(stderrLogs.join("\n")),
         exitCode: worstExitCode,
         workspaceRoot: candidateCwd,
         fallbackFile,

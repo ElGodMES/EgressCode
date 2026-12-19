@@ -8444,4 +8444,958 @@ describe("ReviewVerificationService checklist strike attribution", () => {
         assert.deepStrictEqual(outcome.simResults, []);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "verifyDiff scopes linked checklist plans to matching globs and deletions while keeping full policy scan, pinned verifyCmd, explicit paths priority, and scopedOnly:false opt-out",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-linked-scope-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-linked-scope-base-" });
+        const appSrc = path.join(workspaceRoot, "apps", "app", "src");
+        const otherSrc = path.join(workspaceRoot, "apps", "other", "src");
+        yield* fs.makeDirectory(appSrc, { recursive: true });
+        yield* fs.makeDirectory(otherSrc, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "pnpm-workspace.yaml"),
+          "packages:\n  - apps/*\n",
+        );
+        const manifest = (name: string) =>
+          encodeJson({ name, scripts: { typecheck: "tsc --noEmit", test: "vitest run" } });
+        yield* fs.writeFileString(path.join(appSrc, "..", "package.json"), manifest("@acme/app"));
+        yield* fs.writeFileString(
+          path.join(otherSrc, "..", "package.json"),
+          manifest("@acme/other"),
+        );
+        yield* fs.writeFileString(path.join(appSrc, "keep.ts"), "export const keep = 1;\n");
+        yield* fs.writeFileString(path.join(otherSrc, "unrelated.ts"), "export const bad = 1;\n");
+
+        const baseSha = "b1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+        const changed = [
+          "apps/app/src/keep.ts",
+          "apps/app/src/deleted.ts",
+          "apps/other/src/unrelated.ts",
+        ];
+        const diffText = [
+          "diff --git a/apps/app/src/keep.ts b/apps/app/src/keep.ts",
+          "--- a/apps/app/src/keep.ts",
+          "+++ b/apps/app/src/keep.ts",
+          "@@ -1,1 +1,2 @@",
+          " export const keep = 1;",
+          "+export const kept = 2;",
+          "diff --git a/apps/other/src/unrelated.ts b/apps/other/src/unrelated.ts",
+          "--- a/apps/other/src/unrelated.ts",
+          "+++ b/apps/other/src/unrelated.ts",
+          "@@ -1,1 +1,2 @@",
+          " export const bad = 1;",
+          "+export const alsoBad = 2;",
+        ].join("\n");
+
+        const configLayer = ServerConfig.layerTest(workspaceRoot, baseDir).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        );
+        const teamScope = yield* Effect.gen(function* () {
+          const scope = yield* teamScratchpadScope(ThreadId.make("thread:linked-scope"));
+          yield* mutateTeamChecklist(scope, {
+            action: "set",
+            items: [
+              {
+                id: "item-linked-scope",
+                text: "Edit app globs",
+                status: "in_progress",
+                owner: "Coder",
+                files: ["apps/app/src/*.ts"],
+                baseSha,
+                verifyCmd: "echo pinned-scope-cmd",
+              },
+            ],
+          });
+          return scope;
+        }).pipe(Effect.provide(configLayer));
+
+        const spawns: Array<RecordedSpawn> = [];
+        const spawner = ChildProcessSpawner.make((command) => {
+          if (ChildProcess.isStandardCommand(command)) {
+            const inspected = inspectChildCommand(command);
+            spawns.push(inspected);
+            const joined = [inspected.command, ...inspected.args].join(" ");
+            if (joined.includes("lint --format json")) {
+              return Effect.succeed(
+                makeStaticHandle({ exitCode: 0, stdout: encodeJson({ diagnostics: [] }) }),
+              );
+            }
+            if (joined.includes("pinned-scope-cmd")) {
+              return Effect.succeed(makeStaticHandle({ exitCode: 0, stdout: "pinned ok\n" }));
+            }
+          }
+          return Effect.succeed(makeStaticHandle({ exitCode: 0, stdout: "" }));
+        });
+
+        const layer = makeTestLayer({
+          workspaceRoot,
+          baseDir,
+          spawner,
+          changedFiles: changed,
+          gitExecute: (gitInput) =>
+            Effect.succeed({
+              exitCode: ChildProcessSpawner.ExitCode(0),
+              stdout: mockRawGitDiff(gitInput.args, changed, diffText),
+              stderr: "",
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            }),
+        });
+
+        const runWith = (
+          runId: string,
+          extras: { paths?: ReadonlyArray<string>; scopedOnly?: boolean } = {},
+        ) =>
+          Effect.gen(function* () {
+            spawns.length = 0;
+            const service = yield* ReviewVerificationService.ReviewVerificationService;
+            const result = yield* service.verifyDiff(
+              {
+                runId: TrimmedNonEmptyString.make(runId),
+                cwd: TrimmedNonEmptyString.make(workspaceRoot),
+                ...(extras.paths !== undefined
+                  ? { paths: extras.paths.map((file) => TrimmedNonEmptyString.make(file)) }
+                  : {}),
+                ...(extras.scopedOnly !== undefined ? { scopedOnly: extras.scopedOnly } : {}),
+              },
+              { teamScope, checklistItemId: "item-linked-scope" },
+            );
+            return { result, spawns: [...spawns] };
+          }).pipe(Effect.provide(layer));
+
+        // Default linked run limits planning to apps/app/src/*.ts (glob + deletion excluded from lint),
+        // skips apps/other, runs pinned verifyCmd, stays non-partial, and still flags out_of_scope_file.
+        const defaultRun = yield* runWith("run-linked-default");
+        assert.isUndefined(defaultRun.result.partial);
+        assert.isTrue(
+          defaultRun.spawns.some((s) =>
+            [s.command, ...s.args].join(" ").includes("pinned-scope-cmd"),
+          ),
+        );
+        const defaultLint = defaultRun.spawns.find((s) => s.args.includes("lint"))!;
+        assert.include(defaultLint.args, "apps/app/src/keep.ts");
+        assert.notInclude(defaultLint.args, "apps/app/src/deleted.ts");
+        assert.notInclude(defaultLint.args, "apps/other/src/unrelated.ts");
+        assert.strictEqual(defaultRun.spawns.filter((s) => s.args.includes("typecheck")).length, 1);
+        assert.isTrue(
+          (defaultRun.spawns.find((s) => s.args.includes("typecheck"))?.cwd ?? "")
+            .replaceAll("\\", "/")
+            .endsWith("/apps/app"),
+        );
+        assert.strictEqual(defaultRun.result.status, "failed");
+        assert.isTrue(
+          defaultRun.result.diagnostics.some(
+            (diag) =>
+              diag.file === "apps/other/src/unrelated.ts" && diag.code === "out_of_scope_file",
+          ),
+        );
+
+        // Explicit paths override linked scope.
+        const explicitRun = yield* runWith("run-linked-explicit", {
+          paths: ["apps/other/src/unrelated.ts"],
+        });
+        assert.isTrue(explicitRun.result.partial);
+        const explicitLint = explicitRun.spawns.find((s) => s.args.includes("lint"))!;
+        assert.include(explicitLint.args, "apps/other/src/unrelated.ts");
+        assert.notInclude(explicitLint.args, "apps/app/src/keep.ts");
+
+        // scopedOnly:false without paths opts out to full dirty diff.
+        const fullOptOut = yield* runWith("run-linked-optout", { scopedOnly: false });
+        assert.isUndefined(fullOptOut.result.partial);
+        const optOutLint = fullOptOut.spawns.find((s) => s.args.includes("lint"))!;
+        assert.include(optOutLint.args, "apps/app/src/keep.ts");
+        assert.include(optOutLint.args, "apps/other/src/unrelated.ts");
+      }).pipe(
+        Effect.provideService(HostProcess.Environment, { PATH: "/usr/bin" }),
+        Effect.provideService(SpawnExecutableResolution, () => undefined),
+        Effect.provide(NodeServices.layer),
+      ),
+  );
+
+  it.live(
+    "verifyDiff includes unchanged initially dirty files in scopedOnly:false full-diff opt-out while keeping default linked scope, explicit paths precedence, and evidence exemptions",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const rootDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-linked-optout-dirty-" });
+        const workspaceRoot = yield* fs.realPath(rootDir);
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-linked-optout-state-" });
+        const appSrc = path.join(workspaceRoot, "apps", "app", "src");
+        const otherSrc = path.join(workspaceRoot, "apps", "other", "src");
+        yield* fs.makeDirectory(appSrc, { recursive: true });
+        yield* fs.makeDirectory(otherSrc, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "pnpm-workspace.yaml"),
+          "packages:\n  - apps/*\n",
+        );
+        const manifest = (name: string) =>
+          encodeJson({ name, scripts: { typecheck: "tsc --noEmit", test: "vitest run" } });
+        yield* fs.writeFileString(path.join(appSrc, "..", "package.json"), manifest("@acme/app"));
+        yield* fs.writeFileString(
+          path.join(otherSrc, "..", "package.json"),
+          manifest("@acme/other"),
+        );
+        const keepPath = path.join(appSrc, "keep.ts");
+        const baselinePath = path.join(otherSrc, "baseline.ts");
+        yield* fs.writeFileString(keepPath, "export const keep = 1;\n");
+        yield* fs.writeFileString(baselinePath, "export const baseline = 1;\n");
+
+        const config = ServerConfig.layerTest(workspaceRoot, baseDir);
+        const git = yield* GitVcsDriver.GitVcsDriver.pipe(
+          Effect.provide(
+            GitVcsDriver.layer.pipe(
+              Layer.provide(config),
+              Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            ),
+          ),
+        );
+        const runGit = (args: ReadonlyArray<string>) =>
+          git.execute({ operation: "linked opt-out fixture", cwd: workspaceRoot, args });
+        yield* runGit(["init"]);
+        yield* runGit([
+          "add",
+          "--",
+          "pnpm-workspace.yaml",
+          "apps/app/package.json",
+          "apps/other/package.json",
+          "apps/app/src/keep.ts",
+          "apps/other/src/baseline.ts",
+        ]);
+        yield* runGit([
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=test@example.com",
+          "commit",
+          "-m",
+          "initial",
+        ]);
+        const baseSha = (yield* runGit(["rev-parse", "HEAD"])).stdout.trim();
+
+        // Dirty outside-scope file before checklist creation so it stays unchanged at baseline.
+        yield* fs.writeFileString(baselinePath, "export const baseline = 2;\n");
+
+        const lead = ThreadId.make("thread:linked-optout-dirty");
+        const leadLayer = Layer.mock(ThreadManagement.ThreadManagementService)({
+          getThreadShell: () =>
+            Effect.succeed({ ...liveThreadShell(lead), worktreePath: workspaceRoot }),
+        });
+        const teamScope = yield* teamScratchpadScope(lead).pipe(Effect.provide(config));
+        yield* mutateTeamChecklist(teamScope, {
+          action: "set",
+          items: [
+            {
+              id: "item-linked-optout-dirty",
+              text: "Edit app scope with baseline dirty file",
+              status: "in_progress",
+              owner: "Coder",
+              files: ["apps/app/src/*.ts"],
+              baseSha,
+              verifyCmd: "echo pinned-optout-cmd",
+            },
+          ],
+        }).pipe(Effect.provide(leadLayer), Effect.provideService(GitVcsDriver.GitVcsDriver, git));
+
+        // Edit in-scope file after checklist capture.
+        yield* fs.writeFileString(keepPath, "export const keep = 2;\n");
+
+        const spawns: Array<RecordedSpawn> = [];
+        const spawner = ChildProcessSpawner.make((command) => {
+          if (ChildProcess.isStandardCommand(command)) {
+            const inspected = inspectChildCommand(command);
+            spawns.push(inspected);
+            const joined = [inspected.command, ...inspected.args].join(" ");
+            if (joined.includes("lint --format json")) {
+              return Effect.succeed(
+                makeStaticHandle({ exitCode: 0, stdout: encodeJson({ diagnostics: [] }) }),
+              );
+            }
+            if (joined.includes("pinned-optout-cmd")) {
+              return Effect.succeed(makeStaticHandle({ exitCode: 0, stdout: "pinned ok\n" }));
+            }
+          }
+          return Effect.succeed(makeStaticHandle({ exitCode: 0, stdout: "" }));
+        });
+
+        const layer = makeTestLayer({
+          workspaceRoot,
+          baseDir,
+          spawner,
+          reviewGit: git,
+        });
+        const defaultResolveExecutable = yield* SpawnExecutableResolution;
+        const resolveNonVpExecutable: typeof defaultResolveExecutable = (command, platform, env) =>
+          /(?:^|[\\/])vp(?:\.(?:cmd|bat|exe))?$/i.test(command)
+            ? undefined
+            : defaultResolveExecutable(command, platform, env);
+        const runWith = (
+          runId: string,
+          extras: { paths?: ReadonlyArray<string>; scopedOnly?: boolean } = {},
+        ) =>
+          Effect.gen(function* () {
+            spawns.length = 0;
+            const service = yield* ReviewVerificationService.ReviewVerificationService;
+            const result = yield* service.verifyDiff(
+              {
+                runId: TrimmedNonEmptyString.make(runId),
+                cwd: TrimmedNonEmptyString.make(workspaceRoot),
+                ...(extras.paths !== undefined
+                  ? { paths: extras.paths.map((file) => TrimmedNonEmptyString.make(file)) }
+                  : {}),
+                ...(extras.scopedOnly !== undefined ? { scopedOnly: extras.scopedOnly } : {}),
+              },
+              {
+                teamScope,
+                checklistItemId: "item-linked-optout-dirty",
+                callerThreadId: lead,
+                leaderCheckoutRoot: workspaceRoot,
+                readLeaderCheckoutRoot: Effect.succeed(workspaceRoot),
+              },
+            );
+            return { result, spawns: [...spawns] };
+          }).pipe(
+            Effect.provide(layer),
+            Effect.provideService(SpawnExecutableResolution, resolveNonVpExecutable),
+          );
+        const typecheckCwds = (runSpawns: ReadonlyArray<RecordedSpawn>) =>
+          runSpawns
+            .filter((s) => s.args.includes("typecheck"))
+            .map((s) => (s.cwd ?? "").replaceAll("\\", "/"))
+            .toSorted();
+
+        const defaultRun = yield* runWith("run-dirty-default");
+        assert.isUndefined(defaultRun.result.partial);
+        const defaultLint = defaultRun.spawns.find((s) => s.args.includes("lint"))!;
+        assert.include(defaultLint.args, "apps/app/src/keep.ts");
+        assert.notInclude(defaultLint.args, "apps/other/src/baseline.ts");
+        assert.strictEqual(typecheckCwds(defaultRun.spawns).length, 1);
+        assert.isTrue(typecheckCwds(defaultRun.spawns)[0]!.endsWith("/apps/app"));
+        assert.isFalse(
+          defaultRun.result.diagnostics.some(
+            (diag) =>
+              diag.file === "apps/other/src/baseline.ts" && diag.code === "out_of_scope_file",
+          ),
+        );
+
+        const fullOptOut = yield* runWith("run-dirty-optout", { scopedOnly: false });
+        assert.isUndefined(fullOptOut.result.partial);
+        const optOutLint = fullOptOut.spawns.find((s) => s.args.includes("lint"))!;
+        assert.include(optOutLint.args, "apps/app/src/keep.ts");
+        assert.include(optOutLint.args, "apps/other/src/baseline.ts");
+        const optOutTypechecks = typecheckCwds(fullOptOut.spawns);
+        assert.strictEqual(optOutTypechecks.length, 2);
+        assert.isTrue(optOutTypechecks[0]!.endsWith("/apps/app"));
+        assert.isTrue(optOutTypechecks[1]!.endsWith("/apps/other"));
+        assert.isFalse(
+          fullOptOut.result.diagnostics.some(
+            (diag) =>
+              diag.file === "apps/other/src/baseline.ts" && diag.code === "out_of_scope_file",
+          ),
+        );
+
+        const explicitRun = yield* runWith("run-dirty-explicit", {
+          paths: ["apps/app/src/keep.ts"],
+          scopedOnly: false,
+        });
+        assert.isTrue(explicitRun.result.partial);
+        const explicitLint = explicitRun.spawns.find((s) => s.args.includes("lint"))!;
+        assert.include(explicitLint.args, "apps/app/src/keep.ts");
+        assert.notInclude(explicitLint.args, "apps/other/src/baseline.ts");
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "verifyDiff runs typecheck, lint, test, cargo, and verify_cmd concurrently with canonical order, per-stage durations, cancellation, and typed error interruption",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-par5-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-par5-base-" });
+        const appSrcDir = path.join(workspaceRoot, "apps", "app", "src");
+        const crateSrcDir = path.join(workspaceRoot, "crates", "core", "src");
+        yield* fs.makeDirectory(appSrcDir, { recursive: true });
+        yield* fs.makeDirectory(crateSrcDir, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "pnpm-workspace.yaml"),
+          "packages:\n  - apps/*\n",
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "apps", "app", "package.json"),
+          encodeJson({ name: "@acme/app", scripts: { typecheck: "tsc --noEmit" } }),
+        );
+        yield* fs.writeFileString(path.join(appSrcDir, "item.ts"), "export const x = 1;\n");
+        yield* fs.writeFileString(path.join(appSrcDir, "item.test.ts"), "export {};\n");
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "crates", "core", "Cargo.toml"),
+          '[package]\nname = "core"\nversion = "0.1.0"\n',
+        );
+        yield* fs.writeFileString(path.join(crateSrcDir, "lib.rs"), "pub fn ok() {}\n");
+
+        const targetPaths = [
+          TrimmedNonEmptyString.make("apps/app/src/item.ts"),
+          TrimmedNonEmptyString.make("apps/app/src/item.test.ts"),
+          TrimmedNonEmptyString.make("crates/core/src/lib.rs"),
+        ];
+
+        type Stage5 = "typecheck" | "lint" | "test" | "cargo" | "verify_cmd";
+        const classify5 = (joined: string): Stage5 | undefined => {
+          if (joined.includes("run typecheck")) return "typecheck";
+          if (joined.includes("lint --format json")) return "lint";
+          if (joined.includes("test run --passWithNoTests")) return "test";
+          if (joined.includes("check --message-format=json")) return "cargo";
+          if (joined.includes("par5-custom-cmd")) return "verify_cmd";
+          return undefined;
+        };
+
+        // 1. All 5 overlap, finish verify_cmd -> cargo -> test -> lint -> typecheck, merge canonically.
+        let active = 0;
+        let maxActive = 0;
+        const started = new Set<Stage5>();
+        const completedOrder: Array<Stage5> = [];
+        const allFiveStarted = yield* Deferred.make<void>();
+        const releases: Record<Stage5, Deferred.Deferred<void>> = {
+          typecheck: yield* Deferred.make<void>(),
+          lint: yield* Deferred.make<void>(),
+          test: yield* Deferred.make<void>(),
+          cargo: yield* Deferred.make<void>(),
+          verify_cmd: yield* Deferred.make<void>(),
+        };
+        const finished: Record<Stage5, Deferred.Deferred<void>> = {
+          typecheck: yield* Deferred.make<void>(),
+          lint: yield* Deferred.make<void>(),
+          test: yield* Deferred.make<void>(),
+          cargo: yield* Deferred.make<void>(),
+          verify_cmd: yield* Deferred.make<void>(),
+        };
+
+        const overlapSpawner = ChildProcessSpawner.make((command) => {
+          const inspected = ChildProcess.isStandardCommand(command)
+            ? inspectChildCommand(command)
+            : { command: "", args: [] };
+          const stage = classify5([inspected.command, ...inspected.args].join(" "));
+          if (stage === undefined) return Effect.succeed(makeStaticHandle({ exitCode: 0 }));
+          return Effect.gen(function* () {
+            active += 1;
+            if (active > maxActive) maxActive = active;
+            started.add(stage);
+            if (started.size === 5) yield* Deferred.succeed(allFiveStarted, undefined);
+            yield* Deferred.await(releases[stage]);
+            completedOrder.push(stage);
+            yield* Deferred.succeed(finished[stage], undefined);
+            if (stage === "lint") {
+              return makeStaticHandle({ exitCode: 0, stdout: encodeJson({ diagnostics: [] }) });
+            }
+            if (stage === "test") {
+              return makeStaticHandle({
+                exitCode: 0,
+                stdout: " Test Files  1 passed (1)\n      Tests  1 passed (1)\n",
+              });
+            }
+            return makeStaticHandle({ exitCode: 0, stdout: `${stage}-marker\n` });
+          }).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                active -= 1;
+              }),
+            ),
+          );
+        });
+
+        const overlapResult = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          const fiber = yield* Effect.forkChild(
+            service.verifyDiff({
+              runId: TrimmedNonEmptyString.make("run-par5-overlap"),
+              cwd: TrimmedNonEmptyString.make(workspaceRoot),
+              paths: targetPaths,
+              verifyCmd: TrimmedNonEmptyString.make("echo par5-custom-cmd"),
+            }),
+          );
+          yield* Deferred.await(allFiveStarted);
+          assert.strictEqual(active, 5);
+          assert.strictEqual(maxActive, 5);
+          for (const stage of ["verify_cmd", "cargo", "test", "lint", "typecheck"] as const) {
+            yield* Deferred.succeed(releases[stage], undefined);
+            yield* Deferred.await(finished[stage]);
+          }
+          return yield* Fiber.join(fiber);
+        }).pipe(Effect.provide(makeTestLayer({ workspaceRoot, baseDir, spawner: overlapSpawner })));
+
+        assert.deepStrictEqual(completedOrder, [
+          "verify_cmd",
+          "cargo",
+          "test",
+          "lint",
+          "typecheck",
+        ]);
+        assert.strictEqual(overlapResult.status, "passed");
+        assert.deepStrictEqual(
+          overlapResult.checks.map((check) => [check.source, check.status]),
+          [
+            ["typecheck", "passed"],
+            ["lint", "passed"],
+            ["test", "passed"],
+            ["cargo", "passed"],
+            ["verify_cmd", "passed"],
+          ],
+        );
+        for (const check of overlapResult.checks) {
+          assert.isAtLeast(check.durationMs, 0);
+        }
+
+        // 2. Cancellation interrupts cargo and verify_cmd alongside host checks in canonical order.
+        const cancelSpawned = yield* Deferred.make<void>();
+        const cancelStarted = new Set<Stage5>();
+        const cargoKilled = yield* Deferred.make<void>();
+        const verifyCmdKilled = yield* Deferred.make<void>();
+        const neverExits = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+        const cancelSpawner = ChildProcessSpawner.make((command) =>
+          Effect.gen(function* () {
+            const inspected = ChildProcess.isStandardCommand(command)
+              ? inspectChildCommand(command)
+              : { command: "", args: [] };
+            const stage = classify5([inspected.command, ...inspected.args].join(" "));
+            if (stage === undefined) return makeStaticHandle({ exitCode: 0 });
+            if (stage === "cargo") {
+              yield* Effect.addFinalizer(() => Deferred.succeed(cargoKilled, undefined));
+            }
+            if (stage === "verify_cmd") {
+              yield* Effect.addFinalizer(() => Deferred.succeed(verifyCmdKilled, undefined));
+            }
+            cancelStarted.add(stage);
+            if (cancelStarted.size === 5) yield* Deferred.succeed(cancelSpawned, undefined);
+            if (stage === "typecheck" || stage === "lint" || stage === "test") {
+              return makeStaticHandle({
+                exitCode: 0,
+                stdout:
+                  stage === "lint"
+                    ? "[]"
+                    : stage === "test"
+                      ? " Test Files  1 passed (1)\n      Tests  1 passed (1)\n"
+                      : "",
+              });
+            }
+            return ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(stage === "cargo" ? 2001 : 2002),
+              exitCode: Deferred.await(neverExits),
+              isRunning: Effect.succeed(true),
+              kill: () =>
+                Deferred.succeed(stage === "cargo" ? cargoKilled : verifyCmdKilled, undefined).pipe(
+                  Effect.asVoid,
+                ),
+              unref: Effect.succeed(Effect.void),
+              stdin: Sink.drain,
+              stdout: Stream.never,
+              stderr: Stream.never,
+              all: Stream.empty,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+            });
+          }),
+        );
+
+        const cancelResult = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          const runId = TrimmedNonEmptyString.make("run-par5-cancel");
+          const fiber = yield* Effect.forkChild(
+            service.verifyDiff({
+              runId,
+              cwd: TrimmedNonEmptyString.make(workspaceRoot),
+              paths: targetPaths,
+              verifyCmd: TrimmedNonEmptyString.make("echo par5-custom-cmd"),
+            }),
+          );
+          yield* Deferred.await(cancelSpawned);
+          yield* service.cancelVerifyDiff({ runId });
+          yield* Deferred.await(cargoKilled);
+          yield* Deferred.await(verifyCmdKilled);
+          return yield* Fiber.join(fiber);
+        }).pipe(Effect.provide(makeTestLayer({ workspaceRoot, baseDir, spawner: cancelSpawner })));
+
+        assert.strictEqual(cancelResult.status, "cancelled");
+        assert.deepStrictEqual(
+          cancelResult.checks.map((check) => [check.source, check.status]),
+          [
+            ["typecheck", "passed"],
+            ["lint", "passed"],
+            ["test", "passed"],
+            ["cargo", "cancelled"],
+            ["verify_cmd", "cancelled"],
+          ],
+        );
+
+        // 3. A typed spawn error in cargo interrupts a stuck verify_cmd sibling.
+        const errVerifyStarted = yield* Deferred.make<void>();
+        const errVerifyKilled = yield* Deferred.make<void>();
+        const errSpawner = ChildProcessSpawner.make((command) =>
+          Effect.gen(function* () {
+            const inspected = ChildProcess.isStandardCommand(command)
+              ? inspectChildCommand(command)
+              : { command: "", args: [] };
+            const stage = classify5([inspected.command, ...inspected.args].join(" "));
+            if (stage === "cargo") {
+              yield* Deferred.await(errVerifyStarted);
+              return yield* PlatformError.systemError({
+                _tag: "NotFound",
+                module: "ChildProcess",
+                method: "spawn",
+                cause: new Error("spawn cargo ENOENT"),
+              });
+            }
+            if (stage === "verify_cmd") {
+              yield* Effect.addFinalizer(() => Deferred.succeed(errVerifyKilled, undefined));
+              yield* Deferred.succeed(errVerifyStarted, undefined);
+              return ChildProcessSpawner.makeHandle({
+                pid: ChildProcessSpawner.ProcessId(2003),
+                exitCode: Deferred.await(neverExits),
+                isRunning: Effect.succeed(true),
+                kill: () => Deferred.succeed(errVerifyKilled, undefined).pipe(Effect.asVoid),
+                unref: Effect.succeed(Effect.void),
+                stdin: Sink.drain,
+                stdout: Stream.never,
+                stderr: Stream.never,
+                all: Stream.empty,
+                getInputFd: () => Sink.drain,
+                getOutputFd: () => Stream.empty,
+              });
+            }
+            return makeStaticHandle({ exitCode: 0, stdout: stage === "lint" ? "[]" : "" });
+          }),
+        );
+
+        const errExit = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          return yield* service.verifyDiff({
+            runId: TrimmedNonEmptyString.make("run-par5-err"),
+            cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            paths: targetPaths,
+            verifyCmd: TrimmedNonEmptyString.make("echo par5-custom-cmd"),
+          });
+        }).pipe(
+          Effect.provide(makeTestLayer({ workspaceRoot, baseDir, spawner: errSpawner })),
+          Effect.result,
+        );
+
+        assert.isTrue(errExit._tag === "Failure");
+        yield* Deferred.await(errVerifyKilled);
+      }).pipe(
+        Effect.provideService(HostProcess.Environment, { PATH: "/usr/bin" }),
+        Effect.provideService(SpawnExecutableResolution, () => undefined),
+        Effect.provide(NodeServices.layer),
+      ),
+  );
+
+  it.effect(
+    "verifyDiff strips suggestion TS lines from verify_cmd previews and verify mode=typecheck output before clipping",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-sugg-preview-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-sugg-preview-base-" });
+        yield* fs.makeDirectory(path.join(workspaceRoot, "src"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "package.json"),
+          encodeJson({ name: "pkg", scripts: { typecheck: "tsc --noEmit" } }),
+        );
+        yield* fs.writeFileString(path.join(workspaceRoot, "src", "a.ts"), "export const a = 1;\n");
+
+        const suggestionLine =
+          "src/a.ts:1:1: suggestion TS377141: Add a brand. effect(schemaClassMissingBrand)\n";
+        const spawner = ChildProcessSpawner.make((command) => {
+          const inspected = ChildProcess.isStandardCommand(command)
+            ? inspectChildCommand(command)
+            : { command: "", args: [] };
+          const joined = [inspected.command, ...inspected.args].join(" ");
+          if (joined.includes("sugg-cmd")) {
+            return Effect.succeed(
+              makeStaticHandle({
+                exitCode: 2,
+                stdout: suggestionLine,
+              }),
+            );
+          }
+          if (joined.includes("typecheck") || joined.includes("tsc")) {
+            return Effect.succeed(
+              makeStaticHandle({
+                exitCode: 2,
+                stdout: suggestionLine,
+              }),
+            );
+          }
+          return Effect.succeed(makeStaticHandle({ exitCode: 0, stdout: "[]" }));
+        });
+
+        const [diffResult, scopedResult] = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          const diff = yield* service.verifyDiff({
+            runId: TrimmedNonEmptyString.make("run-sugg-preview"),
+            cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            paths: [TrimmedNonEmptyString.make("src/a.ts")],
+            verifyCmd: TrimmedNonEmptyString.make("echo sugg-cmd"),
+          });
+          const scoped = yield* service.verify({
+            mode: ScopedVerifyMode.make("typecheck"),
+            cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            files: [TrimmedNonEmptyString.make("src/a.ts")],
+          });
+          return [diff, scoped] as const;
+        }).pipe(Effect.provide(makeTestLayer({ workspaceRoot, baseDir, spawner })));
+
+        const verifyCmdCheck = diffResult.checks.find((check) => check.source === "verify_cmd")!;
+        assert.isUndefined(verifyCmdCheck.logTail);
+        const verifyCmdDiag = diffResult.diagnostics.find((diag) => diag.source === "verify_cmd")!;
+        assert.notInclude(verifyCmdDiag.message, "TS377141");
+        assert.notInclude(verifyCmdDiag.message, "Add a brand");
+
+        assert.strictEqual(scopedResult.passed, false);
+        assert.isTrue(
+          scopedResult.failures.every(
+            (failure) =>
+              !failure.message.includes("TS377141") && !failure.message.includes("Add a brand"),
+          ),
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "verifyDiff reduces typecheck directories only for safely scoped test/docs-only changes while keeping reverse dependents for source, mixed, and full runs",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-tc-floor-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-tc-floor-base-" });
+        const appSrc = path.join(workspaceRoot, "apps", "app", "src");
+        const depSrc = path.join(workspaceRoot, "apps", "dep", "src");
+        yield* fs.makeDirectory(appSrc, { recursive: true });
+        yield* fs.makeDirectory(depSrc, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "pnpm-workspace.yaml"),
+          "packages:\n  - apps/*\n",
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "apps", "app", "package.json"),
+          encodeJson({ name: "@acme/app", scripts: { typecheck: "tsc --noEmit" } }),
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "apps", "dep", "package.json"),
+          encodeJson({
+            name: "@acme/dep",
+            scripts: { typecheck: "tsc --noEmit" },
+            dependencies: { "@acme/app": "workspace:*" },
+          }),
+        );
+        yield* fs.writeFileString(path.join(appSrc, "widget.ts"), "export const w = 1;\n");
+        yield* fs.writeFileString(path.join(appSrc, "widget.test.ts"), "export {};\n");
+        yield* fs.writeFileString(path.join(workspaceRoot, "apps", "app", "README.md"), "# App\n");
+
+        const typecheckCwds: Array<string> = [];
+        const spawner = ChildProcessSpawner.make((command) => {
+          if (ChildProcess.isStandardCommand(command)) {
+            const inspected = inspectChildCommand(command);
+            const joined = [inspected.command, ...inspected.args].join(" ");
+            if (joined.includes("run typecheck")) {
+              const rel = (inspected.cwd ?? "")
+                .replaceAll("\\", "/")
+                .split("/")
+                .slice(-2)
+                .join("/");
+              typecheckCwds.push(rel);
+            }
+            if (joined.includes("lint --format json")) {
+              return Effect.succeed(
+                makeStaticHandle({ exitCode: 0, stdout: encodeJson({ diagnostics: [] }) }),
+              );
+            }
+          }
+          return Effect.succeed(makeStaticHandle({ exitCode: 0, stdout: "" }));
+        });
+
+        const layer = makeTestLayer({
+          workspaceRoot,
+          baseDir,
+          spawner,
+          changedFiles: ["apps/app/src/widget.test.ts"],
+        });
+
+        const runTypecheckCwds = (
+          runId: string,
+          input: { paths?: ReadonlyArray<string>; scopedOnly?: boolean },
+        ) =>
+          Effect.gen(function* () {
+            typecheckCwds.length = 0;
+            const service = yield* ReviewVerificationService.ReviewVerificationService;
+            yield* service.verifyDiff({
+              runId: TrimmedNonEmptyString.make(runId),
+              cwd: TrimmedNonEmptyString.make(workspaceRoot),
+              ...(input.paths !== undefined
+                ? { paths: input.paths.map((file) => TrimmedNonEmptyString.make(file)) }
+                : {}),
+              ...(input.scopedOnly !== undefined ? { scopedOnly: input.scopedOnly } : {}),
+            });
+            return [...typecheckCwds].sort();
+          }).pipe(Effect.provide(layer));
+
+        // Scoped test-only skips reverse dependent apps/dep.
+        assert.deepStrictEqual(
+          yield* runTypecheckCwds("run-tc-test", { paths: ["apps/app/src/widget.test.ts"] }),
+          ["apps/app"],
+        );
+        // Scoped docs-only skips typecheck entirely.
+        assert.deepStrictEqual(
+          yield* runTypecheckCwds("run-tc-docs", { paths: ["apps/app/README.md"] }),
+          [],
+        );
+        // Source, mixed, and full runs retain reverse dependent apps/dep.
+        assert.deepStrictEqual(
+          yield* runTypecheckCwds("run-tc-source", { paths: ["apps/app/src/widget.ts"] }),
+          ["apps/app", "apps/dep"],
+        );
+        assert.deepStrictEqual(
+          yield* runTypecheckCwds("run-tc-mixed", {
+            paths: ["apps/app/src/widget.ts", "apps/app/src/widget.test.ts"],
+          }),
+          ["apps/app", "apps/dep"],
+        );
+        assert.deepStrictEqual(yield* runTypecheckCwds("run-tc-full", { scopedOnly: false }), [
+          "apps/app",
+          "apps/dep",
+        ]);
+      }).pipe(
+        Effect.provideService(HostProcess.Environment, { PATH: "/usr/bin" }),
+        Effect.provideService(SpawnExecutableResolution, () => undefined),
+        Effect.provide(NodeServices.layer),
+      ),
+  );
+
+  it("separates nonempty candidate streams for typecheck and verify_cmd without altering lint parsing or raw buffers", () => {
+    const encoder = new TextEncoder();
+    const guestRoot = "C:\\guest\\repo";
+    const suggestionText = "src/a.ts(1,1): suggestion TS377141: Add a brand.";
+    const errorText = "src/b.ts(2,1): error TS2322: bad type\n";
+    const stdoutBytes = encoder.encode(suggestionText);
+    const stderrBytes = encoder.encode(errorText);
+    const stdoutCopy = new Uint8Array(stdoutBytes);
+    const stderrCopy = new Uint8Array(stderrBytes);
+
+    const tc = ReviewVerificationService.parseAndPreviewCandidateStageOutput({
+      stageId: "typecheck",
+      stdout: stdoutBytes,
+      stderr: stderrBytes,
+      guestRoot,
+    });
+    assert.strictEqual(tc.parsed?.errorCount, 1);
+    assert.deepStrictEqual(
+      tc.parsed?.diagnostics.map((diag) => [
+        diag.file,
+        diag.line,
+        diag.column,
+        diag.code,
+        diag.message,
+      ]),
+      [["src/b.ts", 2, 1, "TS2322", "bad type"]],
+    );
+    assert.strictEqual(tc.logTail, errorText);
+    assert.notInclude(tc.logTail, "TS377141");
+    assert.deepStrictEqual(stdoutBytes, stdoutCopy);
+    assert.deepStrictEqual(stderrBytes, stderrCopy);
+
+    const filelessError = "error TS2322: missing config\n";
+    const tcFileless = ReviewVerificationService.parseAndPreviewCandidateStageOutput({
+      stageId: "typecheck",
+      stdout: stdoutBytes,
+      stderr: encoder.encode(filelessError),
+      guestRoot,
+    });
+    assert.strictEqual(tcFileless.parsed?.errorCount, 1);
+    assert.deepStrictEqual(
+      tcFileless.parsed?.diagnostics.map((diag) => [diag.file, diag.code, diag.message]),
+      [["", "TS2322", "missing config"]],
+    );
+    assert.strictEqual(tcFileless.logTail, filelessError);
+    assert.notInclude(tcFileless.logTail, "TS377141");
+
+    const utf16Suggestion = Buffer.concat([
+      Buffer.from([0xff, 0xfe]),
+      Buffer.from(`\u001b[90m${suggestionText}\u001b[0m`, "utf16le"),
+    ]);
+    const tcUtf16 = ReviewVerificationService.parseAndPreviewCandidateStageOutput({
+      stageId: "typecheck",
+      stdout: utf16Suggestion,
+      stderr: stderrBytes,
+      guestRoot,
+    });
+    assert.strictEqual(tcUtf16.parsed?.errorCount, 1);
+    assert.strictEqual(tcUtf16.parsed?.diagnostics[0]?.code, "TS2322");
+    assert.strictEqual(tcUtf16.logTail, errorText);
+
+    const tcReverse = ReviewVerificationService.parseAndPreviewCandidateStageOutput({
+      stageId: "typecheck",
+      stdout: encoder.encode("src/b.ts(2,1): error TS2322: bad type"),
+      stderr: encoder.encode(suggestionText),
+      guestRoot,
+    });
+    assert.strictEqual(tcReverse.parsed?.errorCount, 1);
+    assert.strictEqual(tcReverse.parsed?.diagnostics[0]?.message, "bad type");
+    assert.strictEqual(tcReverse.logTail, "src/b.ts(2,1): error TS2322: bad type");
+
+    const tcTerminated = ReviewVerificationService.parseAndPreviewCandidateStageOutput({
+      stageId: "typecheck",
+      stdout: encoder.encode("src/a.ts(1,1): error TS2322: first\r\n"),
+      stderr: encoder.encode("src/b.ts(2,1): error TS2345: second\n"),
+      guestRoot,
+    });
+    assert.strictEqual(tcTerminated.parsed?.errorCount, 2);
+    assert.strictEqual(
+      tcTerminated.logTail,
+      "src/a.ts(1,1): error TS2322: first\r\nsrc/b.ts(2,1): error TS2345: second\n",
+    );
+
+    const tcOnlyStderr = ReviewVerificationService.parseAndPreviewCandidateStageOutput({
+      stageId: "typecheck",
+      stdout: new Uint8Array(),
+      stderr: stderrBytes,
+      guestRoot,
+    });
+    assert.strictEqual(tcOnlyStderr.logTail, errorText);
+
+    const tcOnlyStdout = ReviewVerificationService.parseAndPreviewCandidateStageOutput({
+      stageId: "typecheck",
+      stdout: encoder.encode("src/a.ts(1,1): error TS2322: first\n"),
+      stderr: new Uint8Array(),
+      guestRoot,
+    });
+    assert.strictEqual(tcOnlyStdout.logTail, "src/a.ts(1,1): error TS2322: first\n");
+
+    const verifyCmd = ReviewVerificationService.parseAndPreviewCandidateStageOutput({
+      stageId: "verify_cmd",
+      stdout: encoder.encode(`${suggestionText} ${"x".repeat(5_000)}`),
+      stderr: stderrBytes,
+      guestRoot,
+    });
+    assert.isUndefined(verifyCmd.parsed);
+    assert.strictEqual(verifyCmd.logTail, errorText);
+    assert.notInclude(verifyCmd.logTail, "TS377141");
+
+    const lint = ReviewVerificationService.parseAndPreviewCandidateStageOutput({
+      stageId: "lint",
+      stdout: encoder.encode(
+        encodeJson({
+          diagnostics: [{ filename: "src/b.ts", severity: "error", message: "lint issue" }],
+        }),
+      ),
+      stderr: new Uint8Array(),
+      guestRoot,
+    });
+    assert.strictEqual(lint.parsed?.errorCount, 1);
+    assert.strictEqual(lint.parsed?.diagnostics[0]?.message, "lint issue");
+  });
 });

@@ -10308,5 +10308,184 @@
   "8cbef9d49220e19b": "Nome de chave duplicado",
   "8322e484448eb9c1": "Substituir existente",
   "12130d8eceec6b3f": "Não foi possível mover sua edição não salva para o editor. Ambos os rascunhos foram preservados.",
-  "d20a5b0240df5ebf": "Não foi possível mover sua edição não salva em “{title}” para o editor. Ambos os rascunhos foram preservados."
+  "d20a5b0240df5ebf": "Não foi possível mover sua edição não salva em “{title}” para o editor. Ambos os rascunhos foram preservados.",
+  "49a72de70215193f": "Não foi possível salvar a conta do repositório.",
+  "3298555b9da2bb9e": "Conta de {label} para {repository} em {host}",
+  "334d35fbd22967db": "Conta de controle de versão",
+  "92806c6676c5d49c": "Ocultar contas de controle de versão",
+  "96a001c2a054c113": "Mostrar contas de controle de versão",
+  "affaa9baf4210546": "Padrão",
+  "9229d6bf192f8192": [
+    "Padrão (proprietário: ",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
+  "f1ade17c722aaeb2": [
+    "Padrão (host: ",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
+  "fb9e82a1457c6e19": [
+    "Padrão (",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " ativo: ",
+    {
+      "t": "RedactedLogin",
+      "i": 2
+    },
+    ")"
+  ],
+  "5acaf61225717fe3": "Usar padrão",
+  "4da788ae58b61c5b": "Reconecte este ambiente para alterar a conta do repositório.",
+  "9b05e4acc3de7112": "Esta conexão não tem permissão para alterar configurações neste ambiente.",
+  "6c5ab01f97cb941e": [
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " está desativado neste ambiente. Ative-o nas Configurações para usar uma conta aqui."
+  ],
+  "a8cb47ba341d0dac": [
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    " não está mais conectado, então este repositório usa ",
+    {
+      "t": "InheritLabel",
+      "i": 2
+    },
+    "."
+  ],
+  "f3a9f6f957605a3e": [
+    "Entre com ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "k": "_gt_value_2",
+        "v": "v"
+      }
+    },
+    " neste servidor para escolher uma conta para este repositório."
+  ],
+  "a0c7b78aa2d1e96a": [
+    "Um token salvo para ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " substitui a conta escolhida aqui até ser removido."
+  ],
+  "76c01fa5dee51f6f": [
+    "Um login de aplicativo para ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " substitui a conta escolhida aqui até você sair."
+  ],
+  "6805e78a95635a9d": "Substituição de repositório",
+  "4db6afaf5e7b7b40": "Substituição de proprietário",
+  "6efdd6a163402efe": "Conta para {target}",
+  "aa9085d229ed9cc1": "Remover regra de conta para {target}",
+  "e4a4f4e998e38058": "Escopo da regra para {host}",
+  "e97e409bef7c68db": "Proprietário",
+  "4c66b9b06a7aa24a": "Repositório para regra de conta de {host}",
+  "6076ed0df39f3891": "Proprietário para regra de conta de {host}",
+  "77b5a0f81e0faef6": "Conta para nova regra de {host}",
+  "c546b46e11bd22f1": "Informe um repositório válido como owner/repo.",
+  "87493bdf34718410": "Informe um nome de proprietário válido sem barras.",
+  "7d7b484e2c98b418": [
+    "nenhuma conta ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " conectada"
+  ],
+  "3777c900cf8b0f70": [
+    "regra de proprietário (",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
+  "aba2522d880bf9c2": [
+    "padrão do host (",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
+  "e2481947234d9237": [
+    "conta ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " ativa (",
+    {
+      "t": "RedactedLogin",
+      "i": 2
+    },
+    ")"
+  ],
+  "3b3fa724522191f8": [
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    " não está mais conectado, então ",
+    {
+      "t": "FallbackAccountText",
+      "i": 2
+    },
+    " é usado."
+  ],
+  "9697985745ad7979": "Regras de proprietário e repositório",
+  "19ca65e9bdc6edc3": [
+    "Regras de repositório substituem regras de proprietário, que substituem o padrão de ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " e o login ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    " ativo."
+  ],
+  "17894372adb439a9": "Adicionar regra",
+  "affed20309d1e73a": "Não foi possível salvar as configurações da conta.",
+  "462b830c54bd1b7c": [
+    "Nenhuma conta ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " conectada neste host."
+  ]
 }
