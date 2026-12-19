@@ -5058,6 +5058,8 @@ const handlers = {
           addedLines: result.addedLines,
           before: result.before,
           after: result.after,
+          contextBefore: result.contextBefore,
+          contextAfter: result.contextAfter,
           changed: result.changed,
         });
         if (overlaps.length === 0) return formatted;

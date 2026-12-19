@@ -3610,8 +3610,10 @@ it.effect(
           expect(result).toBe(
             [
               "OK code.ts (1 replacement, L2-2, +1 -1)",
-              '- export const RE = /"([^"\\\\]|\\\\.)*"/g;',
-              '+ export const RE = /"([^"\\\\]|\\\\.)+"/gu;',
+              "  1| const alpha = 1;",
+              '-  | export const RE = /"([^"\\\\]|\\\\.)*"/g;',
+              '+ 2| export const RE = /"([^"\\\\]|\\\\.)+"/gu;',
+              "  3| const needle = 3;",
             ].join("\n"),
           );
 
@@ -3626,8 +3628,10 @@ it.effect(
           expect(third).toBe(
             [
               "OK code.ts (1 replacement, L3-3, +1 -1)",
-              "- const needle = 3;",
-              "+ const done = 3;",
+              "  1| const alpha = 1;",
+              '  2| export const RE = /"([^"\\\\]|\\\\.)+"/gu;',
+              "-  | const needle = 3;",
+              "+ 3| const done = 3;",
             ].join("\n"),
           );
           expect(yield* fs.readFileString(target)).toBe(
@@ -3831,7 +3835,9 @@ it.effect("ec_ws_replace preserves CRLF, the BOM and the trailing-newline state"
           }),
         );
         // CRLF stripped from display lines while file keeps CRLF bytes.
-        expect(crlf).toBe("OK crlf.txt (1 replacement, L2-2, +1 -1)\n- needle one\n+ done");
+        expect(crlf).toBe(
+          "OK crlf.txt (1 replacement, L2-2, +1 -1)\n  1| alpha\n-  | needle one\n+ 2| done\n  3| omega",
+        );
         expect(yield* fs.readFileString(path.join(workspaceRoot, "crlf.txt"))).toBe(
           "alpha\r\ndone\r\nomega\r\n",
         );
@@ -3886,7 +3892,9 @@ it.effect("ec_ws_replace preserves CRLF, the BOM and the trailing-newline state"
             new: "1st",
           }),
         );
-        expect(firstLine).toBe("OK bom.txt (1 replacement, L1-1, +1 -1)\n- first\n+ 1st");
+        expect(firstLine).toBe(
+          "OK bom.txt (1 replacement, L1-1, +1 -1)\n-  | first\n+ 1| 1st\n  2| second",
+        );
         const bomLineEdit = yield* fs.readFile(path.join(workspaceRoot, "bom.txt"));
         expect(Array.from(bomLineEdit.slice(0, 3))).toEqual([0xef, 0xbb, 0xbf]);
         expect(new TextDecoder().decode(bomLineEdit.slice(3))).toBe("1st\nsecond\n");
@@ -3929,7 +3937,7 @@ it.effect("ec_ws_replace validates the match and emits unchanged when old equals
   ).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("ec_ws_replace returns bounded excerpts instead of the whole file", () =>
+it.effect("ec_ws_replace returns full untruncated long lines with numbered context", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -3948,16 +3956,14 @@ it.effect("ec_ws_replace returns bounded excerpts instead of the whole file", ()
             new: "pin",
           }),
         );
-        const [header, beforeLine, afterLine] = result.split("\n");
-        expect(header).toBe("OK long.txt (1 replacement, L1-1, +1 -1)");
-        const before = beforeLine!.slice(2);
-        const after = afterLine!.slice(2);
-        expect(before).toContain("needle");
-        expect(after).toContain("pin");
-        expect(before.length).toBeLessThanOrEqual(6 + 160);
-        expect(after.length).toBeLessThanOrEqual(3 + 160);
-        expect(before).not.toContain("B".repeat(200));
-        expect(before).not.toContain("second line");
+        expect(result).toBe(
+          [
+            "OK long.txt (1 replacement, L1-1, +1 -1)",
+            `-  | ${"A".repeat(400)}needle${"B".repeat(400)}`,
+            `+ 1| ${"A".repeat(400)}pin${"B".repeat(400)}`,
+            "  2| second line tail",
+          ].join("\n"),
+        );
         expect(yield* fs.readFileString(target)).toBe(
           `${"A".repeat(400)}pin${"B".repeat(400)}\nsecond line tail\n`,
         );
@@ -4161,7 +4167,7 @@ it.effect("ec_ws_replace refuses a read-only client while a full-access one edit
           }),
         );
         expect(result).toBe(
-          "OK access.txt (1 replacement, L1-1, +1 -1)\n- alpha needle omega\n+ alpha pin omega",
+          "OK access.txt (1 replacement, L1-1, +1 -1)\n-  | alpha needle omega\n+ 1| alpha pin omega",
         );
         expect(yield* fs.readFileString(target)).toBe("alpha pin omega\n");
       }).pipe(
@@ -4345,10 +4351,12 @@ it.effect(
           expect(sameCount).toBe(
             [
               "OK multi.ts (1 replacement, L2-3, +2 -2)",
-              "- line2",
-              "- line3",
-              "+ two",
-              "+ three",
+              "  1| line1",
+              "-  | line2",
+              "-  | line3",
+              "+ 2| two",
+              "+ 3| three",
+              "  4| line4",
             ].join("\n"),
           );
           expect(yield* fs.readFileString(target)).toBe("line1\ntwo\nthree\nline4\n");
@@ -4376,12 +4384,14 @@ it.effect(
           expect(added).toBe(
             [
               "OK multi.ts (1 replacement, L2-3, +4 -2)",
-              "- two",
-              "- three",
-              "+ 2a",
-              "+ 2b",
-              "+ 3a",
-              "+ 3b",
+              "  1| line1",
+              "-  | two",
+              "-  | three",
+              "+ 2| 2a",
+              "+ 3| 2b",
+              "+ 4| 3a",
+              "+ 5| 3b",
+              "  6| line4",
             ].join("\n"),
           );
           expect(yield* fs.readFileString(target)).toBe("line1\n2a\n2b\n3a\n3b\nline4\n");
@@ -4396,9 +4406,16 @@ it.effect(
             }),
           );
           expect(shrunk).toBe(
-            ["OK multi.ts (1 replacement, L2-4, +1 -3)", "- 2a", "- 2b", "- 3a", "+ merged"].join(
-              "\n",
-            ),
+            [
+              "OK multi.ts (1 replacement, L2-4, +1 -3)",
+              "  1| line1",
+              "-  | 2a",
+              "-  | 2b",
+              "-  | 3a",
+              "+ 2| merged",
+              "  3| 3b",
+              "  4| line4",
+            ].join("\n"),
           );
           expect(yield* fs.readFileString(target)).toBe("line1\nmerged\n3b\nline4\n");
 
@@ -4412,7 +4429,13 @@ it.effect(
             }),
           );
           expect(deleted).toBe(
-            ["OK multi.ts (1 replacement, L2-3, +0 -2)", "- merged", "- 3b"].join("\n"),
+            [
+              "OK multi.ts (1 replacement, L2-3, +0 -2)",
+              "  1| line1",
+              "-  | merged",
+              "-  | 3b",
+              "  2| line4",
+            ].join("\n"),
           );
           expect(yield* fs.readFileString(target)).toBe("line1\nline4\n");
 
@@ -4428,16 +4451,16 @@ it.effect(
           expect(joined).toBe(
             [
               "OK multi.ts (1 replacement, L1-2, +1 -2)",
-              "- line1",
-              "- line4",
-              "+ line1 line4",
+              "-  | line1",
+              "-  | line4",
+              "+ 1| line1 line4",
             ].join("\n"),
           );
           expect(yield* fs.readFileString(target)).toBe("line1 line4\n");
 
-          // Preview capping when replacement adds more than 12 lines.
+          // Replacements up to 60 total changed lines echo the full untruncated hunk.
           const sixteenLines = Array.from({ length: 16 }, (_, idx) => `item-${idx + 1}`).join("\n");
-          const capped = expectText(
+          const echoed = expectText(
             yield* call("ec_ws_replace", {
               path: "multi.ts",
               line: 1,
@@ -4445,23 +4468,147 @@ it.effect(
               new: sixteenLines,
             }),
           );
-          expect(capped).toBe(
+          expect(echoed).toBe(
             [
               "OK multi.ts (1 replacement, L1-1, +16 -1)",
-              "- line1 line4",
-              "+ item-1",
-              "+ item-2",
-              "+ item-3",
-              "+ item-4",
-              "+ item-5",
-              "+ item-6",
-              "  ... (4 lines omitted)",
-              "+ item-11",
-              "+ item-12",
-              "+ item-13",
-              "+ item-14",
-              "+ item-15",
-              "+ item-16",
+              "-   | line1 line4",
+              ...Array.from(
+                { length: 16 },
+                (_, idx) => `+ ${String(idx + 1).padStart(2)}| item-${idx + 1}`,
+              ),
+            ].join("\n"),
+          );
+        }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_ws_replace echoes exact +/-3 numbered hunks through 60 changed lines and compacts at 61",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-replace-hunk-" });
+        const { formatReplaceResult } = yield* Effect.promise(() => import("./format.ts"));
+
+        // Non-git file with unrelated dirty lines far from the edited hunk: only +/-3 around the hunk echo.
+        const dirtyLines = Array.from({ length: 12 }, (_, idx) => `orig-${idx + 1}`);
+        dirtyLines[0] = "DIRTY_HEAD";
+        dirtyLines[11] = "DIRTY_TAIL";
+        const dirtyPath = path.join(workspaceRoot, "dirty.txt");
+        yield* fs.writeFileString(dirtyPath, `${dirtyLines.join("\n")}\n`);
+
+        const boundaryPath = path.join(workspaceRoot, "boundary.txt");
+        const thirtyOld = Array.from({ length: 30 }, (_, idx) => `old-${idx + 1}`);
+        const thirtyNew = Array.from({ length: 30 }, (_, idx) => `new-${idx + 1}`);
+        const thirtyOneNew = Array.from({ length: 31 }, (_, idx) => `big-${idx + 1}`);
+        const boundaryInitial = ["b1", "b2", "b3", "b4", ...thirtyOld, "a1", "a2", "a3", "a4"];
+        yield* fs.writeFileString(boundaryPath, `${boundaryInitial.join("\n")}\n`);
+
+        yield* Effect.gen(function* () {
+          const shifted = expectText(
+            yield* call("ec_ws_replace", {
+              path: "dirty.txt",
+              line: 6,
+              old: "orig-6\norig-7",
+              new: "rep-1\nrep-2\nrep-3\nrep-4",
+            }),
+          );
+          expect(shifted).toBe(
+            [
+              "OK dirty.txt (1 replacement, L6-7, +4 -2)",
+              "   3| orig-3",
+              "   4| orig-4",
+              "   5| orig-5",
+              "-   | orig-6",
+              "-   | orig-7",
+              "+  6| rep-1",
+              "+  7| rep-2",
+              "+  8| rep-3",
+              "+  9| rep-4",
+              "  10| orig-8",
+              "  11| orig-9",
+              "  12| orig-10",
+            ].join("\n"),
+          );
+          expect(shifted).not.toContain("DIRTY_HEAD");
+          expect(shifted).not.toContain("DIRTY_TAIL");
+
+          // Exactly 60 changed lines (+30 -30): full untruncated hunk with +/-3 clamped context.
+          const exact60 = expectText(
+            yield* call("ec_ws_replace", {
+              path: "boundary.txt",
+              line: 5,
+              old: thirtyOld.join("\n"),
+              new: thirtyNew.join("\n"),
+            }),
+          );
+          expect(exact60).toBe(
+            [
+              "OK boundary.txt (1 replacement, L5-34, +30 -30)",
+              "   2| b2",
+              "   3| b3",
+              "   4| b4",
+              ...thirtyOld.map((line) => `-   | ${line}`),
+              ...thirtyNew.map((line, idx) => `+ ${String(5 + idx).padStart(2)}| ${line}`),
+              "  35| a1",
+              "  36| a2",
+              "  37| a3",
+            ].join("\n"),
+          );
+          expect(exact60).not.toContain("ec_diff");
+
+          // 61 changed lines (+31 -30): header and compact ec_diff hint only.
+          const over61 = expectText(
+            yield* call("ec_ws_replace", {
+              path: "boundary.txt",
+              line: 5,
+              old: thirtyNew.join("\n"),
+              new: thirtyOneNew.join("\n"),
+            }),
+          );
+          expect(over61).toBe(
+            [
+              "OK boundary.txt (1 replacement, L5-34, +31 -30)",
+              'Full hunk omitted (61 changed lines > 60); use ec_diff(paths: ["boundary.txt"]) if needed.',
+            ].join("\n"),
+          );
+
+          // Create-mode formatting covers empty, long-line, 60-line exact, and 61-line compact paths.
+          const createdLong = formatReplaceResult({
+            path: "new-long.txt",
+            line: 1,
+            endLine: 1,
+            removedLines: 0,
+            addedLines: 1,
+            before: "",
+            after: "Z".repeat(320),
+            contextBefore: [],
+            contextAfter: [],
+            changed: true,
+          });
+          expect(createdLong).toBe(
+            ["OK new-long.txt (1 replacement, L1-1, +1 -0)", `+ 1| ${"Z".repeat(320)}`].join("\n"),
+          );
+
+          const created61 = formatReplaceResult({
+            path: "new-big.txt",
+            line: 1,
+            endLine: 61,
+            removedLines: 0,
+            addedLines: 61,
+            before: "",
+            after: "",
+            contextBefore: [],
+            contextAfter: [],
+            changed: true,
+          });
+          expect(created61).toBe(
+            [
+              "OK new-big.txt (1 replacement, L1-61, +61 -0)",
+              'Full hunk omitted (61 changed lines > 60); use ec_diff(paths: ["new-big.txt"]) if needed.',
             ].join("\n"),
           );
         }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
@@ -4767,7 +4914,11 @@ it.effect(
               new: "ALPHA",
             }),
           );
-          expect(driftBack).toBe("OK drift.txt (1 replacement, L1-1, +1 -1)\n- alpha\n+ ALPHA");
+          expect(driftBack.split("\n").slice(0, 3)).toEqual([
+            "OK drift.txt (1 replacement, L1-1, +1 -1)",
+            "-  | alpha",
+            "+ 1| ALPHA",
+          ]);
 
           // Unique multi-line drift at exact +5 forward boundary (asked line 1, match starts at line 6).
           const driftForward = expectText(
@@ -4778,14 +4929,9 @@ it.effect(
               new: "MID-1\nMID-2",
             }),
           );
-          expect(driftForward).toBe(
-            [
-              "OK drift.txt (1 replacement, L6-7, +2 -2)",
-              "- unique-mid-1",
-              "- unique-mid-2",
-              "+ MID-1",
-              "+ MID-2",
-            ].join("\n"),
+          expect(driftForward).toContain("OK drift.txt (1 replacement, L6-7, +2 -2)");
+          expect(driftForward).toContain(
+            "-   | unique-mid-1\n-   | unique-mid-2\n+  6| MID-1\n+  7| MID-2",
           );
         }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
       }),
@@ -4820,12 +4966,15 @@ it.effect(
           expect(matched).toBe(
             [
               "OK noline.ts (1 replacement, L3-5, +3 -3)",
-              "- function run() {",
-              "-   return 42;",
-              "- }",
-              "+ function run() {",
-              "+   return 99;",
-              "+ }",
+              "  1| const a = 1;",
+              "  2| const dup = 0;",
+              "-  | function run() {",
+              "-  |   return 42;",
+              "-  | }",
+              "+ 3| function run() {",
+              "+ 4|   return 99;",
+              "+ 5| }",
+              "  6| const dup = 0;",
             ].join("\n"),
           );
 
@@ -5039,6 +5188,8 @@ it.effect("empty old normalizes safe path spellings and classifies publisher fai
                             addedLines: 1,
                             before: "",
                             after: input.newText,
+                            contextBefore: [],
+                            contextAfter: [],
                             changed: true,
                           })
                         : Effect.fail(publishError),
@@ -5591,6 +5742,8 @@ it.effect("plain-text workspace outputs materially shrink payloads compared to l
           line: 2,
           before: 'export const QUOTED_RE = /"([^"\\\\]|\\\\.)*"/g;',
           after: 'export const QUOTED_RE = /"([^"\\\\]|\\\\.)*"/gu;',
+          contextBefore: ["// Matches double-quoted strings with escaped quotes or backslashes."],
+          contextAfter: ["export const IDENT_RE = /[A-Za-z_][A-Za-z0-9_]*/g;"],
           changed: true,
         });
 
@@ -9895,6 +10048,8 @@ it.effect(
                             addedLines: 1,
                             before: "",
                             after: input.newText,
+                            contextBefore: [],
+                            contextAfter: [],
                             changed: true,
                           }),
                         };

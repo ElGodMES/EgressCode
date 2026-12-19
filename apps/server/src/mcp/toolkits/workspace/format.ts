@@ -1,3 +1,4 @@
+import { WORKSPACE_REPLACE_MAX_HUNK_LINES } from "../../../workspace/WorkspaceFileSystem.ts";
 import type { WorkspaceDiagnostics } from "./symbolsAndDiagnostics.ts";
 
 export type SymbolRelationKind = "declaration" | "import" | "export" | "reexport";
@@ -97,6 +98,8 @@ export interface FormatReplaceInput {
   readonly addedLines?: number | undefined;
   readonly before: string;
   readonly after: string;
+  readonly contextBefore?: ReadonlyArray<string> | undefined;
+  readonly contextAfter?: ReadonlyArray<string> | undefined;
   readonly changed: boolean;
 }
 
@@ -867,25 +870,6 @@ export const formatRecentResult = (input: FormatRecentInput): string => {
   return lines.join("\n");
 };
 
-const MAX_REPLACE_PREVIEW_LINES_PER_SIDE = 12;
-const REPLACE_PREVIEW_EDGE_LINES = 6;
-
-const formatReplaceDiffSide = (prefix: "-" | "+", text: string, lineCount: number): string[] => {
-  if (lineCount <= 0) return [];
-  const rawLines = text.split("\n");
-  if (rawLines.length <= MAX_REPLACE_PREVIEW_LINES_PER_SIDE) {
-    return rawLines.map((line) => `${prefix} ${stripTrailingCr(line)}`);
-  }
-  const head = rawLines
-    .slice(0, REPLACE_PREVIEW_EDGE_LINES)
-    .map((line) => `${prefix} ${stripTrailingCr(line)}`);
-  const tail = rawLines
-    .slice(-REPLACE_PREVIEW_EDGE_LINES)
-    .map((line) => `${prefix} ${stripTrailingCr(line)}`);
-  const omitted = rawLines.length - REPLACE_PREVIEW_EDGE_LINES * 2;
-  return [...head, `  ... (${omitted} lines omitted)`, ...tail];
-};
-
 export const formatReplaceResult = (input: FormatReplaceInput): string => {
   const pathLabel = formatPathLabel(input.path);
   const endLine = input.endLine ?? input.line;
@@ -894,11 +878,43 @@ export const formatReplaceResult = (input: FormatReplaceInput): string => {
   }
   const removedLines = input.removedLines ?? 1;
   const addedLines = input.addedLines ?? 1;
-  return [
-    `OK ${pathLabel} (1 replacement, L${input.line}-${endLine}, +${addedLines} -${removedLines})`,
-    ...formatReplaceDiffSide("-", input.before, removedLines),
-    ...formatReplaceDiffSide("+", input.after, addedLines),
-  ].join("\n");
+  const header = `OK ${pathLabel} (1 replacement, L${input.line}-${endLine}, +${addedLines} -${removedLines})`;
+  const totalChangedLines = removedLines + addedLines;
+  if (totalChangedLines > WORKSPACE_REPLACE_MAX_HUNK_LINES) {
+    return [
+      header,
+      `Full hunk omitted (${totalChangedLines} changed lines > ${WORKSPACE_REPLACE_MAX_HUNK_LINES}); use ec_diff(paths: [${JSON.stringify(pathLabel)}]) if needed.`,
+    ].join("\n");
+  }
+  const contextBefore = input.contextBefore ?? [];
+  const contextAfter = input.contextAfter ?? [];
+  const beforeLines = removedLines > 0 ? input.before.split("\n") : [];
+  const afterLines = addedLines > 0 ? input.after.split("\n") : [];
+  const maxFinalLine = Math.max(1, input.line - 1 + addedLines + contextAfter.length);
+  const numWidth = String(maxFinalLine).length;
+  const lines = [header];
+  const contextBeforeStart = input.line - contextBefore.length;
+  for (let i = 0; i < contextBefore.length; i += 1) {
+    lines.push(
+      `  ${String(contextBeforeStart + i).padStart(numWidth)}| ${stripTrailingCr(contextBefore[i]!)}`,
+    );
+  }
+  const removedGutter = " ".repeat(numWidth);
+  for (const line of beforeLines) {
+    lines.push(`- ${removedGutter}| ${stripTrailingCr(line)}`);
+  }
+  for (let i = 0; i < afterLines.length; i += 1) {
+    lines.push(
+      `+ ${String(input.line + i).padStart(numWidth)}| ${stripTrailingCr(afterLines[i]!)}`,
+    );
+  }
+  const contextAfterStart = input.line + addedLines;
+  for (let i = 0; i < contextAfter.length; i += 1) {
+    lines.push(
+      `  ${String(contextAfterStart + i).padStart(numWidth)}| ${stripTrailingCr(contextAfter[i]!)}`,
+    );
+  }
+  return lines.join("\n");
 };
 
 const formatDiff = (input: FormatDiffInput, fragmentCursor?: string): string => {

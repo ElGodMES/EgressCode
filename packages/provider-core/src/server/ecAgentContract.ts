@@ -82,7 +82,11 @@ function renderOrchestratorRoleLine(capabilities: EcAgentContractCapabilities): 
   const eager = [
     "`ec_ws_search`",
     "`ec_ws_read`",
-    ...(readOnly ? [] : ["`ec_ws_replace` (empty `old` creates only w/ existing parent)"]),
+    ...(readOnly
+      ? []
+      : [
+          "`ec_ws_replace` (empty `old` creates only w/ existing parent; no echo `ec_ws_read`/`ec_diff`; final scope `ec_diff(statOnly:true)`)",
+        ]),
     "`ec_diff` (`paths`, `cursor:string`, `receiptId`)",
     "`ec_verify`",
     "`ec_verify_diff`",
@@ -163,7 +167,7 @@ export function renderEcAgentContract(
           ...(readOnly
             ? []
             : [
-                "`ec_ws_replace` (multi-line, omit `<line>| `, empty `old` creates only with existing parent)",
+                "`ec_ws_replace` (multi-line, omit `<line>| `, empty `old` creates only with existing parent; no echo `ec_ws_read`/`ec_diff`; final scope `ec_diff(statOnly:true)`)",
               ]),
           "`ec_diff`",
           "`ec_verify`(`files`)",

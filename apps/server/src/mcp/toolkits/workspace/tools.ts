@@ -182,7 +182,8 @@ export const WorkspaceToolkit = Toolkit.make(
   workspaceTool("ec_ws_replace", {
     title: "Replace text",
     mutation: true,
-    description: "Text(no bin); empty old: create-only,existing parent",
+    description:
+      "Text(no bin); empty old: create-only,existing parent. Echoes exact hunk(<=60,+/-3); do not call ec_ws_read/ec_diff to re-verify echoed lines; use ec_diff(statOnly:true) for final scope.",
     parameters: {
       root: WorkspaceRoot,
       path: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000)),

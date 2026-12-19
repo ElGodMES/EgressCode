@@ -43,9 +43,9 @@ import { toHostDrivePath } from "./hostDrivePath.ts";
 
 const PROJECT_READ_FILE_MAX_BYTES = 1024 * 1024;
 const WORKSPACE_REPLACE_MAX_FILE_BYTES = 32 * 1024 * 1024;
-const REPLACE_EXCERPT_RADIUS = 80;
+export const WORKSPACE_REPLACE_MAX_HUNK_LINES = 60;
+const REPLACE_CONTEXT_LINES = 3;
 const REPLACE_LINE_DRIFT_WINDOW = 5;
-const REPLACE_MULTILINE_LINE_MAX_CHARS = 240;
 const REPLACE_ERROR_LINE_MAX_CHARS = 200;
 
 const normalizeLineEndings = (text: string): string =>
@@ -207,9 +207,12 @@ export interface WorkspaceReplaceTextResult {
   readonly endLine: number;
   readonly removedLines: number;
   readonly addedLines: number;
-  /** The edited lines' text clipped for preview, before and after. */
+  /** Full untruncated edited lines when removedLines + addedLines <= WORKSPACE_REPLACE_MAX_HUNK_LINES. */
   readonly before: string;
   readonly after: string;
+  /** Up to 3 unchanged lines immediately before and after the edited hunk. */
+  readonly contextBefore: ReadonlyArray<string>;
+  readonly contextAfter: ReadonlyArray<string>;
   readonly changed: boolean;
 }
 
@@ -1056,20 +1059,17 @@ export const make = Effect.gen(function* () {
       input.newText === ""
         ? []
         : normalizeLineEndings(input.newText).replace(/\n$/, "").split("\n");
-    const result = {
+    const emitHunk = lines.length <= WORKSPACE_REPLACE_MAX_HUNK_LINES;
+    const result: WorkspaceReplaceTextResult = {
       relativePath: input.relativePath,
       line: 1,
       endLine: Math.max(1, lines.length),
       removedLines: 0,
       addedLines: lines.length,
       before: "",
-      after: lines
-        .map((line) =>
-          line.length > REPLACE_MULTILINE_LINE_MAX_CHARS
-            ? line.slice(0, REPLACE_MULTILINE_LINE_MAX_CHARS) + "..."
-            : line,
-        )
-        .join("\n"),
+      after: emitHunk ? lines.join("\n") : "",
+      contextBefore: [],
+      contextAfter: [],
       changed: true,
     };
     return {
@@ -1344,29 +1344,6 @@ export const make = Effect.gen(function* () {
     const removedLines = beforeLines.length;
     const addedLines = afterLines.length;
 
-    let before: string;
-    let after: string;
-    if (removedLines === 1 && addedLines === 1) {
-      const excerpt = (text: string, matchOffset: number, matchLength: number) =>
-        text.slice(
-          Math.max(0, matchOffset - REPLACE_EXCERPT_RADIUS),
-          Math.min(text.length, matchOffset + matchLength + REPLACE_EXCERPT_RADIUS),
-        );
-      const oldSpanLength = normOld.endsWith("\n") ? normOld.length - 1 : normOld.length;
-      const newSpanLength = effectiveNormNew.endsWith("\n")
-        ? effectiveNormNew.length - 1
-        : effectiveNormNew.length;
-      before = excerpt(beforeLines[0]!, prefixOnFirstLine.length, oldSpanLength);
-      after = excerpt(afterLines[0]!, prefixOnFirstLine.length, newSpanLength);
-    } else {
-      const clipLine = (text: string) =>
-        text.length > REPLACE_MULTILINE_LINE_MAX_CHARS
-          ? `${text.slice(0, REPLACE_MULTILINE_LINE_MAX_CHARS)}...`
-          : text;
-      before = beforeLines.map(clipLine).join("\n");
-      after = afterLines.map(clipLine).join("\n");
-    }
-
     if (normOld === effectiveNormNew) {
       return {
         relativePath: target.relativePath,
@@ -1374,10 +1351,30 @@ export const make = Effect.gen(function* () {
         endLine,
         removedLines,
         addedLines,
-        before,
-        after,
+        before: "",
+        after: "",
+        contextBefore: [],
+        contextAfter: [],
         changed: false,
       };
+    }
+
+    const emitHunk = removedLines + addedLines <= WORKSPACE_REPLACE_MAX_HUNK_LINES;
+    const before = emitHunk ? beforeLines.join("\n") : "";
+    const after = emitHunk ? afterLines.join("\n") : "";
+    const contextBefore: string[] = [];
+    const contextAfter: string[] = [];
+    if (emitHunk) {
+      const contextBeforeStart = Math.max(1, matchedLine - REPLACE_CONTEXT_LINES);
+      for (let lineNo = contextBeforeStart; lineNo < matchedLine; lineNo += 1) {
+        const idx = lineNo - 1;
+        contextBefore.push(normBody.slice(lineStarts[idx]!, lineContentEnds[idx]!));
+      }
+      const contextAfterEnd = Math.min(lineCount, endLine + REPLACE_CONTEXT_LINES);
+      for (let lineNo = endLine + 1; lineNo <= contextAfterEnd; lineNo += 1) {
+        const idx = lineNo - 1;
+        contextAfter.push(normBody.slice(lineStarts[idx]!, lineContentEnds[idx]!));
+      }
     }
 
     const encodedNew =
@@ -1428,6 +1425,8 @@ export const make = Effect.gen(function* () {
       addedLines,
       before,
       after,
+      contextBefore,
+      contextAfter,
       changed: true,
     };
   }, withMutation);
