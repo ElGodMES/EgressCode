@@ -110,7 +110,7 @@ import { checklistDelegationHeadroom, parseReviewVerdict } from "./mcp/reviewDel
 import { unavailable } from "./mcp/threadAccess.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ThreadManagementService from "./orchestration-v2/ThreadManagementService.ts";
-import { captureCheckoutRevision } from "./review/checkoutRevision.ts";
+import { captureCheckoutRevision, captureDirtyFingerprints } from "./review/checkoutRevision.ts";
 import { GitVcsDriver } from "./vcs/GitVcsDriver.ts";
 import {
   candidateReplayChecksPassed,
@@ -809,6 +809,7 @@ const decodeCheckoutAttemptState = Schema.decodeUnknownOption(CheckoutAttemptSta
 interface ChecklistItemSidecarMeta {
   readonly checkoutAttempt?: CheckoutAttemptState;
   readonly checkoutPinned?: true;
+  readonly initialDirtyFiles?: ReadonlyArray<string>;
   readonly capDecisionReceipts?: typeof CapDecisionReceipts.Type;
   readonly status?: "blocked" | "failed" | undefined;
   readonly parentId?: string | undefined;
@@ -1133,7 +1134,15 @@ function decodeChecklistMetaJson(
     if (strict && record.checkoutPinned !== undefined && record.checkoutPinned !== true) {
       throw new Error(`Invalid checkout pin metadata for checklist item ${id}.`);
     }
+    const initialDirtyFiles = record.initialDirtyFiles;
+    const validBaseline =
+      Array.isArray(initialDirtyFiles) &&
+      initialDirtyFiles.every((key) => typeof key === "string" && /^[a-f0-9]{64}$/.test(key));
+    if (strict && initialDirtyFiles !== undefined && !validBaseline) {
+      throw new Error(`Invalid checkout baseline for checklist item ${id}.`);
+    }
     const entry: ChecklistItemSidecarMeta = {
+      ...(validBaseline ? { initialDirtyFiles } : {}),
       ...(record.checkoutPinned === true ? { checkoutPinned: true } : {}),
       ...(Option.isSome(checkoutAttempt) ? { checkoutAttempt: checkoutAttempt.value } : {}),
       ...(Option.isSome(candidateSource) ? { candidateSource: candidateSource.value } : {}),
@@ -1174,6 +1183,7 @@ function encodeChecklistMetaJson(meta: ReadonlyMap<string, ChecklistItemSidecarM
     const cleaned: ChecklistItemSidecarMeta = {
       ...(entry.checkoutAttempt !== undefined ? { checkoutAttempt: entry.checkoutAttempt } : {}),
       ...(entry.checkoutPinned === true ? { checkoutPinned: true } : {}),
+      ...(entry.initialDirtyFiles ? { initialDirtyFiles: entry.initialDirtyFiles } : {}),
       ...(entry.candidateSource !== undefined ? { candidateSource: entry.candidateSource } : {}),
       ...(entry.candidateSourceAdoption !== undefined
         ? { candidateSourceAdoption: entry.candidateSourceAdoption }
@@ -2012,6 +2022,7 @@ const readTeamChecklistUnlocked = Effect.fn("TeamScratchpadStore.readTeamCheckli
       readonly strict?: boolean;
       readonly candidateItemId?: string;
       readonly projectEvidence?: boolean;
+      readonly baselineItemId?: string;
     },
   ) {
     yield* assertConfinedTeamFile(scope.dir, scope.checklistPath);
@@ -2030,8 +2041,13 @@ const readTeamChecklistUnlocked = Effect.fn("TeamScratchpadStore.readTeamCheckli
         ? undefined
         : sidecar.meta.get(options.candidateItemId);
     const { candidateSource, candidateSourceAdoption, candidateIndex } = candidateMeta ?? {};
+    const initialDirtyFiles =
+      options?.baselineItemId === undefined
+        ? undefined
+        : sidecar.meta.get(options.baselineItemId)?.initialDirtyFiles;
     return {
       ...buildChecklistResult(scope.checklistPath, current.raw, merged, sidecar.raw),
+      ...(initialDirtyFiles ? { initialDirtyFiles } : {}),
       ...(candidateSource !== undefined ? { candidateSource } : {}),
       ...(candidateSourceAdoption !== undefined ? { candidateSourceAdoption } : {}),
       ...(options?.candidateItemId === undefined
@@ -2696,7 +2712,7 @@ function validateExtendedChecklistDagAndGates(input: {
           !checkoutReady
         ) {
           return verificationEvidenceRejection(
-            `Cannot complete checklist item '${item.id}' without current integrated checkout verification.`,
+            `Cannot complete checklist item '${item.id}' without current integrated checkout verification. Run ec_verify_diff from the lead checkout with only checklistItemId '${item.id}'. Resolve any failures and retry completion after a current pass.`,
           );
         }
         if (
@@ -4560,8 +4576,31 @@ const runTeamChecklistMutation = Effect.fn("TeamScratchpadStore.runTeamChecklist
             nextSidecar.delete(id);
           }
         }
+        // Never rebaseline an existing item on retry, replan or restoration.
+        const newPins = nextChecklist.filter(
+          ({ id }) => checkoutPinnedItemIds.has(id) && !prevById.has(id) && !sidecar.meta.has(id),
+        );
+        let baseline: ReadonlyArray<string> | undefined;
+        if (newPins.length > 0) {
+          const git = yield* Effect.serviceOption(GitVcsDriver);
+          const root = yield* resolveTeamCheckoutDestination(scope);
+          if (root !== undefined && Option.isSome(git)) {
+            const dirty = yield* captureDirtyFingerprints(git.value.execute, root);
+            if (dirty && dirty.size > 0 && dirty.size <= 4096) {
+              baseline = [...dirty.values()];
+            }
+          }
+        }
+        const newIds = new Set(newPins.map(({ id }) => id));
         for (const id of checkoutPinnedItemIds) {
-          nextSidecar.set(id, { ...nextSidecar.get(id), checkoutPinned: true });
+          const initialDirtyFiles = newIds.has(id)
+            ? baseline
+            : sidecar.meta.get(id)?.initialDirtyFiles;
+          nextSidecar.set(id, {
+            ...nextSidecar.get(id),
+            checkoutPinned: true,
+            ...(initialDirtyFiles ? { initialDirtyFiles } : {}),
+          });
         }
         for (const { id } of nextChecklist) {
           const meta = nextSidecar.get(id);
@@ -5372,6 +5411,7 @@ const recordChecklistVerificationAttemptWithCandidate = Effect.fn(
       const nextStatus = nextTripped ? ("blocked" as const) : prevMeta?.status;
       const nextMeta: ChecklistItemSidecarMeta = {
         ...(prevMeta?.checkoutPinned === true ? { checkoutPinned: true } : {}),
+        ...(prevMeta?.initialDirtyFiles ? { initialDirtyFiles: prevMeta.initialDirtyFiles } : {}),
         ...(checkoutAttempt === undefined
           ? {}
           : {

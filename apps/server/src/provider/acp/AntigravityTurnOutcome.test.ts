@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Windows junctions need an explicit link type.
+import * as NodeFSP from "node:fs/promises";
 import * as NodeSqlite from "node:sqlite";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -7,6 +9,8 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import type { OrchestrationV2ProviderFailure } from "@egresscode/contracts";
+
+import * as HostProcess from "@egresscode/shared/HostProcess";
 
 import { watchAntigravityPromptOutcome } from "./AntigravityTurnOutcome.ts";
 
@@ -72,11 +76,15 @@ describe("watchAntigravityPromptOutcome", () => {
       const turn = (
         steps: ReadonlyArray<readonly [number, Uint8Array]>,
         result: EffectAcpSchema.PromptResponse = { stopReason: "end_turn" },
+        assistantText = "",
       ) =>
         Effect.gen(function* () {
           const check = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
           appendSteps(steps);
-          return yield* check(result);
+          return yield* check(result, {
+            assistantText,
+            hasToolCalls: steps.some(([type]) => type === TOOL),
+          });
         });
       const input = Buffer.from("Run the fixture.");
       const reply = Buffer.from("FIXTURE_OK");
@@ -138,6 +146,40 @@ describe("watchAntigravityPromptOutcome", () => {
           code: "INVALID_ARGUMENT",
           retryable: false,
         }),
+      );
+      const warning = "\n⚠ INVALID_ARGUMENT (code 400): Request contains an invalid argument.\n";
+      const generic = errorPayload("Request failed.");
+      for (const error of [generic, INVALID_ARGUMENT_ERROR, errorPayload(warning)]) {
+        const outcome = yield* turn(
+          [
+            [USER_INPUT, input],
+            [TOOL, reply],
+            [ERROR_MESSAGE, error],
+          ],
+          { stopReason: "end_turn" },
+          error === generic ? warning : "",
+        );
+        assert.equal(outcome?.failure.code, "INVALID_ARGUMENT");
+        assert.match(outcome!.failure.message, /400.*fresh Antigravity session/);
+        assert.isTrue(outcome?.failure.retryable);
+        assert.equal(outcome?.threadDisposition, "broken");
+      }
+      assert.isUndefined(
+        yield* turn(
+          [
+            [TOOL, reply],
+            [PLANNER_RESPONSE, Buffer.from(warning)],
+          ],
+          { stopReason: "end_turn" },
+          warning,
+        ),
+      );
+      assert.equal(
+        (yield* turn([
+          [TOOL, reply],
+          [ERROR_MESSAGE, generic],
+        ]))?.threadDisposition,
+        "reusable",
       );
       // A saved thinking block without a valid signature fails every later prompt.
       for (const error of [MISSING_SIGNATURE_ERROR, INVALID_SIGNATURE_ERROR]) {
@@ -206,19 +248,27 @@ describe("watchAntigravityPromptOutcome", () => {
         }
       };
 
-      // own.db links to a peer session; the peer's new error step is not this turn's.
+      // Windows permits directory junctions without the file symlink privilege.
       append(peer, USER_INPUT, Buffer.from("peer"));
-      yield* fs.symlink(
-        path.join(conversations, `${peer}.db`),
-        path.join(conversations, `${own}.db`),
-      );
-      const linked = yield* watchAntigravityPromptOutcome(profileDirectory, own);
+      const linkedProfile = yield* fs.makeTempDirectoryScoped();
+      const linkedDir = path.join(linkedProfile, "antigravity-acp", "conversations");
+      const junction = (yield* HostProcess.Platform) === "win32";
+      if (junction) {
+        yield* fs.makeDirectory(path.dirname(linkedDir), { recursive: true });
+        yield* Effect.promise(() => NodeFSP.symlink(conversations, linkedDir, "junction"));
+      } else {
+        yield* fs.makeDirectory(linkedDir, { recursive: true });
+        yield* fs.symlink(
+          path.join(conversations, `${peer}.db`),
+          path.join(linkedDir, `${own}.db`),
+        );
+      }
+      const linked = yield* watchAntigravityPromptOutcome(linkedProfile, junction ? peer : own);
       append(peer, ERROR_MESSAGE, QUOTA_ERROR);
       assert.isUndefined(yield* linked({ stopReason: "end_turn" }));
       assert.equal((yield* linked({ stopReason: "refusal" }))?.failure.class, "usage_limit");
 
       // An unreadable log gives no evidence, but the agent's typed refusal still fails the turn.
-      yield* fs.remove(path.join(conversations, `${own}.db`));
       yield* fs.writeFileString(path.join(conversations, `${own}.db`), "not a database");
       const corrupt = yield* watchAntigravityPromptOutcome(profileDirectory, own);
       assert.isUndefined(yield* corrupt({ stopReason: "end_turn" }));

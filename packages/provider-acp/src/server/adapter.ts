@@ -695,7 +695,10 @@ export interface AcpAdapterV2Flavor {
   readonly watchPromptOutcome?: (
     sessionId: string,
   ) => Effect.Effect<
-    (result: EffectAcpSchema.PromptResponse) => Effect.Effect<AcpPromptOutcomeFailure | undefined>
+    (
+      result: EffectAcpSchema.PromptResponse,
+      turn: { readonly assistantText: string; readonly hasToolCalls: boolean },
+    ) => Effect.Effect<AcpPromptOutcomeFailure | undefined>
   >;
   readonly requiresSignIn?: (cause: unknown) => boolean;
   /**
@@ -2023,6 +2026,7 @@ interface ActiveAcpTurn {
   consumedPromptMessageId?: string;
   readonly user: ActiveTextStream;
   readonly assistant: ActiveTextStream;
+  lastAssistantText?: string;
   readonly reasoning: ActiveTextStream;
   providerRetry?:
     | {
@@ -3775,6 +3779,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const segment = stream.current;
           if (segment === null) return;
           yield* emitTextSegment(context, kind, true);
+          if (kind === "assistant" && flavor.watchPromptOutcome !== undefined) {
+            context.lastAssistantText = segment.text;
+          }
           if (segment.sourceMessageId !== null) {
             stream.closedNamedSegments.set(segment.sourceMessageId, segment);
           } else if (segment.text.trim().length > 0) {
@@ -10028,7 +10035,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     result.stopReason === "error" ||
                     result.stopReason === "cancelled"
                       ? undefined
-                      : yield* settle.checkPromptOutcome(result);
+                      : yield* settle.checkPromptOutcome(result, {
+                          assistantText:
+                            context.assistant.current?.text ?? context.lastAssistantText ?? "",
+                          hasToolCalls: context.tools.size > 0,
+                        });
                   if (hiddenFailure !== undefined) {
                     yield* Ref.set(runtimeRestartRequired, true);
                   }

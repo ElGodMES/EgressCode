@@ -323,7 +323,10 @@ describe("ReviewVerificationService", () => {
       yield* runGit(["init"]);
       const source = path.join(workspaceRoot, "source.txt");
       yield* fs.writeFileString(source, "old\n");
-      yield* runGit(["add", "--", "source.txt"]);
+      const tracked = path.join(workspaceRoot, "tracked.txt");
+      const untracked = path.join(workspaceRoot, "untracked.test.ts");
+      yield* fs.writeFileString(tracked, "original\n");
+      yield* runGit(["add", "--", "source.txt", "tracked.txt"]);
       yield* runGit([
         "-c",
         "user.name=Test",
@@ -336,6 +339,12 @@ describe("ReviewVerificationService", () => {
       const baseSha = (yield* runGit(["rev-parse", "HEAD"])).stdout.trim();
       yield* fs.writeFileString(source, "new\n");
       const lead = ThreadId.make("thread:checkout-lead");
+      yield* fs.writeFileString(tracked, "existing edit\n");
+      yield* fs.writeFileString(untracked, "existing file\n");
+      const leadLayer = Layer.mock(ThreadManagement.ThreadManagementService)({
+        getThreadShell: () =>
+          Effect.succeed({ ...liveThreadShell(lead), worktreePath: workspaceRoot }),
+      });
       const itemId = "integrated-checkout";
       const command = 'node -e "process.exit(0)"';
       const teamScope = yield* teamScratchpadScope(lead).pipe(Effect.provide(config));
@@ -350,7 +359,7 @@ describe("ReviewVerificationService", () => {
             verifyCmd: command,
           },
         ],
-      });
+      }).pipe(Effect.provide(leadLayer), Effect.provideService(GitVcsDriver.GitVcsDriver, git));
 
       const originalReceipt = {
         id: "rcpt-checkout-coder",
@@ -430,6 +439,8 @@ describe("ReviewVerificationService", () => {
         assert.strictEqual(full.checkoutEvidence?.freshness, "current");
         assert.strictEqual(full.checkoutEvidence?.baseSha, baseSha);
         assert.strictEqual(full.candidateReceipt, undefined);
+        assert.strictEqual(full.checkoutEvidence?.outcome, "passed");
+        assert.isFalse(full.checks.some((c) => c.source === "test" && c.status !== "skipped"));
         for (const change of ["bytes", "reappeared", "destination", "disappeared"] as const) {
           inventoryCount = 0;
           onInventory = (count) =>
@@ -535,10 +546,9 @@ describe("ReviewVerificationService", () => {
           (yield* run("scoped", { scopedOnly: true })).checkoutEvidence,
           undefined,
         );
-        assert.strictEqual(
-          (yield* run("override", { verifyCmd: command })).checkoutEvidence,
-          undefined,
-        );
+        const override = yield* run("override", { verifyCmd: command });
+        assert.strictEqual(override.checkoutEvidence, undefined);
+        assert.strictEqual(override.status, "passed");
 
         duringCheck = fs.writeFileString(source, "alt\n").pipe(Effect.orDie);
         const changed = yield* run("changed");
@@ -609,14 +619,7 @@ describe("ReviewVerificationService", () => {
           id: itemId,
           status: "completed",
           enforceEvidenceGate: true,
-        }).pipe(
-          Effect.provide(
-            Layer.mock(ThreadManagement.ThreadManagementService)({
-              getThreadShell: () =>
-                Effect.succeed({ ...liveThreadShell(lead), worktreePath: workspaceRoot }),
-            }),
-          ),
-        );
+        }).pipe(Effect.provide(leadLayer));
         yield* recordTeamCompletionReceipt(
           teamScope,
           {
@@ -664,9 +667,19 @@ describe("ReviewVerificationService", () => {
           (yield* Effect.flip(closeWithGit)).message,
           /without current integrated checkout/,
         );
+        yield* fs.writeFileString(untracked, "later edit\n");
+        yield* runGit(["add", "--", "tracked.txt"]);
         const reopened = yield* run("sibling-reopened");
         assert.strictEqual(reopened.status, "failed");
-        assert.match(JSON.stringify(reopened), /outside checklist item/);
+        assert.deepEqual(
+          reopened.diagnostics
+            .filter((d) => d.code === "out_of_scope_file")
+            .map((d) => d.file)
+            .sort(),
+          ["checklist.md", "tracked.txt", "untracked.test.ts"],
+        );
+        yield* runGit(["restore", "--staged", "tracked.txt"]);
+        yield* fs.writeFileString(untracked, "existing file\n");
 
         yield* setSiblingStatus("completed");
         duringCheck = setSiblingStatus("in_progress").pipe(

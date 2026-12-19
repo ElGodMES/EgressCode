@@ -19,6 +19,8 @@ const ERROR_STEP_TYPE = 17;
 const MAX_ERROR_PAYLOAD_BYTES = 16_384;
 // The Go harness's rendering of a Google API error, as the agent's api_errors.py reads it.
 const API_ERROR = /Error (\d{3}), Message: (.+?), Status: ([A-Z_]+)/s;
+const INVALID_ARGUMENT_MESSAGE = "Request contains an invalid argument.";
+const INVALID_ARGUMENT_NOTICE = `INVALID_ARGUMENT (code 400): ${INVALID_ARGUMENT_MESSAGE}`;
 const QUOTA_EXHAUSTED = /\breason:QUOTA_EXHAUSTED\b/;
 // Claude rejects a saved thinking block without a valid signature. It sits in the native
 // history, so every later prompt to that session fails the same way.
@@ -40,6 +42,11 @@ const GO_DURATION_UNIT_MS: Record<string, number> = {
   h: 3_600_000,
 };
 const NATIVE_SESSION_ID = /^[\w-]+$/;
+
+interface PromptActivity {
+  readonly assistantText: string;
+  readonly hasToolCalls: boolean;
+}
 
 interface LastStep {
   readonly type: number;
@@ -110,6 +117,7 @@ function turnFailure(
   stopReason: EffectAcpSchema.StopReason,
   step: LastStep | undefined,
   now: DateTime.Utc,
+  activity?: PromptActivity,
 ):
   | {
       readonly failure: OrchestrationV2ProviderFailure;
@@ -149,11 +157,35 @@ function turnFailure(
       threadDisposition: "broken",
     };
   }
+  // Some versions send the specific warning only over ACP. Require a terminal native
+  // error step before trusting that text, and never replay tools from a rejected turn.
+  const invalidArgument =
+    apiError === null
+      ? text.includes(INVALID_ARGUMENT_NOTICE) ||
+        activity?.assistantText.trim().replace(/^⚠\uFE0F? /, "") === INVALID_ARGUMENT_NOTICE
+      : apiError[1] === "400" &&
+        apiError[3] === "INVALID_ARGUMENT" &&
+        apiError[2]?.trim() === INVALID_ARGUMENT_MESSAGE;
+  if (invalidArgument && activity?.hasToolCalls) {
+    return {
+      failure: makeProviderFailure({
+        class: "provider_error",
+        message:
+          "Antigravity rejected the request after tool calls (400 INVALID_ARGUMENT). Your next message starts a fresh Antigravity session with this thread's context.",
+        code: "INVALID_ARGUMENT",
+        retryable: true,
+      }),
+      threadDisposition: "broken",
+    };
+  }
   if (apiError === null) {
     return reusable(
       makeProviderFailure({
         class: "provider_error",
-        message: "Antigravity stopped this turn because of an error.",
+        message: invalidArgument
+          ? INVALID_ARGUMENT_MESSAGE
+          : "Antigravity stopped this turn because of an error.",
+        code: invalidArgument ? "INVALID_ARGUMENT" : null,
       }),
     );
   }
@@ -222,6 +254,7 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
   }
   return Effect.fn("AntigravityTurnOutcome.check")(function* (
     result: EffectAcpSchema.PromptResponse,
+    activity?: PromptActivity,
   ) {
     // The same file as before the prompt, or one this prompt created, still unlinked.
     const after = yield* Effect.tryPromise({
@@ -240,6 +273,6 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
           Effect.orElseSucceed(() => undefined),
         )
       : undefined;
-    return turnFailure(result.stopReason, step, yield* DateTime.now);
+    return turnFailure(result.stopReason, step, yield* DateTime.now, activity);
   });
 });

@@ -100,7 +100,7 @@ import {
   type SealedSnapshot,
   type SnapshotSelectionBinding,
 } from "./candidateSnapshot.ts";
-import { captureCheckoutRevision } from "./checkoutRevision.ts";
+import { captureCheckoutRevision, capturePinnedCheckout } from "./checkoutRevision.ts";
 import {
   isChangedFileInChecklistScope,
   scanForbiddenDiffPatterns,
@@ -2728,6 +2728,7 @@ export const make = Effect.gen(function* () {
       readonly baseRef?: string;
       readonly base?: ResolvedDiffBase | undefined;
       readonly scopedPaths?: ReadonlyArray<string> | undefined;
+      readonly unchanged?: ReadonlySet<string> | undefined;
       readonly linkedItem?: LinkedChecklistItemSnapshot | undefined;
     }) {
       const { effectiveRoot, linkedItem, scopedPaths } = params;
@@ -3114,7 +3115,7 @@ export const make = Effect.gen(function* () {
           changedFiles: [
             ...trackedFiles,
             ...untrackedFiles.map((file) => file.replace(/\/+$/, "")),
-          ],
+          ].filter((file) => !params.unchanged?.has(file)),
           root: effectiveRoot,
           platform,
           ...(linkedItem?.files !== undefined ? { allowedFiles: linkedItem.files } : {}),
@@ -3162,8 +3163,12 @@ export const make = Effect.gen(function* () {
 
     let linkedItem: LinkedChecklistItemSnapshot | undefined = options?.checklistItem;
     let storedItem: TeamScratchpadChecklistItem | undefined;
+    let initialDirtyFiles: ReadonlyArray<string> | undefined;
     if (teamScope !== undefined && checklistItemId !== undefined) {
-      const checklist = yield* readTeamChecklist(teamScope, { projectEvidence: false }).pipe(
+      const checklist = yield* readTeamChecklist(teamScope, {
+        projectEvidence: false,
+        baselineItemId: checklistItemId,
+      }).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
         Effect.orElseSucceed(() => undefined),
@@ -3171,6 +3176,7 @@ export const make = Effect.gen(function* () {
       const matched = checklist?.items.find((entry) => entry.id === checklistItemId);
       if (matched !== undefined) {
         storedItem = matched;
+        initialDirtyFiles = checklist?.initialDirtyFiles;
         const hostPlatform = yield* HostProcess.Platform;
         const siblingExemptFiles = computeSiblingExemptFiles(
           matched,
@@ -3197,6 +3203,7 @@ export const make = Effect.gen(function* () {
       isIndependentReviewer,
       linkedItem,
       storedItem,
+      initialDirtyFiles,
       callerThreadId,
       isolation: options?.isolation,
     };
@@ -3579,7 +3586,12 @@ export const make = Effect.gen(function* () {
             return { ...attempt, token };
           }),
         );
-        const revision = yield* provideStore(captureCheckoutRevision(git.execute, leaderRoot));
+        const { revision, unchanged } = yield* capturePinnedCheckout(
+          git.execute,
+          leaderRoot,
+          pinnedBase,
+          protocolContext.initialDirtyFiles,
+        );
         const revalidateEvidence = (
           evidence: NonNullable<ReviewVerifyDiffResult["checkoutEvidence"]>,
         ) =>
@@ -3617,6 +3629,7 @@ export const make = Effect.gen(function* () {
           isActive,
           record,
           revision,
+          unchanged,
           baseSha: pinnedBase,
           command: pinnedCmd,
         };
@@ -3628,13 +3641,35 @@ export const make = Effect.gen(function* () {
         hasExplicitPaths,
       );
       const { effectiveRoot } = diffWorkspace;
+      const unchanged =
+        checkoutAttempt !== undefined
+          ? checkoutAttempt.unchanged
+          : protocolContext.initialDirtyFiles && pinnedBase && effectiveRoot === leaderRoot
+            ? (yield* capturePinnedCheckout(
+                git.execute,
+                effectiveRoot,
+                pinnedBase,
+                protocolContext.initialDirtyFiles,
+                "scope",
+              )).unchanged
+            : undefined;
+      const platform = yield* HostProcess.Platform;
       const targetFiles =
         explicitPaths !== undefined
           ? explicitPaths.flatMap((entry) => {
               const rel = toWorkspaceRelativePosixPath(effectiveRoot, entry);
               return rel === undefined || rel === "" ? [] : [rel];
             })
-          : diffWorkspace.planningFiles;
+          : diffWorkspace.planningFiles.filter(
+              (file) =>
+                !unchanged?.has(file) ||
+                isChangedFileInChecklistScope(
+                  file,
+                  linkedItem?.files ?? [],
+                  effectiveRoot,
+                  platform,
+                ),
+            );
       const useScopedDiagnostics = input.scopedOnly ?? hasExplicitPaths;
       const scopedFiles = useScopedDiagnostics ? targetFiles : undefined;
       const fallbackFile = targetFiles[0] ?? "";
@@ -3648,7 +3683,6 @@ export const make = Effect.gen(function* () {
         linkedItem?.files !== undefined && linkedItem.files.length > 0
           ? linkedItem.files
           : undefined;
-      const platform = yield* HostProcess.Platform;
 
       type ParallelVerifySource = "typecheck" | "lint" | "test";
       interface ParallelStageOutcome {
@@ -4174,6 +4208,7 @@ export const make = Effect.gen(function* () {
         ...diffWorkspace,
         ...(input.baseRef !== undefined ? { baseRef: input.baseRef } : {}),
         scopedPaths: linkedItem === undefined ? explicitPaths : undefined,
+        unchanged,
         linkedItem,
       });
       const scopedChecksStatus = completedChecks.some((check) => check.status === "failed")
