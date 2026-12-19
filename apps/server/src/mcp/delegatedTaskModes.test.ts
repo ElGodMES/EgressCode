@@ -3,6 +3,7 @@ import {
   ALL_BUILT_IN_AGENT_ROLES,
   DEFAULT_AGENT_ROLES,
   PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS,
+  PRE_CODER_100_CALL_TEAM_ROLE_PROMPTS,
   PREVIOUS_TEAM_ROLE_PROMPTS,
   PRIOR_TEAM_ROLE_PROMPTS,
   NodeId,
@@ -137,12 +138,12 @@ it.each(["general", "implementation", "planner", "inspector"] as const)(
 );
 
 it.each([
-  ["planner", "planner"],
-  ["implementation", "coder"],
-  ["review", "reviewer"],
+  ["planner", "planner", 50],
+  ["implementation", "coder", 100],
+  ["review", "reviewer", 50],
 ] as const)(
-  "delivers the unified 50 tool-call stop ceiling without 10/14 conflicts for %s",
-  (role, roleId) => {
+  "delivers the role-appropriate tool-call stop ceiling without 10/14 conflicts for %s",
+  (role, roleId, toolCallLimit) => {
     const task = "Inspect and report.";
     const brief = DEFAULT_AGENT_ROLES.find((entry) => entry.id === roleId)?.prompt;
     expect(brief).toBeDefined();
@@ -153,12 +154,67 @@ it.each([
         { role, task },
         { preinjectedRootContext, configuredRoleBrief: brief },
       );
-      expect(prompt).toMatch(/80% budget or 50 tool calls, whichever comes first/);
-      expect(prompt).toMatch(/80% of token budget .* or 50 tool calls, whichever comes first/);
+      if (role === "implementation") {
+        expect(prompt).toMatch(
+          /80% budget, 100 tool calls for Coder \(implementation\/implementer\), or 50 for other roles, whichever comes first/,
+        );
+        expect(prompt).not.toMatch(/or 50 tool calls/);
+      } else {
+        expect(prompt).toMatch(/80% budget or 50 tool calls, whichever comes first/);
+      }
+      expect(prompt).toMatch(
+        new RegExp(`80% of token budget .* or ${toolCallLimit} tool calls, whichever comes first`),
+      );
       expect(prompt).not.toMatch(/\b(?:10|14) tool calls/);
     }
   },
 );
+
+it("upgrades resumed stock pre-100 Coder configuredRoleBrief while preserving custom and non-Coder briefs", () => {
+  const task = "Resume the assigned fix.";
+  const oldCoderBrief = PRE_CODER_100_CALL_TEAM_ROLE_PROMPTS.coder;
+  const currentCoderBrief = DEFAULT_AGENT_ROLES.find((entry) => entry.id === "coder")!.prompt!;
+  const customCoderBrief = `${oldCoderBrief} Preserve custom team policy.`;
+  const workspace =
+    '<preinjected_workspace_context root="/repo">rules</preinjected_workspace_context>';
+
+  for (const preinjectedRootContext of [undefined, workspace]) {
+    for (const input of [
+      { role: "implementation" as const, task },
+      { teammateId: "coder", task },
+      { resolvedSpecialistRole: "implementer" as const, task },
+    ]) {
+      const prompt = taskPrompt(input, {
+        preinjectedRootContext,
+        configuredRoleBrief: `  ${oldCoderBrief}\n`,
+      });
+      expect(prompt).toContain(`<role_brief>\n${currentCoderBrief}\n</role_brief>`);
+      expect(prompt).not.toContain(oldCoderBrief);
+      expect(prompt).not.toMatch(/or 50 tool calls/);
+    }
+
+    const customPrompt = taskPrompt(
+      { role: "implementation", task, configuredRoleBrief: customCoderBrief },
+      { preinjectedRootContext },
+    );
+    expect(customPrompt).toContain(`<role_brief>\n${customCoderBrief}\n</role_brief>`);
+    expect(customPrompt).not.toContain(currentCoderBrief);
+
+    const reviewerPrompt = taskPrompt(
+      { role: "review", task },
+      { preinjectedRootContext, configuredRoleBrief: oldCoderBrief },
+    );
+    expect(reviewerPrompt).toContain(`<role_brief>\n${oldCoderBrief}\n</role_brief>`);
+    expect(reviewerPrompt).not.toContain(currentCoderBrief);
+
+    const plannerPrompt = taskPrompt(
+      { role: "planner", task },
+      { preinjectedRootContext, configuredRoleBrief: oldCoderBrief },
+    );
+    expect(plannerPrompt).toContain(`<role_brief>\n${oldCoderBrief}\n</role_brief>`);
+    expect(plannerPrompt).not.toContain(currentCoderBrief);
+  }
+});
 
 describe("candidate-only reviewer verdict guidance", () => {
   const target = "a".repeat(64);

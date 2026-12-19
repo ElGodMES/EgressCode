@@ -3,6 +3,7 @@ import {
   BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS,
   DEFAULT_AGENT_ROLES,
   PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS,
+  PRE_CODER_100_CALL_TEAM_ROLE_PROMPTS,
   PREVIOUS_TEAM_ROLE_PROMPTS,
   type ModelSelection,
   ProviderInstanceId,
@@ -1153,7 +1154,7 @@ User request:`;
     expect(leadPrompt).toMatch(/no transcripts/i);
     expect(leadPrompt).toMatch(/<=3 disjoint items/i);
     expect(leadPrompt).toMatch(
-      /80% budget \(200,000\/250,000\) or 50 tool calls, whichever comes first/i,
+      /80% budget \(200,000\/250,000\), 100 tool calls for Coder, or 50 for others, whichever comes first/i,
     );
     expect(leadPrompt).not.toMatch(/\b(?:10|14)\b.*(?:Planner|Coder|Reviewer|tool)/i);
     expect(leadPrompt).toMatch(/never switch providers/i);
@@ -1222,12 +1223,27 @@ User request:`;
     expect(followUp).toMatch(/latest Coder `handoffTaskIds`/i);
     expect(followUp).toMatch(/fresh verdict for advisory-only FAIL/i);
 
+    const priorCoder100OrchestratorProse =
+      PRE_CODER_100_CALL_TEAM_ROLE_PROMPTS.orchestrator.replace(
+        / Follow the SIM memory and branch-isolation rules\.$/u,
+        "",
+      );
     const outgoingOrchestratorProse = PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS.orchestrator.replace(
       / Follow the SIM memory and branch-isolation rules\.$/u,
       "",
     );
     const simFooter = `SIM memory: reuse evidence lessons; log cause/rationale/prediction/observation/model/domain on recurring fixes. Manual global promotion; reviewers/read-only never write memory. ${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS}`;
     const request = "Preserve queued request across outgoing lead prompt update.";
+    expect(
+      initialAgentTeamRequest(
+        `You are leading an agent team.\n\n${priorCoder100OrchestratorProse}\n\nUser request:\n${request}`,
+      ),
+    ).toBe(request);
+    expect(
+      initialAgentTeamRequest(
+        `You are leading an agent team.\n\n${priorCoder100OrchestratorProse}\n\n${simFooter}\n\nUser request:\n${request}`,
+      ),
+    ).toBe(request);
     expect(
       initialAgentTeamRequest(
         `You are leading an agent team.\n\n${outgoingOrchestratorProse}\n\nUser request:\n${request}`,

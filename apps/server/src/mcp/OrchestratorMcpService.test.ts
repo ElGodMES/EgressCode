@@ -44,9 +44,11 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
   TurnItemId,
+  type OrchestrationV2Run,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2StoredEvent,
   type OrchestrationV2Subagent,
+  type OrchestrationV2ThreadLaunchWorkspaceStrategy,
   type OrchestrationV2ThreadProjection,
   type ServerProvider,
   ServerSettings as ServerSettingsContract,
@@ -149,6 +151,7 @@ import {
   reserveTeamFiles,
   sealTeamWorktreeReceipt,
   teamScratchpadScope,
+  type TeamDelegatedTaskContext,
 } from "../teamScratchpadStore.ts";
 import { settleProjectedTeamDelegatedTask } from "../teamTaskLifecycle.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
@@ -34772,6 +34775,794 @@ describe("OrchestratorMcpService managed worktree receipt recovery and RW lock",
               (yield* readTeamDelegatedTaskContext(scratchpadScope, reusedReceiver.taskId))
                 ?.checkpointSharedRoot,
             );
+          }).pipe(
+            Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "accepts shared checkout reuseWorktreeFromTaskId for an owned terminal primary-checkout shared task while preserving managed checkout validation",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const tmp = yield* fs.makeTempDirectoryScoped({
+            prefix: "ec-shared-reuse-",
+          });
+          const workspaceRoot = path.join(tmp, "primary");
+          const additionalRoot = path.join(tmp, "additional");
+          const parentWorktreeDir = path.join(tmp, "parent-wt");
+          const reuseWorktreeDir = path.join(tmp, "reuse-wt");
+          const mainGitDir = path.join(workspaceRoot, ".git");
+          const wtGitDir = path.join(parentWorktreeDir, ".git");
+          const reuseWtGitDir = path.join(reuseWorktreeDir, ".git");
+          yield* fs.makeDirectory(path.join(workspaceRoot, "src"), { recursive: true });
+          yield* fs.makeDirectory(mainGitDir, { recursive: true });
+          yield* fs.makeDirectory(additionalRoot, { recursive: true });
+          yield* fs.makeDirectory(wtGitDir, { recursive: true });
+          yield* fs.makeDirectory(reuseWtGitDir, { recursive: true });
+          yield* fs.writeFileString(
+            path.join(workspaceRoot, "src", "shared.ts"),
+            "export const ok = 1;\n",
+          );
+
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(ServerConfig.layerTest(process.cwd(), { prefix: "ec-sh-r-" })),
+          );
+          const parentThreadId = ThreadId.make("thread:sh-r");
+          const otherParentThreadId = ThreadId.make("thread:sh-r-other");
+          const parentRunId = RunId.make("run:sh-r");
+          const parentNodeId = NodeId.make("node:sh-r");
+          const projectId = ProjectId.make("project:sh-r");
+          const otherProjectId = ProjectId.make("project:sh-r-other");
+          const codexInstanceId = ProviderInstanceId.make("codex");
+          const initialBaseSha = "1111111111111111111111111111111111111111";
+          const followUpBaseSha = "2222222222222222222222222222222222222222";
+          const currentHeadRef = yield* Ref.make(initialBaseSha);
+          const parentWorktreeRef = yield* Ref.make<string | null>(null);
+          const dispatchedRef = yield* Ref.make<
+            Array<{
+              readonly taskId: NodeId;
+              readonly childThreadId: ThreadId;
+              readonly commandId: CommandId;
+              readonly workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
+              readonly childMessage: string;
+            }>
+          >([]);
+          let nextChildOrdinal = 0;
+
+          interface SharedReuseMockTask {
+            readonly id: NodeId;
+            readonly threadId: ThreadId;
+            readonly origin: "app_owned" | "provider_native";
+            readonly childThreadId: ThreadId | null;
+            readonly childProjectId: ProjectId;
+            readonly childParentThreadId: ThreadId | null;
+            readonly childDeletedAt: DateTime.Utc | null;
+            readonly remoteChild?: OrchestrationV2RemoteTaskChild | undefined;
+            readonly prompt: string;
+            readonly worktreePath: string | null;
+            readonly runOverride?: Partial<OrchestrationV2Run> | undefined;
+            summary: string;
+            status: "running" | "completed" | "failed" | "cancelled" | "interrupted";
+          }
+          const tasksRef = yield* Ref.make(new Map<NodeId, SharedReuseMockTask>());
+          const committedByCommandId = new Map<
+            CommandId,
+            { readonly taskId: NodeId; readonly childThreadId: ThreadId; readonly prompt: string }
+          >();
+          const scope: McpInvocationScope = {
+            environmentId: EnvironmentId.make("environment:mcp-shared-reuse"),
+            requestNamespace: "provider-session:mcp-shared-reuse",
+            thread: {
+              threadId: parentThreadId,
+              providerSessionId: "provider-session:mcp-shared-reuse",
+              providerInstanceId: codexInstanceId,
+            },
+            client: undefined,
+            capabilities: new Set(["orchestration"]),
+            issuedAt: 1,
+          };
+
+          const getProjection = (threadId: ThreadId) =>
+            Effect.gen(function* () {
+              const parentWt = yield* Ref.get(parentWorktreeRef);
+              const tasks = yield* Ref.get(tasksRef);
+              if (threadId === parentThreadId) {
+                return {
+                  thread: {
+                    id: parentThreadId,
+                    projectId,
+                    title: "Shared reuse parent",
+                    worktreePath: parentWt,
+                    lineage: {
+                      rootThreadId: parentThreadId,
+                      parentThreadId: null,
+                      relationshipToParent: null,
+                    },
+                    modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                    runtimeMode: "full-access",
+                    interactionMode: "default",
+                  },
+                  runs: [
+                    {
+                      id: parentRunId,
+                      ordinal: 1,
+                      status: "running",
+                      rootNodeId: parentNodeId,
+                      providerInstanceId: codexInstanceId,
+                      modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                    },
+                  ],
+                  contextTransfers: [],
+                  messages: [],
+                  subagents: [...tasks.values()].map((entry) => ({
+                    id: entry.id,
+                    threadId: entry.threadId,
+                    origin: entry.origin,
+                    childThreadId: entry.childThreadId,
+                    ...(entry.remoteChild === undefined ? {} : { remoteChild: entry.remoteChild }),
+                    providerInstanceId: codexInstanceId,
+                    driver: "codex",
+                    model: "gpt-5.4",
+                    prompt: entry.prompt,
+                    status: entry.status,
+                    result: entry.status === "completed" ? entry.summary : null,
+                    startedAt: DateTime.makeUnsafe(100),
+                    completedAt: entry.status === "running" ? null : DateTime.makeUnsafe(200),
+                    completionDelivery:
+                      entry.status === "completed" ? { state: "acknowledged" as const } : undefined,
+                  })),
+                  providerThreads: [],
+                  providerTurns: [],
+                  nodes: [],
+                  runtimeRequests: [],
+                  turnItems: [],
+                } as unknown as OrchestrationV2ThreadProjection;
+              }
+              const match = [...tasks.values()].find((entry) => entry.childThreadId === threadId);
+              if (match === undefined) {
+                throw new Error(`Unexpected threadId ${threadId}`);
+              }
+              const baseRun = {
+                id: RunId.make(`run:${match.id}`),
+                ordinal: 1,
+                delegatedTaskId: match.id,
+                status: match.status,
+                providerInstanceId: codexInstanceId,
+                modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                requestedAt: DateTime.makeUnsafe(100),
+                startedAt: DateTime.makeUnsafe(100),
+                completedAt: match.status === "running" ? null : DateTime.makeUnsafe(200),
+                ...(match.worktreePath === null
+                  ? {}
+                  : {
+                      workspacePreparation: {
+                        type: "worktree" as const,
+                        worktreePath: match.worktreePath,
+                        branch: "feature",
+                      },
+                    }),
+              };
+              return {
+                thread: {
+                  ...liveThreadShell(threadId),
+                  id: threadId,
+                  projectId: match.childProjectId,
+                  deletedAt: match.childDeletedAt,
+                  title: "Shared reuse child",
+                  worktreePath: match.worktreePath,
+                  branch: match.worktreePath === null ? null : "feature",
+                  lineage: {
+                    rootThreadId: match.childParentThreadId ?? threadId,
+                    parentThreadId: match.childParentThreadId,
+                    relationshipToParent: "subagent",
+                  },
+                  modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                  runtimeMode: "full-access",
+                  interactionMode: "default",
+                },
+                runs: [{ ...baseRun, ...match.runOverride }],
+                contextTransfers: [],
+                messages: [],
+                subagents: [],
+                providerThreads: [],
+                providerTurns: [],
+                nodes: [],
+                runtimeRequests: [],
+                turnItems: [],
+              } as unknown as OrchestrationV2ThreadProjection;
+            });
+
+          const threadManagementLayer = Layer.mock(ThreadManagementService.ThreadManagementService)(
+            {
+              hasReceipt: (commandId) => Effect.succeed(committedByCommandId.has(commandId)),
+              assertProviderInstanceEnabled: () => Effect.void,
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              delegatedTaskResultPending: () => Effect.succeed(false),
+              listAppOwnedChildThreadIds: () => Effect.succeed([]),
+              getThreadShell: (threadId) =>
+                getProjection(threadId).pipe(
+                  Effect.map((proj) => ({ ...liveThreadShell(threadId), ...proj.thread })),
+                ),
+              getThreadProjection: getProjection,
+              getThreadRecords: (threadId) => getProjection(threadId),
+              getProjectThreadRecords: ({ threadId }) => getProjection(threadId),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type === "delegated_task.request") {
+                    const existing = committedByCommandId.get(command.commandId);
+                    if (existing !== undefined) {
+                      return {
+                        sequence: 0,
+                        storedEvents: [
+                          {
+                            event: {
+                              type: "subagent.updated",
+                              payload: {
+                                id: existing.taskId,
+                                threadId: parentThreadId,
+                                origin: "app_owned",
+                                childThreadId: existing.childThreadId,
+                                providerInstanceId: codexInstanceId,
+                                driver: "codex",
+                                model: "gpt-5.4",
+                                prompt: existing.prompt,
+                                status: "running",
+                                result: null,
+                              },
+                            },
+                          },
+                        ],
+                      } as never;
+                    }
+                    nextChildOrdinal += 1;
+                    const id = NodeId.make(`node:mcp-shared-reuse-task-${nextChildOrdinal}`);
+                    const childThreadId = ThreadId.make(
+                      `thread:mcp-shared-reuse-child-${nextChildOrdinal}`,
+                    );
+                    const { childMessage } = yield* currentLocalLaunch;
+                    committedByCommandId.set(command.commandId, {
+                      taskId: id,
+                      childThreadId,
+                      prompt: command.task,
+                    });
+                    yield* Ref.update(dispatchedRef, (list) => [
+                      ...list,
+                      {
+                        taskId: id,
+                        childThreadId,
+                        commandId: command.commandId,
+                        workspaceStrategy: command.workspaceStrategy,
+                        childMessage,
+                      },
+                    ]);
+                    yield* Ref.update(tasksRef, (map) => {
+                      const next = new Map(map);
+                      next.set(id, {
+                        id,
+                        threadId: parentThreadId,
+                        origin: "app_owned",
+                        childThreadId,
+                        childProjectId: projectId,
+                        childParentThreadId: parentThreadId,
+                        childDeletedAt: null,
+                        prompt: command.task,
+                        worktreePath:
+                          command.workspaceStrategy?.type === "worktree"
+                            ? reuseWorktreeDir
+                            : command.workspaceStrategy?.type === "existing_worktree"
+                              ? command.workspaceStrategy.worktreePath
+                              : null,
+                        summary: `Summary #${nextChildOrdinal}`,
+                        status: "running",
+                      });
+                      return next;
+                    });
+                    return {
+                      sequence: nextChildOrdinal,
+                      storedEvents: [
+                        {
+                          event: {
+                            type: "subagent.updated",
+                            payload: {
+                              id,
+                              threadId: parentThreadId,
+                              origin: "app_owned",
+                              childThreadId,
+                              providerInstanceId: codexInstanceId,
+                              driver: "codex",
+                              model: "gpt-5.4",
+                              prompt: command.task,
+                              status: "running",
+                              result: null,
+                            },
+                          },
+                        },
+                      ],
+                    } as never;
+                  }
+                  return { sequence: 99, storedEvents: [] } as never;
+                }),
+            },
+          );
+
+          const dependencies = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            configLayer,
+            threadManagementLayer,
+            ServerSettings.layerTest({
+              additionalWorkspaceRoots: [additionalRoot],
+              agentRoleAssignments: {
+                coder: { instanceId: codexInstanceId, model: "gpt-5.4" },
+              },
+            }),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([
+                {
+                  instanceId: codexInstanceId,
+                  driver: ProviderDriverKind.make("codex"),
+                  enabled: true,
+                  installed: true,
+                  version: "test",
+                  status: "ready",
+                  auth: { status: "authenticated" },
+                  checkedAt: "2026-09-13T00:00:00.000Z",
+                  models: [
+                    { slug: "gpt-5.4", name: "gpt-5.4", isCustom: false, capabilities: null },
+                  ],
+                  slashCommands: [],
+                  skills: [],
+                },
+              ]),
+              refreshInstance: () => Effect.succeed([]),
+            }),
+            Layer.succeed(
+              ProviderAdapterRegistry.ProviderAdapterRegistryV2,
+              ProviderAdapterRegistry.ProviderAdapterRegistryV2.of({
+                list: () => Effect.succeed([codexInstanceId]),
+                get: () =>
+                  Effect.succeed({
+                    instanceId: codexInstanceId,
+                  } as unknown as ProviderAdapter.ProviderAdapterV2["Service"]),
+              }),
+            ),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: (requestedId) =>
+                Effect.succeed(
+                  requestedId === projectId
+                    ? Option.some({
+                        id: projectId,
+                        title: "Shared Reuse Project",
+                        workspaceRoot,
+                      } as Project)
+                    : Option.none(),
+                ),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              resolveCommit: () =>
+                Ref.get(currentHeadRef).pipe(Effect.map((commitSha) => ({ commitSha }))),
+              listWorktreePaths: () =>
+                Effect.succeed([workspaceRoot, parentWorktreeDir, reuseWorktreeDir]),
+              execute: (req) => {
+                if (req.args.includes("rev-parse")) {
+                  const stdout =
+                    req.cwd === reuseWorktreeDir
+                      ? `${reuseWorktreeDir}\n${reuseWtGitDir}\n${mainGitDir}\n`
+                      : req.cwd === parentWorktreeDir
+                        ? `${parentWorktreeDir}\n${wtGitDir}\n${mainGitDir}\n`
+                        : `${workspaceRoot}\n${mainGitDir}\n${mainGitDir}\n`;
+                  return Effect.succeed({ exitCode: 0, stdout, stderr: "" } as never);
+                }
+                return Effect.succeed({ exitCode: 0, stdout: "", stderr: "" } as never);
+              },
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({
+              pendingRunId: () => Effect.undefined,
+              delegate: () => Effect.die("unexpected remote delegation"),
+              runStatus: () => Effect.succeed(null),
+            }),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const scratchpadScope = yield* teamScratchpadScope(parentThreadId);
+            const gitDriver = yield* GitVcsDriver.GitVcsDriver;
+
+            const cp = yield* mutateTeamScratchpad(scratchpadScope, {
+              action: "append",
+              author: "Coder",
+              heading: "Shared reuse checkpoint",
+              kind: "checkpoint",
+              root: workspaceRoot,
+              files: ["src/shared.ts"],
+              verified: false,
+              note: [
+                "Finding: SHARED_CP_FINDING",
+                "Evidence: src/shared.ts:1",
+                "Next: run follow-up",
+              ].join("\n"),
+            });
+            const cpId = cp.entryId!;
+
+            const source = yield* service.delegateTask(scope, {
+              role: "implementation",
+              isolation: "shared",
+              task: "Initial shared pass on src/shared.ts.",
+              mode: "async",
+              clientRequestId: "req-shared-source",
+            });
+            const sourceContext = yield* readTeamDelegatedTaskContext(
+              scratchpadScope,
+              source.taskId,
+            );
+            assert.isDefined(sourceContext?.checkpointSharedRoot);
+            assert.isUndefined(sourceContext?.receiptWorktree);
+            assert.isUndefined(sourceContext?.receiptGitBaseline);
+
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              ...sourceContext!,
+              receiptFinalizedKey: `${source.taskId}:run:${source.taskId}:completed`,
+            });
+            yield* Ref.update(tasksRef, (map) => {
+              const next = new Map(map);
+              next.set(source.taskId, {
+                ...next.get(source.taskId)!,
+                status: "completed",
+                summary: `Checkpoint: ${cpId}`,
+              });
+              return next;
+            });
+            yield* Ref.set(currentHeadRef, followUpBaseSha);
+
+            // 1. Owned completed shared task in same primary checkout dispatches as fresh shared.
+            const followUpInput = {
+              role: "implementation" as const,
+              isolation: "shared" as const,
+              reuseWorktreeFromTaskId: source.taskId,
+              handoffTaskIds: [source.taskId],
+              task: "Follow up on src/shared.ts.",
+              mode: "async" as const,
+              clientRequestId: "req-shared-followup",
+            };
+            const followUp = yield* service.delegateTask(scope, followUpInput);
+            assert.equal(followUp.status, "running");
+            assert.equal(followUp.baseSha, followUpBaseSha);
+            const dispatchedAfterFollowUp = yield* Ref.get(dispatchedRef);
+            const followUpDispatch = dispatchedAfterFollowUp.at(-1)!;
+            assert.isUndefined(followUpDispatch.workspaceStrategy);
+            assert.include(followUpDispatch.childMessage, "SHARED_CP_FINDING");
+            assert.include(
+              followUpDispatch.childMessage,
+              `<preinjected_workspace_context root="${workspaceRoot}">`,
+            );
+            assert.notInclude(followUpDispatch.childMessage, "worktreeReused: true");
+            const followUpContext = yield* readTeamDelegatedTaskContext(
+              scratchpadScope,
+              followUp.taskId,
+            );
+            assert.equal(followUpContext?.root, workspaceRoot);
+            assert.equal(followUpContext?.checkpointSharedRoot, workspaceRoot);
+            assert.isUndefined(followUpContext?.receiptWorktree);
+            assert.isUndefined(followUpContext?.receiptGitBaseline);
+
+            // Idempotent retry returns the same task without re-dispatching.
+            const retry = yield* service.delegateTask(scope, followUpInput);
+            assert.equal(retry.taskId, followUp.taskId);
+            assert.equal((yield* Ref.get(dispatchedRef)).length, dispatchedAfterFollowUp.length);
+
+            // 2. Default (omitted) isolation with root workspacePreparation + matching lessonRootBinding succeeds.
+            yield* Ref.update(tasksRef, (map) => {
+              const next = new Map(map);
+              next.set(source.taskId, {
+                ...next.get(source.taskId)!,
+                runOverride: {
+                  workspacePreparation: { type: "root", root: workspaceRoot },
+                  lessonRootBinding: {
+                    projectId,
+                    root: workspaceRoot,
+                  },
+                },
+              });
+              return next;
+            });
+            const defaultFollowUp = yield* service.delegateTask(scope, {
+              role: "implementation",
+              reuseWorktreeFromTaskId: source.taskId,
+              task: "Second follow up on src/shared.ts.",
+              mode: "async",
+              clientRequestId: "req-shared-followup-default",
+            });
+            assert.equal(defaultFollowUp.baseSha, followUpBaseSha);
+            assert.isUndefined((yield* Ref.get(dispatchedRef)).at(-1)?.workspaceStrategy);
+
+            // 3. Managed worktree reuse stays on existing_worktree and omits shared checkpoint.
+            const wtSource = yield* service.delegateTask(scope, {
+              role: "implementation",
+              isolation: "worktree",
+              task: "Worktree task.",
+              mode: "async",
+              clientRequestId: "req-managed-wt-source",
+            });
+            const wtIdentity = yield* resolveDelegatedTaskGitWorktree(
+              gitDriver.execute,
+              reuseWorktreeDir,
+            );
+            const wtContext = yield* readTeamDelegatedTaskContext(scratchpadScope, wtSource.taskId);
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              ...wtContext!,
+              receiptGitBaseline: {
+                state: "captured",
+                root: wtIdentity.root,
+                gitDir: wtIdentity.gitDir,
+                commonDir: wtIdentity.commonDir,
+                directoryIdentity: wtIdentity.directoryIdentity,
+                head: initialBaseSha,
+                entries: [],
+              },
+              receiptSealed: true,
+            });
+            yield* recordTeamCompletionReceipt(
+              scratchpadScope,
+              {
+                id: `rcpt_${wtSource.taskId}`,
+                taskId: wtSource.taskId,
+                childThreadId: wtContext!.childThreadId,
+                ownerRole: "coder",
+                baseSha: initialBaseSha,
+                headSha: initialBaseSha,
+                root: wtIdentity.root,
+                files: [],
+                additions: 0,
+                deletions: 0,
+                status: "passed",
+                checks: [],
+                completedAt: "2026-12-08T00:00:00.000Z",
+              },
+              { terminalKey: "shared-reuse-wt-term", patch: "", sealed: true },
+            );
+            yield* Ref.update(tasksRef, (map) => {
+              const next = new Map(map);
+              next.set(wtSource.taskId, {
+                ...next.get(wtSource.taskId)!,
+                status: "completed",
+                summary: "WT done",
+              });
+              return next;
+            });
+            const reusedWt = yield* service.delegateTask(scope, {
+              role: "implementation",
+              isolation: "shared",
+              reuseWorktreeFromTaskId: wtSource.taskId,
+              handoffTaskIds: [source.taskId],
+              task: "Continue in managed worktree.",
+              mode: "async",
+              clientRequestId: "req-managed-wt-reuse",
+            });
+            const wtDispatch = (yield* Ref.get(dispatchedRef)).at(-1)!;
+            assert.deepEqual(wtDispatch.workspaceStrategy, {
+              type: "existing_worktree",
+              worktreePath: wtIdentity.root,
+              branch: "feature",
+            });
+            assert.notInclude(wtDispatch.childMessage, "SHARED_CP_FINDING");
+            const reusedWtContext = yield* readTeamDelegatedTaskContext(
+              scratchpadScope,
+              reusedWt.taskId,
+            );
+            assert.deepEqual(reusedWtContext?.receiptGitBaseline, { state: "pending" });
+            assert.deepEqual(reusedWtContext?.receiptWorktree, { ...wtIdentity, kind: "reused" });
+            assert.isUndefined(reusedWtContext?.checkpointSharedRoot);
+
+            // 4. Reject invalid and mismatched sources without dispatching.
+            const dispatchCountBeforeRejections = (yield* Ref.get(dispatchedRef)).length;
+            const seedBad = (
+              suffix: string,
+              taskOverrides: Partial<SharedReuseMockTask>,
+              contextOverrides?: Partial<TeamDelegatedTaskContext> | "omit",
+            ) =>
+              Effect.gen(function* () {
+                const badId = NodeId.make(`node:bad-shared-${suffix}`);
+                const badChildId = ThreadId.make(`thread:bad-shared-${suffix}`);
+                yield* Ref.update(tasksRef, (map) => {
+                  const next = new Map(map);
+                  next.set(badId, {
+                    id: badId,
+                    threadId: parentThreadId,
+                    origin: "app_owned",
+                    childThreadId: badChildId,
+                    childProjectId: projectId,
+                    childParentThreadId: parentThreadId,
+                    childDeletedAt: null,
+                    prompt: "Bad source",
+                    worktreePath: null,
+                    summary: "Bad done",
+                    status: "completed",
+                    ...taskOverrides,
+                  });
+                  return next;
+                });
+                if (contextOverrides !== "omit") {
+                  yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+                    taskId: badId,
+                    childThreadId: badChildId,
+                    registrationState: "bound",
+                    baseSha: initialBaseSha,
+                    root: workspaceRoot,
+                    ...contextOverrides,
+                  });
+                }
+                return badId;
+              });
+
+            const missingErr = yield* service
+              .delegateTask(scope, {
+                reuseWorktreeFromTaskId: NodeId.make("node:bad-shared-unknown"),
+                task: "Follow up.",
+                mode: "async",
+              })
+              .pipe(Effect.flip);
+            assert.equal(missingErr.code, "task_not_found");
+
+            const foreignOwnerId = yield* seedBad("foreign-owner", {
+              threadId: otherParentThreadId,
+            });
+            const foreignOwnerErr = yield* service
+              .delegateTask(scope, {
+                reuseWorktreeFromTaskId: foreignOwnerId,
+                task: "Follow up.",
+                mode: "async",
+              })
+              .pipe(Effect.flip);
+            assert.equal(foreignOwnerErr.code, "task_not_found");
+
+            const badCases: Array<{
+              readonly label: string;
+              readonly id: NodeId;
+              readonly task?: string;
+              readonly isolation?: "shared" | "worktree";
+              readonly parentWt?: string | null;
+            }> = [
+              {
+                label: "active task",
+                id: yield* seedBad("active", { status: "running" }),
+              },
+              {
+                label: "queued child run",
+                id: yield* seedBad("queued-run", {
+                  runOverride: { status: "queued" },
+                }),
+              },
+              {
+                label: "missing context",
+                id: yield* seedBad("no-context", {}, "omit"),
+              },
+              {
+                label: "intent context",
+                id: yield* seedBad("intent-context", {}, { registrationState: "intent" }),
+              },
+              {
+                label: "missing context root",
+                id: yield* seedBad("no-root", {}, { root: undefined }),
+              },
+              {
+                label: "additional context root",
+                id: yield* seedBad("additional-root", {}, { root: additionalRoot }),
+              },
+              {
+                label: "mismatched checkpointSharedRoot",
+                id: yield* seedBad("bad-cp-root", {}, { checkpointSharedRoot: additionalRoot }),
+              },
+              {
+                label: "receiptWorktree provenance",
+                id: yield* seedBad(
+                  "receipt-wt",
+                  {},
+                  { receiptWorktree: { ...wtIdentity, kind: "reused" } },
+                ),
+              },
+              {
+                label: "receiptGitBaseline provenance",
+                id: yield* seedBad(
+                  "receipt-baseline",
+                  {},
+                  { receiptGitBaseline: { state: "pending" } },
+                ),
+              },
+              {
+                label: "receiptSealed provenance",
+                id: yield* seedBad("receipt-sealed", {}, { receiptSealed: true }),
+              },
+              {
+                label: "worktree workspacePreparation",
+                id: yield* seedBad("prep-wt", {
+                  runOverride: {
+                    workspacePreparation: { type: "worktree", baseRef: "main" },
+                  },
+                }),
+              },
+              {
+                label: "mismatched root workspacePreparation",
+                id: yield* seedBad("prep-bad-root", {
+                  runOverride: {
+                    workspacePreparation: { type: "root", root: additionalRoot },
+                  },
+                }),
+              },
+              {
+                label: "preparedWorktreeRoot provenance",
+                id: yield* seedBad("prepared-wt-root", {
+                  runOverride: { preparedWorktreeRoot: reuseWorktreeDir },
+                }),
+              },
+              {
+                label: "mismatched lessonRootBinding",
+                id: yield* seedBad("bad-lesson-binding", {
+                  runOverride: {
+                    lessonRootBinding: {
+                      projectId,
+                      root: additionalRoot,
+                    },
+                  },
+                }),
+              },
+              {
+                label: "mismatched child project",
+                id: yield* seedBad("other-project", { childProjectId: otherProjectId }),
+              },
+              {
+                label: "mismatched child parent",
+                id: yield* seedBad("other-parent", { childParentThreadId: otherParentThreadId }),
+              },
+              {
+                label: "deleted child thread",
+                id: yield* seedBad("deleted-child", {
+                  childDeletedAt: DateTime.makeUnsafe(300),
+                }),
+              },
+              {
+                label: "follow-up targeting additionalRoot",
+                id: source.taskId,
+                task: `Work inside ${additionalRoot}.`,
+              },
+              {
+                label: "parent in linked worktree",
+                id: source.taskId,
+                parentWt: parentWorktreeDir,
+              },
+              {
+                label: "worktree isolation requested",
+                id: source.taskId,
+                isolation: "worktree",
+              },
+            ];
+
+            for (const bad of badCases) {
+              yield* Ref.set(parentWorktreeRef, bad.parentWt ?? null);
+              const err = yield* service
+                .delegateTask(scope, {
+                  role: "implementation",
+                  isolation: bad.isolation ?? "shared",
+                  reuseWorktreeFromTaskId: bad.id,
+                  task: bad.task ?? "Follow up.",
+                  mode: "async",
+                })
+                .pipe(Effect.flip);
+              assert.equal(
+                err.code,
+                "invalid_request",
+                `expected invalid_request for ${bad.label}`,
+              );
+            }
+            yield* Ref.set(parentWorktreeRef, null);
+            assert.equal((yield* Ref.get(dispatchedRef)).length, dispatchCountBeforeRejections);
           }).pipe(
             Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
           );

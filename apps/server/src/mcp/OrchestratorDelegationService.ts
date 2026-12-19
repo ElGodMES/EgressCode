@@ -31,6 +31,7 @@ import {
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import * as KeyedLock from "@egresscode/shared/KeyedLock";
 import {
+  isAbsolutePath,
   normalizeProjectPathForComparison,
   normalizeProjectPathForDispatch,
 } from "@egresscode/shared/path";
@@ -1391,13 +1392,31 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const matchesPrimaryCheckoutRoot = (
+    candidate: string | undefined,
+    normalizedProjectRoot: string,
+  ): candidate is string => {
+    const trimmed = candidate?.trim();
+    return (
+      trimmed !== undefined &&
+      trimmed.length > 0 &&
+      isAbsolutePath(trimmed) &&
+      normalizeProjectPathForComparison(trimmed) === normalizedProjectRoot
+    );
+  };
+
   const resolveReusableTaskWorktree = Effect.fn(
     "OrchestratorMcpService.resolveReusableTaskWorktree",
   )(function* (
-    parent: Pick<OrchestrationV2ThreadShell, "id" | "projectId">,
+    parent: Pick<
+      OrchestrationV2ThreadShell,
+      "id" | "projectId" | "worktreePath" | "lineage" | "delegatedFrom" | "deletedAt"
+    >,
     taskId: NodeId,
+    taskText: string,
     store: Effect.Success<ReturnType<typeof resolveTeamScopeOption>>,
     execute: typeof gitDriver.execute,
+    options?: { readonly sharedPrimaryOnly?: boolean | undefined },
   ) {
     const { subagents } = yield* loadThreadRecords(parent.id, ["subagents"]);
     const task = subagents.find(
@@ -1433,7 +1452,6 @@ const make = Effect.gen(function* () {
       childThread.projectId !== parent.projectId ||
       childThread.lineage.relationshipToParent !== "subagent" ||
       childThread.lineage.parentThreadId !== parent.id ||
-      !childThread.worktreePath ||
       child.runs.some((run) => run.status === "queued" || ThreadManagementService.isActiveRun(run))
     ) {
       return yield* unavailableWorktree;
@@ -1445,10 +1463,74 @@ const make = Effect.gen(function* () {
       .provide(readTeamDelegatedTaskBudgetHistory(store.value.scope))
       .pipe(Effect.mapError(() => unavailableWorktree));
     const context = history.find((entry) => entry.taskId === task.id);
-    const baseline = context?.receiptGitBaseline;
+    if (childTeam !== store.value.scope.teamThreadId || context?.childThreadId !== childThread.id) {
+      return yield* unavailableWorktree;
+    }
+    const hasChildWorktreePath =
+      childThread.worktreePath != null && childThread.worktreePath.trim().length > 0;
+    if (!hasChildWorktreePath) {
+      const hasParentWorktreePath =
+        parent.worktreePath != null && parent.worktreePath.trim().length > 0;
+      // Do not reject receiptFinalizedKey: ordinary shared tasks record it when finalizing summary receipts.
+      if (
+        hasParentWorktreePath ||
+        context.registrationState === "intent" ||
+        context.receiptWorktree !== undefined ||
+        context.receiptGitBaseline !== undefined ||
+        context.receiptSealed === true
+      ) {
+        return yield* unavailableWorktree;
+      }
+      const project = yield* requireProject(parent.projectId);
+      const projectRoot = project.workspaceRoot?.trim();
+      if (!projectRoot || !isAbsolutePath(projectRoot)) {
+        return yield* unavailableWorktree;
+      }
+      const normalizedProjectRoot = normalizeProjectPathForComparison(projectRoot);
+      if (
+        !matchesPrimaryCheckoutRoot(context.root, normalizedProjectRoot) ||
+        (context.checkpointSharedRoot !== undefined &&
+          !matchesPrimaryCheckoutRoot(context.checkpointSharedRoot, normalizedProjectRoot))
+      ) {
+        return yield* unavailableWorktree;
+      }
+      for (const run of child.runs) {
+        if (
+          run.worktreeBindingProjectId != null ||
+          run.preparedWorktreeRepository != null ||
+          run.preparedWorktreeRoot != null ||
+          run.preparedWorktreeBranch != null
+        ) {
+          return yield* unavailableWorktree;
+        }
+        if (
+          run.lessonRootBinding !== undefined &&
+          (run.lessonRootBinding.projectId !== parent.projectId ||
+            !matchesPrimaryCheckoutRoot(run.lessonRootBinding.root, normalizedProjectRoot))
+        ) {
+          return yield* unavailableWorktree;
+        }
+        const prep = run.workspacePreparation;
+        if (
+          prep !== undefined &&
+          (prep.type !== "root" ||
+            (prep.root !== undefined &&
+              !matchesPrimaryCheckoutRoot(prep.root, normalizedProjectRoot)))
+        ) {
+          return yield* unavailableWorktree;
+        }
+      }
+      const currentTargetRoot = (yield* resolveDelegatedTaskTargetRoot(parent, taskText))?.trim();
+      if (!matchesPrimaryCheckoutRoot(currentTargetRoot, normalizedProjectRoot)) {
+        return yield* unavailableWorktree;
+      }
+      return { kind: "shared_primary" as const, root: currentTargetRoot };
+    }
+    if (options?.sharedPrimaryOnly === true) {
+      return yield* unavailableWorktree;
+    }
+    const baseline = context.receiptGitBaseline;
     if (
-      childTeam !== store.value.scope.teamThreadId ||
-      context?.childThreadId !== childThread.id ||
       baseline?.state !== "captured" ||
       !(
         child.runs.some((run) => run.workspacePreparation?.type === "worktree") ||
@@ -1458,9 +1540,10 @@ const make = Effect.gen(function* () {
       return yield* unavailableWorktree;
     }
     const project = yield* requireProject(parent.projectId);
-    const identity = yield* resolveDelegatedTaskGitWorktree(execute, childThread.worktreePath).pipe(
-      Effect.mapError(() => unavailableWorktree),
-    );
+    const identity = yield* resolveDelegatedTaskGitWorktree(
+      execute,
+      childThread.worktreePath!,
+    ).pipe(Effect.mapError(() => unavailableWorktree));
     const projectIdentity = yield* resolveDelegatedTaskGitWorktree(
       execute,
       project.workspaceRoot,
@@ -1478,7 +1561,7 @@ const make = Effect.gen(function* () {
       !sameGitReceiptDirectory(identity.gitDir, baseline.gitDir) ||
       !sameGitReceiptDirectory(identity.commonDir, baseline.commonDir) ||
       identity.directoryIdentity !== baseline.directoryIdentity ||
-      !(yield* matchesRoot(childThread.worktreePath))
+      !(yield* matchesRoot(childThread.worktreePath!))
     ) {
       return yield* unavailableWorktree;
     }
@@ -1493,6 +1576,7 @@ const make = Effect.gen(function* () {
       subagents,
     });
     return {
+      kind: "managed_worktree" as const,
       branch: childThread.branch,
       receiptWorktree: { ...identity, kind: "reused" as const },
       lessonRootBinding: earliestWorkspacePreparedRun(child.runs)?.lessonRootBinding,
@@ -3910,6 +3994,23 @@ const make = Effect.gen(function* () {
               roleHeaderTask,
               roleHeaderTitle,
             );
+            const isSharedPrimaryReuseForHandoff =
+              !isRetryOfAcceptedDelegation &&
+              reuseWorktreeFromTaskId !== undefined &&
+              delegateInput.handoffTaskIds !== undefined &&
+              delegateInput.handoffTaskIds.length > 0
+                ? yield* resolveReusableTaskWorktree(
+                    parent.thread,
+                    reuseWorktreeFromTaskId,
+                    delegateInput.task,
+                    store,
+                    gitDriver.execute,
+                    { sharedPrimaryOnly: true },
+                  ).pipe(
+                    Effect.map((resolved) => resolved.kind === "shared_primary"),
+                    Effect.orElseSucceed(() => false),
+                  )
+                : false;
             const receivingCheckpointSharedRoot = isRetryOfAcceptedDelegation
               ? undefined
               : yield* resolveFreshPrimarySharedCheckpointRoot({
@@ -3917,7 +4018,8 @@ const make = Effect.gen(function* () {
                   taskText: delegateInput.task,
                   isolation: delegateInput.isolation,
                   resumed: resumeFromTaskId !== undefined,
-                  reusedWorktree: reuseWorktreeFromTaskId !== undefined,
+                  reusedWorktree:
+                    reuseWorktreeFromTaskId !== undefined && !isSharedPrimaryReuseForHandoff,
                 });
             const handoff = isRetryOfAcceptedDelegation
               ? undefined
@@ -4747,46 +4849,56 @@ const make = Effect.gen(function* () {
               let capturedBaseSha: string | null = null;
               let receiptWorktree = resumeSource?.priorContext?.receiptWorktree;
               let receiptGitBaseline = resumeSource?.priorContext?.receiptGitBaseline;
+              let reusedSharedPrimaryRoot: string | undefined;
               if (reuseWorktreeFromTaskId !== undefined && !accepted) {
                 const source = yield* resolveReusableTaskWorktree(
                   parent.thread,
                   reuseWorktreeFromTaskId,
+                  delegateInput.task,
                   store,
                   dispatchGit.execute,
                 );
-                receiptWorktree = source.receiptWorktree;
-                capturedRoot = receiptWorktree.root;
-                workspaceStrategy = {
-                  type: "existing_worktree",
-                  worktreePath: receiptWorktree.root,
-                  ...(source.branch == null ? {} : { branch: source.branch }),
-                };
-                if (
-                  resumeSource === undefined &&
-                  source.lessonRootBinding?.projectId === parent.thread.projectId
-                ) {
-                  const pathService = Option.orElse(
-                    yield* Effect.serviceOption(Path.Path),
-                    () => layerPath,
-                  );
-                  const sep = Option.getOrUndefined(pathService)?.sep;
+                if (source.kind === "shared_primary") {
+                  reusedSharedPrimaryRoot = source.root;
+                } else {
+                  receiptWorktree = source.receiptWorktree;
+                  capturedRoot = receiptWorktree.root;
+                  workspaceStrategy = {
+                    type: "existing_worktree",
+                    worktreePath: receiptWorktree.root,
+                    ...(source.branch == null ? {} : { branch: source.branch }),
+                  };
                   if (
-                    sep !== undefined &&
-                    exactLessonRootPath(source.lessonRootBinding.root, sep) ===
-                      exactLessonRootPath(workspaceStrategy.worktreePath, sep)
+                    resumeSource === undefined &&
+                    source.lessonRootBinding?.projectId === parent.thread.projectId
                   ) {
-                    pinnedLessonRootBinding = source.lessonRootBinding;
+                    const pathService = Option.orElse(
+                      yield* Effect.serviceOption(Path.Path),
+                      () => layerPath,
+                    );
+                    const sep = Option.getOrUndefined(pathService)?.sep;
+                    if (
+                      sep !== undefined &&
+                      exactLessonRootPath(source.lessonRootBinding.root, sep) ===
+                        exactLessonRootPath(workspaceStrategy.worktreePath, sep)
+                    ) {
+                      pinnedLessonRootBinding = source.lessonRootBinding;
+                    }
                   }
+                  const base = yield* dispatchGit
+                    .resolveCommit({ cwd: capturedRoot, revision: "HEAD" })
+                    .pipe(
+                      Effect.mapError(() =>
+                        failure("invalid_request", "Unable to resolve the reused checkout commit."),
+                      ),
+                    );
+                  capturedBaseSha = base.commitSha.trim() || null;
                 }
-                const base = yield* dispatchGit
-                  .resolveCommit({ cwd: capturedRoot, revision: "HEAD" })
-                  .pipe(
-                    Effect.mapError(() =>
-                      failure("invalid_request", "Unable to resolve the reused checkout commit."),
-                    ),
-                  );
-                capturedBaseSha = base.commitSha.trim() || null;
-              } else if (resumeSource !== undefined && !accepted) {
+              }
+              const reusedSharedPrimary = reusedSharedPrimaryRoot !== undefined;
+              const reusedManagedWorktree =
+                reuseWorktreeFromTaskId !== undefined && !accepted && !reusedSharedPrimary;
+              if (resumeSource !== undefined && !accepted) {
                 if (
                   (receiptWorktree !== undefined ||
                     receiptGitBaseline !== undefined ||
@@ -4950,16 +5062,21 @@ const make = Effect.gen(function* () {
                   baseRef: resolvedBase.baseRef,
                   startFromOrigin: resolvedBase.startFromOrigin,
                 };
-              } else if (!accepted || existingContext === undefined) {
+              } else if (
+                reusedSharedPrimary ||
+                (reuseWorktreeFromTaskId === undefined &&
+                  (!accepted || existingContext === undefined))
+              ) {
                 capturedRoot =
-                  delegateInput.isolation === "worktree"
+                  reusedSharedPrimaryRoot ??
+                  (delegateInput.isolation === "worktree"
                     ? (parent.thread.worktreePath ??
                       Option.getOrUndefined(
                         yield* projects
                           .getById(parent.thread.projectId)
                           .pipe(Effect.catchCause(() => Effect.succeedNone)),
                       )?.workspaceRoot)
-                    : yield* resolveDelegatedTaskTargetRoot(parent.thread, delegateInput.task);
+                    : yield* resolveDelegatedTaskTargetRoot(parent.thread, delegateInput.task));
                 if (capturedRoot !== undefined) {
                   capturedBaseSha = yield* dispatchGit
                     .resolveCommit({ cwd: capturedRoot, revision: "HEAD" })
@@ -5302,7 +5419,7 @@ const make = Effect.gen(function* () {
                     taskText: delegateInput.task,
                     isolation: delegateInput.isolation,
                     resumed: resumeFromTaskId !== undefined,
-                    reusedWorktree: reuseWorktreeFromTaskId !== undefined,
+                    reusedWorktree: reusedManagedWorktree,
                     hasWorktreeStrategy: workspaceStrategy !== undefined,
                     capturedRoot,
                   });

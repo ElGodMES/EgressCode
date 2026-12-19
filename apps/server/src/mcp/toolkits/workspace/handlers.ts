@@ -4456,15 +4456,53 @@ const handlers = {
             return serializedStringBytes(warned) <= capBytes ? warned : formatted;
           };
 
+          const isOptionalAgentsFilePath = (relativePath: string): boolean =>
+            relativePath === "AGENTS.md" || relativePath.endsWith("/AGENTS.md");
+          const hasTrailingSlash = (rawPath: string): boolean => {
+            const trimmed = rawPath.trimEnd();
+            return trimmed.endsWith("/") || trimmed.endsWith("\\");
+          };
+          const makeAbsentOptionalBlockInput = (relativePath: string): FormatReadBlockInput => ({
+            path: relativePath,
+            language: languageOf(relativePath),
+            sizeBytes: 0,
+            startLine: 1,
+            endLine: 0,
+            totalLines: 0,
+            truncated: false,
+            lines: [],
+            dedupStub: `${relativePath} [absent: optional AGENTS.md not found]`,
+          });
+          const statReadTarget = (target: string, requestedPath: string, relativePath: string) =>
+            fileSystem.stat(target).pipe(
+              Effect.map((info) => ({ _tag: "Found" as const, info })),
+              Effect.catch((error) =>
+                Effect.succeed(
+                  error._tag === "PlatformError" &&
+                    error.reason._tag === "NotFound" &&
+                    isOptionalAgentsFilePath(relativePath) &&
+                    !hasTrailingSlash(requestedPath)
+                    ? { _tag: "AbsentOptional" as const }
+                    : { _tag: "Unavailable" as const },
+                ),
+              ),
+            );
+
           if (!hasReads) {
             const singlePath = input.path!;
             const scope = yield* resolveReadTarget(singlePath);
-            const info = yield* fileSystem
-              .stat(scope.target)
-              .pipe(Effect.orElseSucceed(() => null));
-            if (info === null || info.type !== "File") {
+            const statResult = yield* statReadTarget(scope.target, singlePath, scope.relative);
+            if (statResult._tag === "AbsentOptional") {
+              const formatted = fitReadBlockToByteCap(
+                makeAbsentOptionalBlockInput(scope.relative),
+                effectiveInlineCapBytes,
+              );
+              return finalizeReadOutput(formatted, false, [], false);
+            }
+            if (statResult._tag !== "Found" || statResult.info.type !== "File") {
               return yield* invalidRequest(`Path '${singlePath}' is not a file in the workspace.`);
             }
+            const info = statResult.info;
             if (Number(info.size) > MAX_READ_FILE_BYTES) {
               return yield* invalidRequest(
                 `'${singlePath}' is ${info.size} bytes; reads are capped at ${MAX_READ_FILE_BYTES} bytes. Use ec_ws_search to locate the section you need.`,
@@ -4568,20 +4606,33 @@ const handlers = {
           const loadedFiles = new Map<string, LoadedReadFile>();
           let aggregateSourceBytes = 0;
 
-          interface PreparedBatchSlice {
-            readonly index: number;
-            readonly sliceLabel: string;
-            readonly scope: {
-              readonly root: string;
-              readonly target: string;
-              readonly relative: string;
-            };
-            readonly fileKey: string;
-            readonly loaded: LoadedReadFile;
-            readonly plan: ResolvedSlicePlan;
-            readonly effectiveForce: boolean;
-            readonly runDedupStub: string | undefined;
-          }
+          type PreparedBatchSlice =
+            | {
+                readonly kind: "absent";
+                readonly index: number;
+                readonly sliceLabel: string;
+                readonly scope: {
+                  readonly root: string;
+                  readonly target: string;
+                  readonly relative: string;
+                };
+                readonly blockInput: FormatReadBlockInput;
+              }
+            | {
+                readonly kind: "file";
+                readonly index: number;
+                readonly sliceLabel: string;
+                readonly scope: {
+                  readonly root: string;
+                  readonly target: string;
+                  readonly relative: string;
+                };
+                readonly fileKey: string;
+                readonly loaded: LoadedReadFile;
+                readonly plan: ResolvedSlicePlan;
+                readonly effectiveForce: boolean;
+                readonly runDedupStub: string | undefined;
+              };
 
           const prepared: PreparedBatchSlice[] = [];
           for (let index = 0; index < slices.length; index += 1) {
@@ -4591,14 +4642,23 @@ const handlers = {
             const fileKey = normalizeProjectPathForComparison(scope.target);
             let loaded = loadedFiles.get(fileKey);
             if (loaded === undefined) {
-              const info = yield* fileSystem
-                .stat(scope.target)
-                .pipe(Effect.orElseSucceed(() => null));
-              if (info === null || info.type !== "File") {
+              const statResult = yield* statReadTarget(scope.target, slice.path, scope.relative);
+              if (statResult._tag === "AbsentOptional") {
+                prepared.push({
+                  kind: "absent",
+                  index,
+                  sliceLabel,
+                  scope,
+                  blockInput: makeAbsentOptionalBlockInput(scope.relative),
+                });
+                continue;
+              }
+              if (statResult._tag !== "Found" || statResult.info.type !== "File") {
                 return yield* invalidRequest(
                   `${sliceLabel}: Path '${slice.path}' is not a file in the workspace.`,
                 );
               }
+              const info = statResult.info;
               const statSize = Number(info.size);
               if (
                 statSize > MAX_READ_FILE_BYTES ||
@@ -4673,6 +4733,7 @@ const handlers = {
             }
 
             prepared.push({
+              kind: "file",
               index,
               sliceLabel,
               scope,
@@ -4703,7 +4764,12 @@ const handlers = {
             >(prepared.length);
 
             for (const entry of prepared) {
-              if (entry.runDedupStub !== undefined || entry.plan.lines.length === 0) continue;
+              if (
+                entry.kind === "absent" ||
+                entry.runDedupStub !== undefined ||
+                entry.plan.lines.length === 0
+              )
+                continue;
               if (!entry.effectiveForce && !intraDedupDisabled.has(entry.index)) {
                 const prior = plannedIntervalsByFile.get(entry.fileKey);
                 const covered = prior?.find(
@@ -4731,7 +4797,9 @@ const handlers = {
             }
 
             const lineCounts = prepared.map((entry) =>
-              entry.runDedupStub !== undefined || intraCoveredBy[entry.index] !== undefined
+              entry.kind === "absent" ||
+              entry.runDedupStub !== undefined ||
+              intraCoveredBy[entry.index] !== undefined
                 ? 0
                 : entry.plan.lines.length,
             );
@@ -4741,7 +4809,7 @@ const handlers = {
             const resolvedIntraEnd = new Array<number | undefined>(prepared.length);
             for (const entry of prepared) {
               const covered = intraCoveredBy[entry.index];
-              if (covered === undefined) continue;
+              if (entry.kind === "absent" || covered === undefined) continue;
               const ownerAllocated = allocatedLines[covered.byIndex]!;
               const ownerAllocatedEnd = covered.startLine + ownerAllocated - 1;
               if (ownerAllocated === 0 || ownerAllocatedEnd < entry.plan.endLine) {
@@ -4754,6 +4822,7 @@ const handlers = {
             if (needsRetry) continue;
 
             const blockInputs: FormatReadBlockInput[] = prepared.map((entry) => {
+              if (entry.kind === "absent") return entry.blockInput;
               const covered = intraCoveredBy[entry.index];
               const dedupStub =
                 entry.runDedupStub ??
@@ -4849,7 +4918,7 @@ const handlers = {
             let stubEndAdjusted = false;
             for (const entry of prepared) {
               const covered = intraCoveredBy[entry.index];
-              if (covered === undefined) continue;
+              if (entry.kind === "absent" || covered === undefined) continue;
               const ownerRendered = renderedBlocks[covered.byIndex];
               const ownerRows = ownerRendered === undefined ? [] : ownerRendered.split("\n");
               const ownerContentLines =
@@ -4881,7 +4950,11 @@ const handlers = {
           for (let index = 0; index < prepared.length; index += 1) {
             const entry = prepared[index]!;
             const blockInput = finalBlockInputs[index]!;
-            if (blockInput.dedupStub === undefined && blockInput.lines.length > 0) {
+            if (
+              entry.kind === "file" &&
+              blockInput.dedupStub === undefined &&
+              blockInput.lines.length > 0
+            ) {
               pendingRecords.push({
                 canonicalRoot: entry.scope.root,
                 relPath: entry.scope.relative,
@@ -4894,8 +4967,10 @@ const handlers = {
             }
           }
 
+          const fileEntries = prepared.filter((entry) => entry.kind === "file");
           const whollyDeduplicated =
-            prepared.length > 0 && prepared.every((entry) => entry.runDedupStub !== undefined);
+            fileEntries.length > 0 &&
+            fileEntries.every((entry) => entry.runDedupStub !== undefined);
           return finalizeReadOutput(finalFormatted, true, pendingRecords, whollyDeduplicated);
         }),
       ),

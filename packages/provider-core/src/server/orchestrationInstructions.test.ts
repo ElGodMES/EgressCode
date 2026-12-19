@@ -757,7 +757,7 @@ describe("EC orchestration instructions", () => {
       /explicit `tokenBudget` honored/,
       /<=3 disjoint scopes/,
       /1 recon slice/,
-      /80% or 50 tool calls, whichever comes first/,
+      /80%, 100 tool calls for Coder, or 50 for others, whichever comes first/,
       /honor explicit selections, never switch providers/,
       /redact sensitive data/i,
     ]) {
@@ -766,17 +766,21 @@ describe("EC orchestration instructions", () => {
     assert.notMatch(resolvedLead, /\b(?:10|14)\b.*tool|tool.*(?:10|14)/i);
 
     const coderSections = ecCodeOrchestrationSections(true, "coder");
+    const implementationSections = ecCodeOrchestrationSections(true, "implementation");
+    const implementerSections = ecCodeOrchestrationSections(true, "implementer");
     const plannerSections = ecCodeOrchestrationSections(true, "planner");
     const reviewerSections = ecCodeOrchestrationSections(true, "reviewer");
     const inspectorSections = ecCodeOrchestrationSections(true, "inspector");
     const customSections = ecCodeOrchestrationSections(true, "custom-specialist");
 
-    for (const [role, sections] of [
-      ["coder", coderSections],
-      ["planner", plannerSections],
-      ["reviewer", reviewerSections],
-      ["inspector", inspectorSections],
-      ["custom-specialist", customSections],
+    for (const [role, sections, toolCallLimit] of [
+      ["coder", coderSections, 100],
+      ["implementation", implementationSections, 100],
+      ["implementer", implementerSections, 100],
+      ["planner", plannerSections, 50],
+      ["reviewer", reviewerSections, 50],
+      ["inspector", inspectorSections, 50],
+      ["custom-specialist", customSections, 50],
     ] as const) {
       for (const section of sections) {
         assert.isBelow(Buffer.byteLength(section, "utf8"), 4_000, role);
@@ -785,7 +789,14 @@ describe("EC orchestration instructions", () => {
       const joined = sections.join("\n");
       assert.include(joined, "Delegate only if authorized.", role);
       assert.match(joined, /1 pass, 1 recon slice/, role);
-      assert.match(joined, /80% or 50 tool calls, whichever comes first, stop opening files/, role);
+      assert.match(
+        joined,
+        new RegExp(`80% or ${toolCallLimit} tool calls, whichever comes first, stop opening files`),
+        role,
+      );
+      if (toolCallLimit === 100) {
+        assert.notMatch(joined, /or 50 tool calls/, role);
+      }
       assert.notMatch(joined, /\b(?:10|14) tool calls/, role);
       assert.include(joined, "unread", role);
       assert.match(joined, /redact sensitive data/i, role);

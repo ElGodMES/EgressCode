@@ -34,6 +34,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import { AiError, Tool } from "effect/ai";
 import { ChildProcessSpawner } from "effect/process";
 import * as Schema from "effect/Schema";
@@ -2971,6 +2972,151 @@ it.effect(
           expect(batchEscape).toMatchObject({ code: "invalid_request" });
           expect(String((batchEscape as { message: string }).message)).toContain("reads[1]");
         }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
+
+        // Optional AGENTS.md absence returns an explicit non-error result in single and batched reads
+        // without aborting siblings, shifting blockIndex dedup records, or masking other failures.
+        const dirAgentsPath = path.join(workspaceRoot, "apps", "dir-agents", "AGENTS.md");
+        yield* fs.makeDirectory(dirAgentsPath, { recursive: true });
+        yield* fs.writeFileString(path.join(workspaceRoot, "src", "c.ts"), "c1\nc2\nc3\nc4\n");
+        const createdAgentsPath = path.join(workspaceRoot, "apps", "AGENTS.md");
+        const expectedAbsentApps = "apps/AGENTS.md [absent: optional AGENTS.md not found]";
+        const expectedAbsentRoot = "AGENTS.md [absent: optional AGENTS.md not found]";
+
+        yield* Effect.gen(function* () {
+          expect(expectText(yield* call("ec_ws_read", { path: "apps/AGENTS.md" }))).toBe(
+            expectedAbsentApps,
+          );
+          expect(expectText(yield* call("ec_ws_read", { path: "AGENTS.md" }))).toBe(
+            expectedAbsentRoot,
+          );
+
+          const mixed = expectText(
+            yield* call("ec_ws_read", {
+              reads: [
+                { path: "apps/AGENTS.md" },
+                { path: "src/c.ts", start_line: 2, end_line: 3 },
+                { path: "src/b.ts", start_line: 1, max_lines: 2 },
+              ],
+            }),
+          );
+          expect(mixed).toBe(
+            [
+              expectedAbsentApps,
+              "",
+              "src/c.ts L2-3/4 (typescript, 12B, truncated)",
+              "2| c2",
+              "3| c3",
+              "",
+              "src/b.ts L1-2/3 (typescript, 9B, truncated)",
+              "1| b1",
+              "2| b2",
+            ].join("\n"),
+          );
+
+          // Re-reading verifies blockIndex=1 recorded src/c.ts cleanly while apps/AGENTS.md stays absent.
+          const mixedRepeat = expectText(
+            yield* call("ec_ws_read", {
+              reads: [{ path: "apps/AGENTS.md" }, { path: "src/c.ts", start_line: 2, end_line: 3 }],
+            }),
+          );
+          const mixedRepeatBlocks = mixedRepeat.split("\n\n");
+          expect(mixedRepeatBlocks).toHaveLength(2);
+          expect(mixedRepeatBlocks[0]).toBe(expectedAbsentApps);
+          expect(mixedRepeatBlocks[1]).toContain("already read earlier in this run");
+
+          // Absent AGENTS.md leaves no false read record; deleting later returns absence, not stale dedup.
+          yield* fs.writeFileString(createdAgentsPath, "# Apps\nRule\n");
+          expect(expectText(yield* call("ec_ws_read", { path: "apps/AGENTS.md" }))).toBe(
+            ["apps/AGENTS.md L1-2/2 (markdown, 12B)", "1| # Apps", "2| Rule"].join("\n"),
+          );
+          yield* fs.remove(createdAgentsPath);
+          expect(expectText(yield* call("ec_ws_read", { path: "apps/AGENTS.md" }))).toBe(
+            expectedAbsentApps,
+          );
+
+          // Output byte cap remains enforced when an absent AGENTS.md precedes a wide sibling.
+          const cappedWithAbsent = expectText(
+            yield* call("ec_ws_read", {
+              reads: [
+                { path: "apps/AGENTS.md" },
+                { path: "wide.txt", start_line: 1, max_lines: 135 },
+              ],
+            }),
+          );
+          expect(Buffer.byteLength(JSON.stringify(cappedWithAbsent))).toBeLessThanOrEqual(16_384);
+          expect(cappedWithAbsent.split("\n\n")[0]).toBe(expectedAbsentApps);
+          expect(cappedWithAbsent.split("\n\n")[1]?.split("\n", 1)[0]).toContain(
+            "next_start_line=",
+          );
+
+          // Negative controls: out-of-scope, ordinary missing files, case mismatch, trailing slash, directories.
+          expect(yield* call("ec_ws_read", { path: "../AGENTS.md" })).toMatchObject({
+            code: "invalid_request",
+          });
+          const batchAgentsEscape = yield* call("ec_ws_read", {
+            reads: [{ path: "src/c.ts", max_lines: 1 }, { path: "../AGENTS.md" }],
+          });
+          expect(batchAgentsEscape).toMatchObject({ code: "invalid_request" });
+          expect(String((batchAgentsEscape as { message: string }).message)).toContain("reads[1]");
+
+          expect(yield* call("ec_ws_read", { path: "apps/missing.ts" })).toMatchObject({
+            code: "invalid_request",
+          });
+          const batchMissingFile = yield* call("ec_ws_read", {
+            reads: [{ path: "apps/missing.ts" }, { path: "src/c.ts", max_lines: 1 }],
+          });
+          expect(batchMissingFile).toMatchObject({ code: "invalid_request" });
+          expect(String((batchMissingFile as { message: string }).message)).toContain("reads[0]");
+
+          expect(yield* call("ec_ws_read", { path: "apps/agents.md" })).toMatchObject({
+            code: "invalid_request",
+          });
+          expect(yield* call("ec_ws_read", { path: "apps/AGENTS.md/" })).toMatchObject({
+            code: "invalid_request",
+          });
+          expect(yield* call("ec_ws_read", { path: "apps/dir-agents/AGENTS.md" })).toMatchObject({
+            code: "invalid_request",
+          });
+          const batchDirAgents = yield* call("ec_ws_read", {
+            reads: [{ path: "apps/dir-agents/AGENTS.md" }, { path: "src/c.ts", max_lines: 1 }],
+          });
+          expect(batchDirAgents).toMatchObject({ code: "invalid_request" });
+          expect(String((batchDirAgents as { message: string }).message)).toContain("reads[0]");
+        }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
+
+        // Non-NotFound stat errors on AGENTS.md must still fail rather than report absence.
+        const permissionDeniedFs = FileSystem.FileSystem.of({
+          ...fs,
+          stat: (target) =>
+            path.basename(target) === "AGENTS.md"
+              ? Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "stat",
+                    pathOrDescriptor: target,
+                  }),
+                )
+              : fs.stat(target),
+        });
+        yield* Effect.gen(function* () {
+          expect(yield* call("ec_ws_read", { path: "apps/AGENTS.md" })).toMatchObject({
+            code: "invalid_request",
+          });
+          const batchPermDenied = yield* call("ec_ws_read", {
+            reads: [{ path: "apps/AGENTS.md" }, { path: "src/c.ts", max_lines: 1 }],
+          });
+          expect(batchPermDenied).toMatchObject({ code: "invalid_request" });
+          expect(String((batchPermDenied as { message: string }).message)).toContain("reads[0]");
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              workspaceRoot,
+              fileSystem: permissionDeniedFs,
+            }),
+          ),
+        );
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

@@ -20,6 +20,7 @@ import {
   DEFAULT_AGENT_ROLES,
   PRE_250K_BUDGET_TEAM_ROLE_PROMPTS,
   PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS,
+  PRE_CODER_100_CALL_TEAM_ROLE_PROMPTS,
   PREVIOUS_TEAM_ROLE_PROMPTS,
   PRIOR_TEAM_ROLE_PROMPTS,
   DEFAULT_SERVER_SETTINGS,
@@ -770,7 +771,7 @@ describe("ServerSettings agentRoles across versions", () => {
     expect(orchestrator).toMatch(/<=3 disjoint items/);
     expect(orchestrator).toMatch(/1 recon slice\/child/i);
     expect(orchestrator).toMatch(
-      /80% budget \(200,000\/250,000\) or 50 tool calls, whichever comes first/,
+      /80% budget \(200,000\/250,000\), 100 tool calls for Coder, or 50 for others, whichever comes first/,
     );
     expect(orchestrator).not.toMatch(/\b(?:10|14)\b.*tool|tool.*(?:10|14)/i);
     expect(orchestrator).toMatch(/honor explicit choices and never switch providers/i);
@@ -788,7 +789,7 @@ describe("ServerSettings agentRoles across versions", () => {
     expect(orchestrator).not.toContain("1 upfront Planner pass");
     expect(orchestrator.length).toBeLessThanOrEqual(2000);
     const outgoingOrchestrator = orchestrator.replace(
-      "Routing: Trivial fix (known source file or + co-located test, <=30 lines, deterministic ec_verify, no shared interface/security/auth/concurrency): direct or Coder-only w/ ec_verify. Known small change (<=2 files, clear criteria): 1 checklist item -> Coder -> Reviewer (mandatory: shared interface/security/auth/concurrency/>2 files). Multi-slice or unknown scope: plan directly with bounded ec_ws_* reads (<=3 disjoint items) -> Coder -> Reviewer. Current branch unless isolated; no branching, recurse/replan; 1 recon slice/child; stop at 80% budget (200,000/250,000) or 50 tool calls, whichever comes first.",
+      "Routing: Trivial fix (known source file or + co-located test, <=30 lines, deterministic ec_verify, no shared interface/security/auth/concurrency): direct or Coder-only w/ ec_verify. Known small change (<=2 files, clear criteria): 1 checklist item -> Coder -> Reviewer (mandatory: shared interface/security/auth/concurrency/>2 files). Multi-slice or unknown scope: plan directly with bounded ec_ws_* reads (<=3 disjoint items) -> Coder -> Reviewer. Current branch unless isolated; no branching, recurse/replan; 1 recon slice/child; stop at 80% budget (200,000/250,000), 100 tool calls for Coder, or 50 for others, whichever comes first.",
       "Routing: Trivial 1-file fix (known path, <=30 changed lines, covered by deterministic ec_verify, no shared interface changes): handle directly or use Coder only with ec_verify proof. Known small change (<=2 known files, clear acceptance criteria): 1 checklist item -> Coder -> Reviewer. Multi-slice or unknown scope (>2 files, unknown paths/callers, or shared interface/perf changes): plan directly with bounded ec_ws_* reads (<=3 disjoint items) -> Coder -> Reviewer. Work directly on main/current branch unless isolated; never create extra branches or recurse/replan; 1 recon slice/child; stop at 80% budget (200,000/250,000) or 50 tool calls, whichever comes first.",
     );
     expect(
@@ -822,12 +823,17 @@ describe("ServerSettings agentRoles across versions", () => {
     expect(planner).toContain("unread follow-ups");
     expect(planner).toContain("Remain read-only on source and test files.");
 
-    for (const [id, prompt] of [
-      ["coder", coder],
-      ["reviewer", reviewer],
+    for (const [id, prompt, toolCallLimit] of [
+      ["coder", coder, 100],
+      ["reviewer", reviewer, 50],
     ] as const) {
       expect(prompt, id).toMatch(/200,000\/250,000 default/);
-      expect(prompt, id).toMatch(/80% of token budget .* or 50 tool calls, whichever comes first/);
+      expect(prompt, id).toMatch(
+        new RegExp(`80% of token budget .* or ${toolCallLimit} tool calls, whichever comes first`),
+      );
+      if (toolCallLimit === 100) {
+        expect(prompt, id).not.toMatch(/or 50 tool calls/);
+      }
       expect(prompt, id).not.toMatch(/\b(?:10|14) tool calls/);
       expect(prompt, id).toContain("1 recon slice");
       expect(prompt, id).toContain("boundaries");
@@ -886,6 +892,11 @@ describe("ServerSettings agentRoles across versions", () => {
     const outgoingDefaults = [
       {
         id: "orchestrator",
+        label: "Custom Lead Pre-100",
+        prompt: PRE_CODER_100_CALL_TEAM_ROLE_PROMPTS.orchestrator,
+      },
+      {
+        id: "orchestrator",
         label: "Custom Lead",
         prompt: PRE_250K_BUDGET_TEAM_ROLE_PROMPTS.orchestrator,
       },
@@ -898,6 +909,11 @@ describe("ServerSettings agentRoles across versions", () => {
         id: "planner",
         label: "Custom Planner",
         prompt: PRE_250K_BUDGET_TEAM_ROLE_PROMPTS.planner,
+      },
+      {
+        id: "coder",
+        label: "Custom Coder Pre-100",
+        prompt: PRE_CODER_100_CALL_TEAM_ROLE_PROMPTS.coder,
       },
       {
         id: "coder",

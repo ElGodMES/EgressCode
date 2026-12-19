@@ -1,17 +1,17 @@
 {
-  "acpCoderPromptInstructionsBytes": 3785,
+  "acpCoderPromptInstructionsBytes": 3786,
   "acpInspectorPromptInstructionsBytes": 2644,
   "acpPlannerPromptInstructionsBytes": 3126,
   "acpPromptInstructionsBytes": 10832,
   "acpReviewerPromptInstructionsBytes": 3269,
   "claudeSystemAppendBytes": 10134,
   "codexAdditionalContextBytes": 11532,
-  "defaultTeamLeadPromptBytes": 2751,
-  "delegatedCoderTurn1WrapperBytes": 1860,
+  "defaultTeamLeadPromptBytes": 2778,
+  "delegatedCoderTurn1WrapperBytes": 1921,
   "delegatedInspectorTurn1WrapperBytes": 2070,
   "delegatedPlannerTurn1WrapperBytes": 1946,
   "delegatedReviewerTurn1WrapperBytes": 2190,
   "hostEnvironmentGuidanceBytes": 219,
   "mcpToolListJsonBytes": 70360,
-  "mixedTeamLeadPromptBytes": 3576
+  "mixedTeamLeadPromptBytes": 3603
 }
