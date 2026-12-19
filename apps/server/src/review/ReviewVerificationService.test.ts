@@ -4224,7 +4224,7 @@ describe("ReviewVerificationService", () => {
         const passed = scenario === "removed by the command";
         assert.strictEqual(diffResult.status, passed ? "passed" : "failed");
         assert.strictEqual(scopedResult.passed, passed);
-      }).pipe(Effect.provide(layer));
+      }).pipe(Effect.provide(layer), Effect.provideService(HostProcess.Platform, "linux"));
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
@@ -6018,6 +6018,9 @@ describe("ReviewVerificationService", () => {
             }),
           ),
           Effect.provideService(HostProcess.Platform, "win32"),
+          Effect.provideService(SpawnExecutableResolution, (command) =>
+            command === "vp" ? "C:\\tools\\vp.exe" : undefined,
+          ),
         );
 
         assert.strictEqual(diffOutcome.status, "failed");
